@@ -1,0 +1,959 @@
+# PolarisThink LLM Training Corpus: Architecture, Systems Programming, and High Performance Computing
+
+## Section 1: GPU Architecture and Hardware Execution Models
+The AMD Radeon RX 580 graphics processing unit is based on the Polaris 20 architecture with the Ellesmere silicon core. It belongs to the fourth generation of Graphics Core Next (GCN 4.0), internally designated as gfx800. The architecture is engineered around 36 Compute Units (CUs), with each Compute Unit housing four 16-lane vector arithmetic logic units (SIMD-16), totaling 2304 stream processors. The theoretical peak single-precision floating-point performance of this processor is 6.17 TFLOPS running at 1340 megahertz boost clock.
+
+The memory subsystem features a 256-bit wide GDDR5 memory interface delivering up to 256 gigabytes per second of memory bandwidth across eight 32-bit memory channels. Memory access latency is approximately 300 to 400 clock cycles. To hide this latency, the GCN architecture relies on massive hardware multithreading organized into wavefronts. A wavefront consists of 64 threads executing in lockstep across a single SIMD-16 unit over four consecutive clock cycles. Each Compute Unit possesses 64 kilobytes of dedicated Local Data Share (LDS) partitioned into 32 independent memory banks of 4 bytes each. Accessing LDS without bank conflicts requires careful memory stride alignment.
+
+```rust
+// Rust implementation of a GCN 4.0 compute unit model
+pub struct ComputeUnit {
+    pub id: u32,
+    pub simd_units: [Simd16; 4],
+    pub lds_memory: [u32; 16384],
+    pub active_wavefronts: u32,
+}
+
+impl ComputeUnit {
+    pub fn new(id: u32) -> Self {
+        Self {
+            id,
+            simd_units: [Simd16::new(); 4],
+            lds_memory: [0; 16384],
+            active_wavefronts: 0,
+        }
+    }
+
+    pub fn dispatch_wavefront(&mut self, wave: Wavefront) {
+        let simd_idx = (self.active_wavefronts % 4) as usize;
+        self.simd_units[simd_idx].schedule(wave);
+        self.active_wavefronts += 1;
+    }
+}
+```
+
+## Section 2: Transformer Neural Network Architecture and Autograd
+A modern autoregressive language model consists of an embedding layer, multiple Transformer decoder blocks, a final normalization layer, and a linear language model head projecting hidden states onto the vocabulary distribution.
+
+Each Transformer decoder block contains two primary sub-layers:
+1. Multi-Head Causal Self-Attention with Rotary Position Embeddings (RoPE).
+2. A Feed-Forward Network using SwiGLU gated activation functions.
+
+Root Mean Square Normalization (RMSNorm) is applied at the input of each sub-layer. Residual skip connections wrap around both the attention mechanism and the feed-forward network to ensure stable gradient flow during backpropagation.
+
+```rust
+pub struct TransformerBlock {
+    pub layer_id: usize,
+    pub hidden_dim: usize,
+    pub num_heads: usize,
+    pub head_dim: usize,
+    pub intermediate_dim: usize,
+}
+
+impl TransformerBlock {
+    pub fn forward(&self, x: &[f32], weights: &BlockWeights) -> Vec<f32> {
+        let norm1 = rms_norm(x, &weights.attn_norm);
+        let qkv = gemm_forward(&norm1, &weights.w_qkv);
+        let attn_out = causal_self_attention(&qkv, self.num_heads, self.head_dim);
+        let proj = gemm_forward(&attn_out, &weights.w_o);
+        let res1 = add_vectors(x, &proj);
+
+        let norm2 = rms_norm(&res1, &weights.mlp_norm);
+        let gate_up = gemm_forward(&norm2, &weights.w_gate_up);
+        let swiglu = compute_swiglu(&gate_up);
+        let down = gemm_forward(&swiglu, &weights.w_down);
+        add_vectors(&res1, &down)
+    }
+}
+```
+
+## Section 3: High Performance Matrix Multiplication (GEMM)
+Matrix multiplication represents the dominant computational workload in neural network training and inference. For two matrices A of dimensions M by K and B of dimensions K by N, the product matrix C has dimensions M by N. The total number of floating-point operations is exactly two times M times K times N.
+
+To achieve maximum throughput on GPU hardware, computations must be tiled into hierarchical blocks:
+1. Workgroup Tile: A submatrix of size 64 by 64 elements computed by a cooperative workgroup of 256 threads.
+2. Thread Tile: A micro-matrix of size 4 by 4 elements computed by a single thread and held in physical vector registers.
+3. Memory Tiling: Accumulation over the inner dimension K using tiles of 16 elements loaded into Local Data Share.
+4. Double Buffering: Ping-pong buffering in shared memory to overlap global memory load latency with arithmetic execution.
+
+```wgsl
+// WGSL GEMM Inner Micro-Pipeline
+for (var k = 0u; k < 16u; k = k + 1u) {
+    let b_vec = tile_b[read_buf][k][col];
+    let a0 = tile_a[read_buf][row + 0u][k];
+    let a1 = tile_a[read_buf][row + 1u][k];
+    let a2 = tile_a[read_buf][row + 2u][k];
+    let a3 = tile_a[read_buf][row + 3u][k];
+
+    acc0 = fma(vec4<f32>(a0), b_vec, acc0);
+    acc1 = fma(vec4<f32>(a1), b_vec, acc1);
+    acc2 = fma(vec4<f32>(a2), b_vec, acc2);
+    acc3 = fma(vec4<f32>(a3), b_vec, acc3);
+}
+```
+
+## Section 4: Vulkan Compute Pipeline and Zero-Allocation Runtime
+Vulkan Compute provides direct, low-overhead access to modern GPU hardware. Unlike graphics pipelines that require render passes and framebuffers, a compute pipeline consists solely of compute shader stages operating on raw storage buffers and uniform buffers.
+
+In high-performance training engines:
+- All compute pipelines are compiled ahead of time into GPU-specific bytecode.
+- All uniform buffers and bind groups are pre-allocated and baked into device memory.
+- Command buffers are recorded and submitted to the hardware queue without dynamic allocations on the host CPU.
+- Synchronization between dependent compute dispatches is handled via pipeline barriers in command buffers.
+
+```rust
+pub fn submit_training_step(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    pipelines: &ComputePipelines,
+    bind_groups: &PrebakedBindGroups,
+) {
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("Training Step"),
+    });
+
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+        pass.set_pipeline(&pipelines.gemm_forward);
+        pass.set_bind_group(0, &bind_groups.qkv_forward, &[]);
+        pass.dispatch_workgroups(4, 64, 1);
+    }
+
+    queue.submit(std::iter::once(encoder.finish()));
+}
+```
+
+## Section 5: The AdamW Optimization Algorithm
+The Adaptive Moment Estimation with Decoupled Weight Decay (AdamW) algorithm updates neural network parameters by maintaining exponential moving averages of gradients and squared gradients.
+
+For a parameter vector theta, gradient g, step t, learning rate alpha, decay factor beta1, and squared decay factor beta2:
+1. Update first moment vector: m_t = beta1 * m_{t-1} + (1 - beta1) * g_t
+2. Update second moment vector: v_t = beta2 * v_{t-1} + (1 - beta2) * g_t^2
+3. Compute bias-corrected first moment: m_hat = m_t / (1 - beta1^t)
+4. Compute bias-corrected second moment: v_hat = v_t / (1 - beta2^t)
+5. Apply decoupled weight decay: theta = theta * (1 - alpha * weight_decay)
+6. Apply gradient update step: theta = theta - alpha * (m_hat / (sqrt(v_hat) + epsilon))
+
+When executed entirely on the GPU, all AdamW computations are vectorized using 128-bit vector memory operations (vec4<f32>), processing four parameter elements simultaneously per lane.
+
+## Section 6: Rotary Position Embeddings (RoPE)
+Rotary Position Embeddings inject relative positional information into the self-attention mechanism by rotating query and key vectors in two-dimensional slices.
+
+For a token at position m and feature pair (x0, x1) at channel dimension 2i:
+- theta_i = 10000^(-2i / d)
+- angle = m * theta_i
+- rotated_x0 = x0 * cos(angle) - x1 * sin(angle)
+- rotated_x1 = x0 * sin(angle) + x1 * cos(angle)
+
+During backpropagation, the backward rotation simply negates the rotation angle, which is efficiently implemented in the same compute shader by passing a sign parameter equal to negative one.
+
+## Section 7: SwiGLU Activation Function
+The Swish Gated Linear Unit (SwiGLU) combines the Swish activation function with linear gating. Given an intermediate projection split into two equal halves, gate and up:
+- swish(gate) = gate * sigmoid(gate) = gate / (1 + exp(-gate))
+- swiglu_output = swish(gate) * up
+
+The backward derivative with respect to gate and up:
+- d_up = grad * swish(gate)
+- d_gate = grad * up * sigmoid(gate) * (1 + gate * (1 - sigmoid(gate)))
+
+Both forward and backward passes execute in a single fused compute pass operating on 128-bit vector registers to maximize operational arithmetic intensity.
+# PolarisThink LLM Training Corpus: Architecture, Systems Programming, and High Performance Computing
+
+## Section 1: GPU Architecture and Hardware Execution Models
+The AMD Radeon RX 580 graphics processing unit is based on the Polaris 20 architecture with the Ellesmere silicon core. It belongs to the fourth generation of Graphics Core Next (GCN 4.0), internally designated as gfx800. The architecture is engineered around 36 Compute Units (CUs), with each Compute Unit housing four 16-lane vector arithmetic logic units (SIMD-16), totaling 2304 stream processors. The theoretical peak single-precision floating-point performance of this processor is 6.17 TFLOPS running at 1340 megahertz boost clock.
+
+The memory subsystem features a 256-bit wide GDDR5 memory interface delivering up to 256 gigabytes per second of memory bandwidth across eight 32-bit memory channels. Memory access latency is approximately 300 to 400 clock cycles. To hide this latency, the GCN architecture relies on massive hardware multithreading organized into wavefronts. A wavefront consists of 64 threads executing in lockstep across a single SIMD-16 unit over four consecutive clock cycles. Each Compute Unit possesses 64 kilobytes of dedicated Local Data Share (LDS) partitioned into 32 independent memory banks of 4 bytes each. Accessing LDS without bank conflicts requires careful memory stride alignment.
+
+```rust
+// Rust implementation of a GCN 4.0 compute unit model
+pub struct ComputeUnit {
+    pub id: u32,
+    pub simd_units: [Simd16; 4],
+    pub lds_memory: [u32; 16384],
+    pub active_wavefronts: u32,
+}
+
+impl ComputeUnit {
+    pub fn new(id: u32) -> Self {
+        Self {
+            id,
+            simd_units: [Simd16::new(); 4],
+            lds_memory: [0; 16384],
+            active_wavefronts: 0,
+        }
+    }
+
+    pub fn dispatch_wavefront(&mut self, wave: Wavefront) {
+        let simd_idx = (self.active_wavefronts % 4) as usize;
+        self.simd_units[simd_idx].schedule(wave);
+        self.active_wavefronts += 1;
+    }
+}
+```
+
+## Section 2: Transformer Neural Network Architecture and Autograd
+A modern autoregressive language model consists of an embedding layer, multiple Transformer decoder blocks, a final normalization layer, and a linear language model head projecting hidden states onto the vocabulary distribution.
+
+Each Transformer decoder block contains two primary sub-layers:
+1. Multi-Head Causal Self-Attention with Rotary Position Embeddings (RoPE).
+2. A Feed-Forward Network using SwiGLU gated activation functions.
+
+Root Mean Square Normalization (RMSNorm) is applied at the input of each sub-layer. Residual skip connections wrap around both the attention mechanism and the feed-forward network to ensure stable gradient flow during backpropagation.
+
+```rust
+pub struct TransformerBlock {
+    pub layer_id: usize,
+    pub hidden_dim: usize,
+    pub num_heads: usize,
+    pub head_dim: usize,
+    pub intermediate_dim: usize,
+}
+
+impl TransformerBlock {
+    pub fn forward(&self, x: &[f32], weights: &BlockWeights) -> Vec<f32> {
+        let norm1 = rms_norm(x, &weights.attn_norm);
+        let qkv = gemm_forward(&norm1, &weights.w_qkv);
+        let attn_out = causal_self_attention(&qkv, self.num_heads, self.head_dim);
+        let proj = gemm_forward(&attn_out, &weights.w_o);
+        let res1 = add_vectors(x, &proj);
+
+        let norm2 = rms_norm(&res1, &weights.mlp_norm);
+        let gate_up = gemm_forward(&norm2, &weights.w_gate_up);
+        let swiglu = compute_swiglu(&gate_up);
+        let down = gemm_forward(&swiglu, &weights.w_down);
+        add_vectors(&res1, &down)
+    }
+}
+```
+
+## Section 3: High Performance Matrix Multiplication (GEMM)
+Matrix multiplication represents the dominant computational workload in neural network training and inference. For two matrices A of dimensions M by K and B of dimensions K by N, the product matrix C has dimensions M by N. The total number of floating-point operations is exactly two times M times K times N.
+
+To achieve maximum throughput on GPU hardware, computations must be tiled into hierarchical blocks:
+1. Workgroup Tile: A submatrix of size 64 by 64 elements computed by a cooperative workgroup of 256 threads.
+2. Thread Tile: A micro-matrix of size 4 by 4 elements computed by a single thread and held in physical vector registers.
+3. Memory Tiling: Accumulation over the inner dimension K using tiles of 16 elements loaded into Local Data Share.
+4. Double Buffering: Ping-pong buffering in shared memory to overlap global memory load latency with arithmetic execution.
+
+```wgsl
+// WGSL GEMM Inner Micro-Pipeline
+for (var k = 0u; k < 16u; k = k + 1u) {
+    let b_vec = tile_b[read_buf][k][col];
+    let a0 = tile_a[read_buf][row + 0u][k];
+    let a1 = tile_a[read_buf][row + 1u][k];
+    let a2 = tile_a[read_buf][row + 2u][k];
+    let a3 = tile_a[read_buf][row + 3u][k];
+
+    acc0 = fma(vec4<f32>(a0), b_vec, acc0);
+    acc1 = fma(vec4<f32>(a1), b_vec, acc1);
+    acc2 = fma(vec4<f32>(a2), b_vec, acc2);
+    acc3 = fma(vec4<f32>(a3), b_vec, acc3);
+}
+```
+
+## Section 4: Vulkan Compute Pipeline and Zero-Allocation Runtime
+Vulkan Compute provides direct, low-overhead access to modern GPU hardware. Unlike graphics pipelines that require render passes and framebuffers, a compute pipeline consists solely of compute shader stages operating on raw storage buffers and uniform buffers.
+
+In high-performance training engines:
+- All compute pipelines are compiled ahead of time into GPU-specific bytecode.
+- All uniform buffers and bind groups are pre-allocated and baked into device memory.
+- Command buffers are recorded and submitted to the hardware queue without dynamic allocations on the host CPU.
+- Synchronization between dependent compute dispatches is handled via pipeline barriers in command buffers.
+
+```rust
+pub fn submit_training_step(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    pipelines: &ComputePipelines,
+    bind_groups: &PrebakedBindGroups,
+) {
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("Training Step"),
+    });
+
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+        pass.set_pipeline(&pipelines.gemm_forward);
+        pass.set_bind_group(0, &bind_groups.qkv_forward, &[]);
+        pass.dispatch_workgroups(4, 64, 1);
+    }
+
+    queue.submit(std::iter::once(encoder.finish()));
+}
+```
+
+## Section 5: The AdamW Optimization Algorithm
+The Adaptive Moment Estimation with Decoupled Weight Decay (AdamW) algorithm updates neural network parameters by maintaining exponential moving averages of gradients and squared gradients.
+
+For a parameter vector theta, gradient g, step t, learning rate alpha, decay factor beta1, and squared decay factor beta2:
+1. Update first moment vector: m_t = beta1 * m_{t-1} + (1 - beta1) * g_t
+2. Update second moment vector: v_t = beta2 * v_{t-1} + (1 - beta2) * g_t^2
+3. Compute bias-corrected first moment: m_hat = m_t / (1 - beta1^t)
+4. Compute bias-corrected second moment: v_hat = v_t / (1 - beta2^t)
+5. Apply decoupled weight decay: theta = theta * (1 - alpha * weight_decay)
+6. Apply gradient update step: theta = theta - alpha * (m_hat / (sqrt(v_hat) + epsilon))
+
+When executed entirely on the GPU, all AdamW computations are vectorized using 128-bit vector memory operations (vec4<f32>), processing four parameter elements simultaneously per lane.
+
+## Section 6: Rotary Position Embeddings (RoPE)
+Rotary Position Embeddings inject relative positional information into the self-attention mechanism by rotating query and key vectors in two-dimensional slices.
+
+For a token at position m and feature pair (x0, x1) at channel dimension 2i:
+- theta_i = 10000^(-2i / d)
+- angle = m * theta_i
+- rotated_x0 = x0 * cos(angle) - x1 * sin(angle)
+- rotated_x1 = x0 * sin(angle) + x1 * cos(angle)
+
+During backpropagation, the backward rotation simply negates the rotation angle, which is efficiently implemented in the same compute shader by passing a sign parameter equal to negative one.
+
+## Section 7: SwiGLU Activation Function
+The Swish Gated Linear Unit (SwiGLU) combines the Swish activation function with linear gating. Given an intermediate projection split into two equal halves, gate and up:
+- swish(gate) = gate * sigmoid(gate) = gate / (1 + exp(-gate))
+- swiglu_output = swish(gate) * up
+
+The backward derivative with respect to gate and up:
+- d_up = grad * swish(gate)
+- d_gate = grad * up * sigmoid(gate) * (1 + gate * (1 - sigmoid(gate)))
+
+Both forward and backward passes execute in a single fused compute pass operating on 128-bit vector registers to maximize operational arithmetic intensity.
+
+# PolarisThink LLM Training Corpus: Architecture, Systems Programming, and High Performance Computing
+
+## Section 1: GPU Architecture and Hardware Execution Models
+The AMD Radeon RX 580 graphics processing unit is based on the Polaris 20 architecture with the Ellesmere silicon core. It belongs to the fourth generation of Graphics Core Next (GCN 4.0), internally designated as gfx800. The architecture is engineered around 36 Compute Units (CUs), with each Compute Unit housing four 16-lane vector arithmetic logic units (SIMD-16), totaling 2304 stream processors. The theoretical peak single-precision floating-point performance of this processor is 6.17 TFLOPS running at 1340 megahertz boost clock.
+
+The memory subsystem features a 256-bit wide GDDR5 memory interface delivering up to 256 gigabytes per second of memory bandwidth across eight 32-bit memory channels. Memory access latency is approximately 300 to 400 clock cycles. To hide this latency, the GCN architecture relies on massive hardware multithreading organized into wavefronts. A wavefront consists of 64 threads executing in lockstep across a single SIMD-16 unit over four consecutive clock cycles. Each Compute Unit possesses 64 kilobytes of dedicated Local Data Share (LDS) partitioned into 32 independent memory banks of 4 bytes each. Accessing LDS without bank conflicts requires careful memory stride alignment.
+
+```rust
+// Rust implementation of a GCN 4.0 compute unit model
+pub struct ComputeUnit {
+    pub id: u32,
+    pub simd_units: [Simd16; 4],
+    pub lds_memory: [u32; 16384],
+    pub active_wavefronts: u32,
+}
+
+impl ComputeUnit {
+    pub fn new(id: u32) -> Self {
+        Self {
+            id,
+            simd_units: [Simd16::new(); 4],
+            lds_memory: [0; 16384],
+            active_wavefronts: 0,
+        }
+    }
+
+    pub fn dispatch_wavefront(&mut self, wave: Wavefront) {
+        let simd_idx = (self.active_wavefronts % 4) as usize;
+        self.simd_units[simd_idx].schedule(wave);
+        self.active_wavefronts += 1;
+    }
+}
+```
+
+## Section 2: Transformer Neural Network Architecture and Autograd
+A modern autoregressive language model consists of an embedding layer, multiple Transformer decoder blocks, a final normalization layer, and a linear language model head projecting hidden states onto the vocabulary distribution.
+
+Each Transformer decoder block contains two primary sub-layers:
+1. Multi-Head Causal Self-Attention with Rotary Position Embeddings (RoPE).
+2. A Feed-Forward Network using SwiGLU gated activation functions.
+
+Root Mean Square Normalization (RMSNorm) is applied at the input of each sub-layer. Residual skip connections wrap around both the attention mechanism and the feed-forward network to ensure stable gradient flow during backpropagation.
+
+```rust
+pub struct TransformerBlock {
+    pub layer_id: usize,
+    pub hidden_dim: usize,
+    pub num_heads: usize,
+    pub head_dim: usize,
+    pub intermediate_dim: usize,
+}
+
+impl TransformerBlock {
+    pub fn forward(&self, x: &[f32], weights: &BlockWeights) -> Vec<f32> {
+        let norm1 = rms_norm(x, &weights.attn_norm);
+        let qkv = gemm_forward(&norm1, &weights.w_qkv);
+        let attn_out = causal_self_attention(&qkv, self.num_heads, self.head_dim);
+        let proj = gemm_forward(&attn_out, &weights.w_o);
+        let res1 = add_vectors(x, &proj);
+
+        let norm2 = rms_norm(&res1, &weights.mlp_norm);
+        let gate_up = gemm_forward(&norm2, &weights.w_gate_up);
+        let swiglu = compute_swiglu(&gate_up);
+        let down = gemm_forward(&swiglu, &weights.w_down);
+        add_vectors(&res1, &down)
+    }
+}
+```
+
+## Section 3: High Performance Matrix Multiplication (GEMM)
+Matrix multiplication represents the dominant computational workload in neural network training and inference. For two matrices A of dimensions M by K and B of dimensions K by N, the product matrix C has dimensions M by N. The total number of floating-point operations is exactly two times M times K times N.
+
+To achieve maximum throughput on GPU hardware, computations must be tiled into hierarchical blocks:
+1. Workgroup Tile: A submatrix of size 64 by 64 elements computed by a cooperative workgroup of 256 threads.
+2. Thread Tile: A micro-matrix of size 4 by 4 elements computed by a single thread and held in physical vector registers.
+3. Memory Tiling: Accumulation over the inner dimension K using tiles of 16 elements loaded into Local Data Share.
+4. Double Buffering: Ping-pong buffering in shared memory to overlap global memory load latency with arithmetic execution.
+
+```wgsl
+// WGSL GEMM Inner Micro-Pipeline
+for (var k = 0u; k < 16u; k = k + 1u) {
+    let b_vec = tile_b[read_buf][k][col];
+    let a0 = tile_a[read_buf][row + 0u][k];
+    let a1 = tile_a[read_buf][row + 1u][k];
+    let a2 = tile_a[read_buf][row + 2u][k];
+    let a3 = tile_a[read_buf][row + 3u][k];
+
+    acc0 = fma(vec4<f32>(a0), b_vec, acc0);
+    acc1 = fma(vec4<f32>(a1), b_vec, acc1);
+    acc2 = fma(vec4<f32>(a2), b_vec, acc2);
+    acc3 = fma(vec4<f32>(a3), b_vec, acc3);
+}
+```
+
+## Section 4: Vulkan Compute Pipeline and Zero-Allocation Runtime
+Vulkan Compute provides direct, low-overhead access to modern GPU hardware. Unlike graphics pipelines that require render passes and framebuffers, a compute pipeline consists solely of compute shader stages operating on raw storage buffers and uniform buffers.
+
+In high-performance training engines:
+- All compute pipelines are compiled ahead of time into GPU-specific bytecode.
+- All uniform buffers and bind groups are pre-allocated and baked into device memory.
+- Command buffers are recorded and submitted to the hardware queue without dynamic allocations on the host CPU.
+- Synchronization between dependent compute dispatches is handled via pipeline barriers in command buffers.
+
+```rust
+pub fn submit_training_step(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    pipelines: &ComputePipelines,
+    bind_groups: &PrebakedBindGroups,
+) {
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("Training Step"),
+    });
+
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+        pass.set_pipeline(&pipelines.gemm_forward);
+        pass.set_bind_group(0, &bind_groups.qkv_forward, &[]);
+        pass.dispatch_workgroups(4, 64, 1);
+    }
+
+    queue.submit(std::iter::once(encoder.finish()));
+}
+```
+
+## Section 5: The AdamW Optimization Algorithm
+The Adaptive Moment Estimation with Decoupled Weight Decay (AdamW) algorithm updates neural network parameters by maintaining exponential moving averages of gradients and squared gradients.
+
+For a parameter vector theta, gradient g, step t, learning rate alpha, decay factor beta1, and squared decay factor beta2:
+1. Update first moment vector: m_t = beta1 * m_{t-1} + (1 - beta1) * g_t
+2. Update second moment vector: v_t = beta2 * v_{t-1} + (1 - beta2) * g_t^2
+3. Compute bias-corrected first moment: m_hat = m_t / (1 - beta1^t)
+4. Compute bias-corrected second moment: v_hat = v_t / (1 - beta2^t)
+5. Apply decoupled weight decay: theta = theta * (1 - alpha * weight_decay)
+6. Apply gradient update step: theta = theta - alpha * (m_hat / (sqrt(v_hat) + epsilon))
+
+When executed entirely on the GPU, all AdamW computations are vectorized using 128-bit vector memory operations (vec4<f32>), processing four parameter elements simultaneously per lane.
+
+## Section 6: Rotary Position Embeddings (RoPE)
+Rotary Position Embeddings inject relative positional information into the self-attention mechanism by rotating query and key vectors in two-dimensional slices.
+
+For a token at position m and feature pair (x0, x1) at channel dimension 2i:
+- theta_i = 10000^(-2i / d)
+- angle = m * theta_i
+- rotated_x0 = x0 * cos(angle) - x1 * sin(angle)
+- rotated_x1 = x0 * sin(angle) + x1 * cos(angle)
+
+During backpropagation, the backward rotation simply negates the rotation angle, which is efficiently implemented in the same compute shader by passing a sign parameter equal to negative one.
+
+## Section 7: SwiGLU Activation Function
+The Swish Gated Linear Unit (SwiGLU) combines the Swish activation function with linear gating. Given an intermediate projection split into two equal halves, gate and up:
+- swish(gate) = gate * sigmoid(gate) = gate / (1 + exp(-gate))
+- swiglu_output = swish(gate) * up
+
+The backward derivative with respect to gate and up:
+- d_up = grad * swish(gate)
+- d_gate = grad * up * sigmoid(gate) * (1 + gate * (1 - sigmoid(gate)))
+
+Both forward and backward passes execute in a single fused compute pass operating on 128-bit vector registers to maximize operational arithmetic intensity.
+
+# PolarisThink LLM Training Corpus: Architecture, Systems Programming, and High Performance Computing
+
+## Section 1: GPU Architecture and Hardware Execution Models
+The AMD Radeon RX 580 graphics processing unit is based on the Polaris 20 architecture with the Ellesmere silicon core. It belongs to the fourth generation of Graphics Core Next (GCN 4.0), internally designated as gfx800. The architecture is engineered around 36 Compute Units (CUs), with each Compute Unit housing four 16-lane vector arithmetic logic units (SIMD-16), totaling 2304 stream processors. The theoretical peak single-precision floating-point performance of this processor is 6.17 TFLOPS running at 1340 megahertz boost clock.
+
+The memory subsystem features a 256-bit wide GDDR5 memory interface delivering up to 256 gigabytes per second of memory bandwidth across eight 32-bit memory channels. Memory access latency is approximately 300 to 400 clock cycles. To hide this latency, the GCN architecture relies on massive hardware multithreading organized into wavefronts. A wavefront consists of 64 threads executing in lockstep across a single SIMD-16 unit over four consecutive clock cycles. Each Compute Unit possesses 64 kilobytes of dedicated Local Data Share (LDS) partitioned into 32 independent memory banks of 4 bytes each. Accessing LDS without bank conflicts requires careful memory stride alignment.
+
+```rust
+// Rust implementation of a GCN 4.0 compute unit model
+pub struct ComputeUnit {
+    pub id: u32,
+    pub simd_units: [Simd16; 4],
+    pub lds_memory: [u32; 16384],
+    pub active_wavefronts: u32,
+}
+
+impl ComputeUnit {
+    pub fn new(id: u32) -> Self {
+        Self {
+            id,
+            simd_units: [Simd16::new(); 4],
+            lds_memory: [0; 16384],
+            active_wavefronts: 0,
+        }
+    }
+
+    pub fn dispatch_wavefront(&mut self, wave: Wavefront) {
+        let simd_idx = (self.active_wavefronts % 4) as usize;
+        self.simd_units[simd_idx].schedule(wave);
+        self.active_wavefronts += 1;
+    }
+}
+```
+
+## Section 2: Transformer Neural Network Architecture and Autograd
+A modern autoregressive language model consists of an embedding layer, multiple Transformer decoder blocks, a final normalization layer, and a linear language model head projecting hidden states onto the vocabulary distribution.
+
+Each Transformer decoder block contains two primary sub-layers:
+1. Multi-Head Causal Self-Attention with Rotary Position Embeddings (RoPE).
+2. A Feed-Forward Network using SwiGLU gated activation functions.
+
+Root Mean Square Normalization (RMSNorm) is applied at the input of each sub-layer. Residual skip connections wrap around both the attention mechanism and the feed-forward network to ensure stable gradient flow during backpropagation.
+
+```rust
+pub struct TransformerBlock {
+    pub layer_id: usize,
+    pub hidden_dim: usize,
+    pub num_heads: usize,
+    pub head_dim: usize,
+    pub intermediate_dim: usize,
+}
+
+impl TransformerBlock {
+    pub fn forward(&self, x: &[f32], weights: &BlockWeights) -> Vec<f32> {
+        let norm1 = rms_norm(x, &weights.attn_norm);
+        let qkv = gemm_forward(&norm1, &weights.w_qkv);
+        let attn_out = causal_self_attention(&qkv, self.num_heads, self.head_dim);
+        let proj = gemm_forward(&attn_out, &weights.w_o);
+        let res1 = add_vectors(x, &proj);
+
+        let norm2 = rms_norm(&res1, &weights.mlp_norm);
+        let gate_up = gemm_forward(&norm2, &weights.w_gate_up);
+        let swiglu = compute_swiglu(&gate_up);
+        let down = gemm_forward(&swiglu, &weights.w_down);
+        add_vectors(&res1, &down)
+    }
+}
+```
+
+## Section 3: High Performance Matrix Multiplication (GEMM)
+Matrix multiplication represents the dominant computational workload in neural network training and inference. For two matrices A of dimensions M by K and B of dimensions K by N, the product matrix C has dimensions M by N. The total number of floating-point operations is exactly two times M times K times N.
+
+To achieve maximum throughput on GPU hardware, computations must be tiled into hierarchical blocks:
+1. Workgroup Tile: A submatrix of size 64 by 64 elements computed by a cooperative workgroup of 256 threads.
+2. Thread Tile: A micro-matrix of size 4 by 4 elements computed by a single thread and held in physical vector registers.
+3. Memory Tiling: Accumulation over the inner dimension K using tiles of 16 elements loaded into Local Data Share.
+4. Double Buffering: Ping-pong buffering in shared memory to overlap global memory load latency with arithmetic execution.
+
+```wgsl
+// WGSL GEMM Inner Micro-Pipeline
+for (var k = 0u; k < 16u; k = k + 1u) {
+    let b_vec = tile_b[read_buf][k][col];
+    let a0 = tile_a[read_buf][row + 0u][k];
+    let a1 = tile_a[read_buf][row + 1u][k];
+    let a2 = tile_a[read_buf][row + 2u][k];
+    let a3 = tile_a[read_buf][row + 3u][k];
+
+    acc0 = fma(vec4<f32>(a0), b_vec, acc0);
+    acc1 = fma(vec4<f32>(a1), b_vec, acc1);
+    acc2 = fma(vec4<f32>(a2), b_vec, acc2);
+    acc3 = fma(vec4<f32>(a3), b_vec, acc3);
+}
+```
+
+## Section 4: Vulkan Compute Pipeline and Zero-Allocation Runtime
+Vulkan Compute provides direct, low-overhead access to modern GPU hardware. Unlike graphics pipelines that require render passes and framebuffers, a compute pipeline consists solely of compute shader stages operating on raw storage buffers and uniform buffers.
+
+In high-performance training engines:
+- All compute pipelines are compiled ahead of time into GPU-specific bytecode.
+- All uniform buffers and bind groups are pre-allocated and baked into device memory.
+- Command buffers are recorded and submitted to the hardware queue without dynamic allocations on the host CPU.
+- Synchronization between dependent compute dispatches is handled via pipeline barriers in command buffers.
+
+```rust
+pub fn submit_training_step(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    pipelines: &ComputePipelines,
+    bind_groups: &PrebakedBindGroups,
+) {
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("Training Step"),
+    });
+
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+        pass.set_pipeline(&pipelines.gemm_forward);
+        pass.set_bind_group(0, &bind_groups.qkv_forward, &[]);
+        pass.dispatch_workgroups(4, 64, 1);
+    }
+
+    queue.submit(std::iter::once(encoder.finish()));
+}
+```
+
+## Section 5: The AdamW Optimization Algorithm
+The Adaptive Moment Estimation with Decoupled Weight Decay (AdamW) algorithm updates neural network parameters by maintaining exponential moving averages of gradients and squared gradients.
+
+For a parameter vector theta, gradient g, step t, learning rate alpha, decay factor beta1, and squared decay factor beta2:
+1. Update first moment vector: m_t = beta1 * m_{t-1} + (1 - beta1) * g_t
+2. Update second moment vector: v_t = beta2 * v_{t-1} + (1 - beta2) * g_t^2
+3. Compute bias-corrected first moment: m_hat = m_t / (1 - beta1^t)
+4. Compute bias-corrected second moment: v_hat = v_t / (1 - beta2^t)
+5. Apply decoupled weight decay: theta = theta * (1 - alpha * weight_decay)
+6. Apply gradient update step: theta = theta - alpha * (m_hat / (sqrt(v_hat) + epsilon))
+
+When executed entirely on the GPU, all AdamW computations are vectorized using 128-bit vector memory operations (vec4<f32>), processing four parameter elements simultaneously per lane.
+
+## Section 6: Rotary Position Embeddings (RoPE)
+Rotary Position Embeddings inject relative positional information into the self-attention mechanism by rotating query and key vectors in two-dimensional slices.
+
+For a token at position m and feature pair (x0, x1) at channel dimension 2i:
+- theta_i = 10000^(-2i / d)
+- angle = m * theta_i
+- rotated_x0 = x0 * cos(angle) - x1 * sin(angle)
+- rotated_x1 = x0 * sin(angle) + x1 * cos(angle)
+
+During backpropagation, the backward rotation simply negates the rotation angle, which is efficiently implemented in the same compute shader by passing a sign parameter equal to negative one.
+
+## Section 7: SwiGLU Activation Function
+The Swish Gated Linear Unit (SwiGLU) combines the Swish activation function with linear gating. Given an intermediate projection split into two equal halves, gate and up:
+- swish(gate) = gate * sigmoid(gate) = gate / (1 + exp(-gate))
+- swiglu_output = swish(gate) * up
+
+The backward derivative with respect to gate and up:
+- d_up = grad * swish(gate)
+- d_gate = grad * up * sigmoid(gate) * (1 + gate * (1 - sigmoid(gate)))
+
+Both forward and backward passes execute in a single fused compute pass operating on 128-bit vector registers to maximize operational arithmetic intensity.
+
+# PolarisThink LLM Training Corpus: Architecture, Systems Programming, and High Performance Computing
+
+## Section 1: GPU Architecture and Hardware Execution Models
+The AMD Radeon RX 580 graphics processing unit is based on the Polaris 20 architecture with the Ellesmere silicon core. It belongs to the fourth generation of Graphics Core Next (GCN 4.0), internally designated as gfx800. The architecture is engineered around 36 Compute Units (CUs), with each Compute Unit housing four 16-lane vector arithmetic logic units (SIMD-16), totaling 2304 stream processors. The theoretical peak single-precision floating-point performance of this processor is 6.17 TFLOPS running at 1340 megahertz boost clock.
+
+The memory subsystem features a 256-bit wide GDDR5 memory interface delivering up to 256 gigabytes per second of memory bandwidth across eight 32-bit memory channels. Memory access latency is approximately 300 to 400 clock cycles. To hide this latency, the GCN architecture relies on massive hardware multithreading organized into wavefronts. A wavefront consists of 64 threads executing in lockstep across a single SIMD-16 unit over four consecutive clock cycles. Each Compute Unit possesses 64 kilobytes of dedicated Local Data Share (LDS) partitioned into 32 independent memory banks of 4 bytes each. Accessing LDS without bank conflicts requires careful memory stride alignment.
+
+```rust
+// Rust implementation of a GCN 4.0 compute unit model
+pub struct ComputeUnit {
+    pub id: u32,
+    pub simd_units: [Simd16; 4],
+    pub lds_memory: [u32; 16384],
+    pub active_wavefronts: u32,
+}
+
+impl ComputeUnit {
+    pub fn new(id: u32) -> Self {
+        Self {
+            id,
+            simd_units: [Simd16::new(); 4],
+            lds_memory: [0; 16384],
+            active_wavefronts: 0,
+        }
+    }
+
+    pub fn dispatch_wavefront(&mut self, wave: Wavefront) {
+        let simd_idx = (self.active_wavefronts % 4) as usize;
+        self.simd_units[simd_idx].schedule(wave);
+        self.active_wavefronts += 1;
+    }
+}
+```
+
+## Section 2: Transformer Neural Network Architecture and Autograd
+A modern autoregressive language model consists of an embedding layer, multiple Transformer decoder blocks, a final normalization layer, and a linear language model head projecting hidden states onto the vocabulary distribution.
+
+Each Transformer decoder block contains two primary sub-layers:
+1. Multi-Head Causal Self-Attention with Rotary Position Embeddings (RoPE).
+2. A Feed-Forward Network using SwiGLU gated activation functions.
+
+Root Mean Square Normalization (RMSNorm) is applied at the input of each sub-layer. Residual skip connections wrap around both the attention mechanism and the feed-forward network to ensure stable gradient flow during backpropagation.
+
+```rust
+pub struct TransformerBlock {
+    pub layer_id: usize,
+    pub hidden_dim: usize,
+    pub num_heads: usize,
+    pub head_dim: usize,
+    pub intermediate_dim: usize,
+}
+
+impl TransformerBlock {
+    pub fn forward(&self, x: &[f32], weights: &BlockWeights) -> Vec<f32> {
+        let norm1 = rms_norm(x, &weights.attn_norm);
+        let qkv = gemm_forward(&norm1, &weights.w_qkv);
+        let attn_out = causal_self_attention(&qkv, self.num_heads, self.head_dim);
+        let proj = gemm_forward(&attn_out, &weights.w_o);
+        let res1 = add_vectors(x, &proj);
+
+        let norm2 = rms_norm(&res1, &weights.mlp_norm);
+        let gate_up = gemm_forward(&norm2, &weights.w_gate_up);
+        let swiglu = compute_swiglu(&gate_up);
+        let down = gemm_forward(&swiglu, &weights.w_down);
+        add_vectors(&res1, &down)
+    }
+}
+```
+
+## Section 3: High Performance Matrix Multiplication (GEMM)
+Matrix multiplication represents the dominant computational workload in neural network training and inference. For two matrices A of dimensions M by K and B of dimensions K by N, the product matrix C has dimensions M by N. The total number of floating-point operations is exactly two times M times K times N.
+
+To achieve maximum throughput on GPU hardware, computations must be tiled into hierarchical blocks:
+1. Workgroup Tile: A submatrix of size 64 by 64 elements computed by a cooperative workgroup of 256 threads.
+2. Thread Tile: A micro-matrix of size 4 by 4 elements computed by a single thread and held in physical vector registers.
+3. Memory Tiling: Accumulation over the inner dimension K using tiles of 16 elements loaded into Local Data Share.
+4. Double Buffering: Ping-pong buffering in shared memory to overlap global memory load latency with arithmetic execution.
+
+```wgsl
+// WGSL GEMM Inner Micro-Pipeline
+for (var k = 0u; k < 16u; k = k + 1u) {
+    let b_vec = tile_b[read_buf][k][col];
+    let a0 = tile_a[read_buf][row + 0u][k];
+    let a1 = tile_a[read_buf][row + 1u][k];
+    let a2 = tile_a[read_buf][row + 2u][k];
+    let a3 = tile_a[read_buf][row + 3u][k];
+
+    acc0 = fma(vec4<f32>(a0), b_vec, acc0);
+    acc1 = fma(vec4<f32>(a1), b_vec, acc1);
+    acc2 = fma(vec4<f32>(a2), b_vec, acc2);
+    acc3 = fma(vec4<f32>(a3), b_vec, acc3);
+}
+```
+
+## Section 4: Vulkan Compute Pipeline and Zero-Allocation Runtime
+Vulkan Compute provides direct, low-overhead access to modern GPU hardware. Unlike graphics pipelines that require render passes and framebuffers, a compute pipeline consists solely of compute shader stages operating on raw storage buffers and uniform buffers.
+
+In high-performance training engines:
+- All compute pipelines are compiled ahead of time into GPU-specific bytecode.
+- All uniform buffers and bind groups are pre-allocated and baked into device memory.
+- Command buffers are recorded and submitted to the hardware queue without dynamic allocations on the host CPU.
+- Synchronization between dependent compute dispatches is handled via pipeline barriers in command buffers.
+
+```rust
+pub fn submit_training_step(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    pipelines: &ComputePipelines,
+    bind_groups: &PrebakedBindGroups,
+) {
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("Training Step"),
+    });
+
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+        pass.set_pipeline(&pipelines.gemm_forward);
+        pass.set_bind_group(0, &bind_groups.qkv_forward, &[]);
+        pass.dispatch_workgroups(4, 64, 1);
+    }
+
+    queue.submit(std::iter::once(encoder.finish()));
+}
+```
+
+## Section 5: The AdamW Optimization Algorithm
+The Adaptive Moment Estimation with Decoupled Weight Decay (AdamW) algorithm updates neural network parameters by maintaining exponential moving averages of gradients and squared gradients.
+
+For a parameter vector theta, gradient g, step t, learning rate alpha, decay factor beta1, and squared decay factor beta2:
+1. Update first moment vector: m_t = beta1 * m_{t-1} + (1 - beta1) * g_t
+2. Update second moment vector: v_t = beta2 * v_{t-1} + (1 - beta2) * g_t^2
+3. Compute bias-corrected first moment: m_hat = m_t / (1 - beta1^t)
+4. Compute bias-corrected second moment: v_hat = v_t / (1 - beta2^t)
+5. Apply decoupled weight decay: theta = theta * (1 - alpha * weight_decay)
+6. Apply gradient update step: theta = theta - alpha * (m_hat / (sqrt(v_hat) + epsilon))
+
+When executed entirely on the GPU, all AdamW computations are vectorized using 128-bit vector memory operations (vec4<f32>), processing four parameter elements simultaneously per lane.
+
+## Section 6: Rotary Position Embeddings (RoPE)
+Rotary Position Embeddings inject relative positional information into the self-attention mechanism by rotating query and key vectors in two-dimensional slices.
+
+For a token at position m and feature pair (x0, x1) at channel dimension 2i:
+- theta_i = 10000^(-2i / d)
+- angle = m * theta_i
+- rotated_x0 = x0 * cos(angle) - x1 * sin(angle)
+- rotated_x1 = x0 * sin(angle) + x1 * cos(angle)
+
+During backpropagation, the backward rotation simply negates the rotation angle, which is efficiently implemented in the same compute shader by passing a sign parameter equal to negative one.
+
+## Section 7: SwiGLU Activation Function
+The Swish Gated Linear Unit (SwiGLU) combines the Swish activation function with linear gating. Given an intermediate projection split into two equal halves, gate and up:
+- swish(gate) = gate * sigmoid(gate) = gate / (1 + exp(-gate))
+- swiglu_output = swish(gate) * up
+
+The backward derivative with respect to gate and up:
+- d_up = grad * swish(gate)
+- d_gate = grad * up * sigmoid(gate) * (1 + gate * (1 - sigmoid(gate)))
+
+Both forward and backward passes execute in a single fused compute pass operating on 128-bit vector registers to maximize operational arithmetic intensity.
+
+# PolarisThink LLM Training Corpus: Architecture, Systems Programming, and High Performance Computing
+
+## Section 1: GPU Architecture and Hardware Execution Models
+The AMD Radeon RX 580 graphics processing unit is based on the Polaris 20 architecture with the Ellesmere silicon core. It belongs to the fourth generation of Graphics Core Next (GCN 4.0), internally designated as gfx800. The architecture is engineered around 36 Compute Units (CUs), with each Compute Unit housing four 16-lane vector arithmetic logic units (SIMD-16), totaling 2304 stream processors. The theoretical peak single-precision floating-point performance of this processor is 6.17 TFLOPS running at 1340 megahertz boost clock.
+
+The memory subsystem features a 256-bit wide GDDR5 memory interface delivering up to 256 gigabytes per second of memory bandwidth across eight 32-bit memory channels. Memory access latency is approximately 300 to 400 clock cycles. To hide this latency, the GCN architecture relies on massive hardware multithreading organized into wavefronts. A wavefront consists of 64 threads executing in lockstep across a single SIMD-16 unit over four consecutive clock cycles. Each Compute Unit possesses 64 kilobytes of dedicated Local Data Share (LDS) partitioned into 32 independent memory banks of 4 bytes each. Accessing LDS without bank conflicts requires careful memory stride alignment.
+
+```rust
+// Rust implementation of a GCN 4.0 compute unit model
+pub struct ComputeUnit {
+    pub id: u32,
+    pub simd_units: [Simd16; 4],
+    pub lds_memory: [u32; 16384],
+    pub active_wavefronts: u32,
+}
+
+impl ComputeUnit {
+    pub fn new(id: u32) -> Self {
+        Self {
+            id,
+            simd_units: [Simd16::new(); 4],
+            lds_memory: [0; 16384],
+            active_wavefronts: 0,
+        }
+    }
+
+    pub fn dispatch_wavefront(&mut self, wave: Wavefront) {
+        let simd_idx = (self.active_wavefronts % 4) as usize;
+        self.simd_units[simd_idx].schedule(wave);
+        self.active_wavefronts += 1;
+    }
+}
+```
+
+## Section 2: Transformer Neural Network Architecture and Autograd
+A modern autoregressive language model consists of an embedding layer, multiple Transformer decoder blocks, a final normalization layer, and a linear language model head projecting hidden states onto the vocabulary distribution.
+
+Each Transformer decoder block contains two primary sub-layers:
+1. Multi-Head Causal Self-Attention with Rotary Position Embeddings (RoPE).
+2. A Feed-Forward Network using SwiGLU gated activation functions.
+
+Root Mean Square Normalization (RMSNorm) is applied at the input of each sub-layer. Residual skip connections wrap around both the attention mechanism and the feed-forward network to ensure stable gradient flow during backpropagation.
+
+```rust
+pub struct TransformerBlock {
+    pub layer_id: usize,
+    pub hidden_dim: usize,
+    pub num_heads: usize,
+    pub head_dim: usize,
+    pub intermediate_dim: usize,
+}
+
+impl TransformerBlock {
+    pub fn forward(&self, x: &[f32], weights: &BlockWeights) -> Vec<f32> {
+        let norm1 = rms_norm(x, &weights.attn_norm);
+        let qkv = gemm_forward(&norm1, &weights.w_qkv);
+        let attn_out = causal_self_attention(&qkv, self.num_heads, self.head_dim);
+        let proj = gemm_forward(&attn_out, &weights.w_o);
+        let res1 = add_vectors(x, &proj);
+
+        let norm2 = rms_norm(&res1, &weights.mlp_norm);
+        let gate_up = gemm_forward(&norm2, &weights.w_gate_up);
+        let swiglu = compute_swiglu(&gate_up);
+        let down = gemm_forward(&swiglu, &weights.w_down);
+        add_vectors(&res1, &down)
+    }
+}
+```
+
+## Section 3: High Performance Matrix Multiplication (GEMM)
+Matrix multiplication represents the dominant computational workload in neural network training and inference. For two matrices A of dimensions M by K and B of dimensions K by N, the product matrix C has dimensions M by N. The total number of floating-point operations is exactly two times M times K times N.
+
+To achieve maximum throughput on GPU hardware, computations must be tiled into hierarchical blocks:
+1. Workgroup Tile: A submatrix of size 64 by 64 elements computed by a cooperative workgroup of 256 threads.
+2. Thread Tile: A micro-matrix of size 4 by 4 elements computed by a single thread and held in physical vector registers.
+3. Memory Tiling: Accumulation over the inner dimension K using tiles of 16 elements loaded into Local Data Share.
+4. Double Buffering: Ping-pong buffering in shared memory to overlap global memory load latency with arithmetic execution.
+
+```wgsl
+// WGSL GEMM Inner Micro-Pipeline
+for (var k = 0u; k < 16u; k = k + 1u) {
+    let b_vec = tile_b[read_buf][k][col];
+    let a0 = tile_a[read_buf][row + 0u][k];
+    let a1 = tile_a[read_buf][row + 1u][k];
+    let a2 = tile_a[read_buf][row + 2u][k];
+    let a3 = tile_a[read_buf][row + 3u][k];
+
+    acc0 = fma(vec4<f32>(a0), b_vec, acc0);
+    acc1 = fma(vec4<f32>(a1), b_vec, acc1);
+    acc2 = fma(vec4<f32>(a2), b_vec, acc2);
+    acc3 = fma(vec4<f32>(a3), b_vec, acc3);
+}
+```
+
+## Section 4: Vulkan Compute Pipeline and Zero-Allocation Runtime
+Vulkan Compute provides direct, low-overhead access to modern GPU hardware. Unlike graphics pipelines that require render passes and framebuffers, a compute pipeline consists solely of compute shader stages operating on raw storage buffers and uniform buffers.
+
+In high-performance training engines:
+- All compute pipelines are compiled ahead of time into GPU-specific bytecode.
+- All uniform buffers and bind groups are pre-allocated and baked into device memory.
+- Command buffers are recorded and submitted to the hardware queue without dynamic allocations on the host CPU.
+- Synchronization between dependent compute dispatches is handled via pipeline barriers in command buffers.
+
+```rust
+pub fn submit_training_step(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    pipelines: &ComputePipelines,
+    bind_groups: &PrebakedBindGroups,
+) {
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("Training Step"),
+    });
+
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+        pass.set_pipeline(&pipelines.gemm_forward);
+        pass.set_bind_group(0, &bind_groups.qkv_forward, &[]);
+        pass.dispatch_workgroups(4, 64, 1);
+    }
+
+    queue.submit(std::iter::once(encoder.finish()));
+}
+```
+
+## Section 5: The AdamW Optimization Algorithm
+The Adaptive Moment Estimation with Decoupled Weight Decay (AdamW) algorithm updates neural network parameters by maintaining exponential moving averages of gradients and squared gradients.
+
+For a parameter vector theta, gradient g, step t, learning rate alpha, decay factor beta1, and squared decay factor beta2:
+1. Update first moment vector: m_t = beta1 * m_{t-1} + (1 - beta1) * g_t
+2. Update second moment vector: v_t = beta2 * v_{t-1} + (1 - beta2) * g_t^2
+3. Compute bias-corrected first moment: m_hat = m_t / (1 - beta1^t)
+4. Compute bias-corrected second moment: v_hat = v_t / (1 - beta2^t)
+5. Apply decoupled weight decay: theta = theta * (1 - alpha * weight_decay)
+6. Apply gradient update step: theta = theta - alpha * (m_hat / (sqrt(v_hat) + epsilon))
+
+When executed entirely on the GPU, all AdamW computations are vectorized using 128-bit vector memory operations (vec4<f32>), processing four parameter elements simultaneously per lane.
+
+## Section 6: Rotary Position Embeddings (RoPE)
+Rotary Position Embeddings inject relative positional information into the self-attention mechanism by rotating query and key vectors in two-dimensional slices.
+
+For a token at position m and feature pair (x0, x1) at channel dimension 2i:
+- theta_i = 10000^(-2i / d)
+- angle = m * theta_i
+- rotated_x0 = x0 * cos(angle) - x1 * sin(angle)
+- rotated_x1 = x0 * sin(angle) + x1 * cos(angle)
+
+During backpropagation, the backward rotation simply negates the rotation angle, which is efficiently implemented in the same compute shader by passing a sign parameter equal to negative one.
+
+## Section 7: SwiGLU Activation Function
+The Swish Gated Linear Unit (SwiGLU) combines the Swish activation function with linear gating. Given an intermediate projection split into two equal halves, gate and up:
+- swish(gate) = gate * sigmoid(gate) = gate / (1 + exp(-gate))
+- swiglu_output = swish(gate) * up
+
+The backward derivative with respect to gate and up:
+- d_up = grad * swish(gate)
+- d_gate = grad * up * sigmoid(gate) * (1 + gate * (1 - sigmoid(gate)))
+
+Both forward and backward passes execute in a single fused compute pass operating on 128-bit vector registers to maximize operational arithmetic intensity.
+

@@ -1,0 +1,206 @@
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "PolarisThink",
+    author = "AI RHAMZ",
+    version = "1.0.0",
+    about = "Ultra-Fast LLM Training Engine Engineered for AMD Radeon RX 580 (Polaris GCN 4.0) via Vulkan Compute"
+)]
+pub struct PolarisCli {
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Commands {
+    /// Train a Transformer LLM model from scratch on RX 580
+    Train(TrainArgs),
+
+    /// Generate text tokens using a trained checkpoint on RX 580
+    Generate(GenerateArgs),
+
+    /// Run Polaris GCN 4.0 Wave64 Compute & Memory Bandwidth Benchmark
+    Bench(BenchArgs),
+
+    /// Display physical AMD Radeon RX 580 Vulkan Hardware Architecture & Limits
+    Info,
+}
+
+#[derive(Parser, Debug)]
+pub struct TrainArgs {
+    /// Hidden dimension of Transformer (must be divisible by num_heads)
+    #[arg(long, default_value_t = 256)]
+    pub hidden_dim: usize,
+
+    /// Intermediate feed-forward dimension (SwiGLU)
+    #[arg(long, default_value_t = 512)]
+    pub intermediate_dim: usize,
+
+    /// Number of Transformer blocks
+    #[arg(long, default_value_t = 4)]
+    pub num_layers: usize,
+
+    /// Number of attention heads
+    #[arg(long, default_value_t = 4)]
+    pub num_heads: usize,
+
+    /// Context sequence length (tokens per sample)
+    #[arg(long, default_value_t = 64)]
+    pub seq_len: usize,
+
+    /// Training batch size (Polaris 8GB GDDR5 optimal: 64 to 256)
+    #[arg(long, default_value_t = 64)]
+    pub batch_size: usize,
+
+    /// Total training steps
+    #[arg(long, default_value_t = 50)]
+    pub steps: usize,
+
+    /// Maximum learning rate
+    #[arg(long, default_value_t = 2e-3)]
+    pub lr: f32,
+
+    /// Minimum learning rate after cosine decay
+    #[arg(long, default_value_t = 1e-5)]
+    pub lr_min: f32,
+
+    /// Linear warmup steps
+    #[arg(long, default_value_t = 10)]
+    pub warmup_steps: usize,
+
+    /// AdamW weight decay
+    #[arg(long, default_value_t = 0.01)]
+    pub weight_decay: f32,
+
+    /// Clip the global gradient norm to this value (0 disables clipping)
+    #[arg(long, default_value_t = 1.0)]
+    pub grad_clip: f32,
+
+    /// Disable per-head QK-Norm (the model trains without it, as before)
+    #[arg(long)]
+    pub no_qk_norm: bool,
+
+    /// Muon learning rate for the hidden matrices (0 = plain AdamW for everything)
+    #[arg(long, default_value_t = 0.0)]
+    pub muon_lr: f32,
+
+    /// Print a per-kernel GPU time breakdown for this training step (needs timestamp queries)
+    #[arg(long)]
+    pub profile_step: Option<usize>,
+
+    /// Log telemetry to console every N steps
+    #[arg(long, default_value_t = 5)]
+    pub log_every: usize,
+
+    /// Save model checkpoint every N steps
+    #[arg(long, default_value_t = 25)]
+    pub save_every: usize,
+
+    /// Optional path to custom text dataset (UTF-8)
+    #[arg(long)]
+    pub data_file: Option<PathBuf>,
+
+    /// Optional path to BPE tokenizer assets JSON file (e.g. bpe_assets_1024.json)
+    #[arg(long)]
+    pub bpe_assets: Option<PathBuf>,
+
+    /// Optional path to lexicon/book file for online Semantic Critic & Hallucination Penalty
+    #[arg(long)]
+    pub critic_file: Option<PathBuf>,
+
+    /// Run online Critic evaluation & semantic correction every N steps
+    #[arg(long, default_value_t = 40)]
+    pub probe_every: usize,
+
+    /// Checkpoint output directory
+    #[arg(long, default_value = "checkpoints")]
+    pub checkpoint_dir: PathBuf,
+
+    /// JSONL file path for persistent telemetry logs
+    #[arg(long, default_value = "training_metrics.jsonl")]
+    pub metrics_file: PathBuf,
+}
+
+#[derive(Parser, Debug)]
+pub struct GenerateArgs {
+    /// Path to binary checkpoint file (.bin)
+    #[arg(long, default_value = "checkpoints/polaris_model_step_20.bin")]
+    pub checkpoint: PathBuf,
+
+    /// Text prompt to seed generation
+    #[arg(long, default_value = "Polaris")]
+    pub prompt: String,
+
+    /// Number of tokens to generate
+    #[arg(long, default_value_t = 64)]
+    pub max_tokens: usize,
+
+    /// Sampling temperature (higher = more random)
+    #[arg(long, default_value_t = 0.8)]
+    pub temperature: f32,
+
+    /// Hidden dimension
+    #[arg(long, default_value_t = 256)]
+    pub hidden_dim: usize,
+
+    /// Intermediate feed-forward dimension (SwiGLU)
+    #[arg(long, default_value_t = 512)]
+    pub intermediate_dim: usize,
+
+    /// Number of Transformer blocks
+    #[arg(long, default_value_t = 4)]
+    pub num_layers: usize,
+
+    /// Number of attention heads
+    #[arg(long, default_value_t = 4)]
+    pub num_heads: usize,
+
+    /// Repetition penalty factor (1.0 = none, 1.2 - 1.5 = recommended)
+    #[arg(long, default_value_t = 1.35)]
+    pub repetition_penalty: f32,
+
+    /// Optional path to vocabulary/book text file for lexical grounding penalty
+    #[arg(long)]
+    pub vocab_file: Option<PathBuf>,
+
+    /// Optional path to BPE tokenizer assets JSON file (e.g. bpe_assets_1024.json)
+    #[arg(long)]
+    pub bpe_assets: Option<PathBuf>,
+
+    /// Context sequence length
+    #[arg(long, default_value_t = 256)]
+    pub seq_len: usize,
+
+    /// Top-K sampling threshold (0 = disabled)
+    #[arg(long, default_value_t = 40)]
+    pub top_k: usize,
+
+    /// Disable per-head QK-Norm: required for checkpoints trained before QK-Norm was added
+    #[arg(long)]
+    pub no_qk_norm: bool,
+
+    /// Soft penalty applied to token branches that form non-existent word prefixes
+    #[arg(long, default_value_t = 2.0)]
+    pub vocab_penalty: f32,
+
+    /// Dynamic min-p threshold (prunes tokens with prob < min_p * max_p)
+    #[arg(long, default_value_t = 0.05)]
+    pub min_p: f32,
+}
+
+#[derive(Parser, Debug)]
+pub struct BenchArgs {
+    /// Matrix dimension for Tiled GEMM benchmark (e.g. 1024, 2048)
+    #[arg(long, default_value_t = 1024)]
+    pub matrix_dim: usize,
+
+    /// Number of benchmark warmup iterations
+    #[arg(long, default_value_t = 10)]
+    pub warmup_iters: usize,
+
+    /// Number of benchmark timed iterations
+    #[arg(long, default_value_t = 50)]
+    pub bench_iters: usize,
+}
