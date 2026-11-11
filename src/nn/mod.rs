@@ -14,7 +14,7 @@ mod param;
 mod uniforms;
 
 pub use config::ModelConfig;
-pub use model::PolarisTransformer;
+pub use model::{OptimConfig, PolarisTransformer};
 pub use param::Parameter;
 pub(crate) use uniforms::{make_bind_group, make_uniform_buf};
-pub use uniforms::{AddTensorsUniforms, GemmUniforms};
+pub use uniforms::{AddTensorsUniforms, AttnUniforms, GemmUniforms};

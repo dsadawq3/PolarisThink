@@ -107,6 +107,47 @@ pub struct TrainArgs {
     #[arg(long, default_value_t = 0.0)]
     pub muon_lr: f32,
 
+    /// Muon momentum (only read when --muon-lr > 0)
+    #[arg(long, default_value_t = 0.95)]
+    pub muon_momentum: f32,
+
+    /// AdamW second-moment decay
+    #[arg(long, default_value_t = 0.95)]
+    pub beta2: f32,
+
+    /// AdamW epsilon
+    #[arg(long, default_value_t = 1e-8)]
+    pub adam_eps: f32,
+
+    /// Micro-batches accumulated per optimizer step (effective batch = batch-size * accum)
+    #[arg(long, default_value_t = 1)]
+    pub accum: usize,
+
+    /// Keep the GPU busy for this percentage of wall-clock time (100 = no pacing).
+    /// 70-85 keeps an RX 580 cool, quiet and below the thermal throttle point.
+    #[arg(long, default_value_t = 100.0)]
+    pub gpu_duty: f32,
+
+    /// Extra fixed sleep after every step, in milliseconds
+    #[arg(long, default_value_t = 0)]
+    pub step_delay_ms: u64,
+
+    /// Pause for --cooldown-ms every N steps (0 disables)
+    #[arg(long, default_value_t = 0)]
+    pub cooldown_every: usize,
+
+    /// Length of the periodic cooldown pause, in milliseconds
+    #[arg(long, default_value_t = 0)]
+    pub cooldown_ms: u64,
+
+    /// Abort before training if the model already exceeds this much VRAM (0 disables)
+    #[arg(long, default_value_t = 0)]
+    pub max_vram_mb: u64,
+
+    /// Force a GEMM kernel: v1 (portable) or v3 (float4; needs K % 16 == 0 and N % 4 == 0)
+    #[arg(long)]
+    pub gemm: Option<String>,
+
     /// Print a per-kernel GPU time breakdown for this training step (needs timestamp queries)
     #[arg(long)]
     pub profile_step: Option<usize>,

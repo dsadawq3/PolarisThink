@@ -41,9 +41,7 @@ impl PolarisTransformer {
         step: usize,
     ) {
         // beta2 = 0.95 is the usual LLM setting: 0.999 reacts too slowly to loss spikes
-        let beta1 = 0.9f32;
-        let beta2 = 0.95f32;
-        let eps = 1e-8f32;
+        let (beta1, beta2, eps) = (self.optim.beta1, self.optim.beta2, self.optim.eps);
         let params = self.params_with_decay();
 
         encoder.clear_buffer(&self.grad_sq.buffer, 0, None);

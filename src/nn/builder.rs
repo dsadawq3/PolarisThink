@@ -1,6 +1,6 @@
 use super::config::ModelConfig;
 use super::model::{
-    GlobalBindGroups, LayerActivations, LayerBindGroups, LayerWeights, PolarisTransformer,
+    GlobalBindGroups, OptimConfig, LayerActivations, LayerBindGroups, LayerWeights, PolarisTransformer,
 };
 use super::muon::{MuonParam, MuonScratch};
 use super::param::Parameter;
@@ -760,7 +760,7 @@ impl PolarisTransformer {
         let mut muon = Vec::with_capacity(4 * config.num_layers);
         for w in &layers {
             for (p, &(rows, cols)) in [&w.w_qkv, &w.w_o, &w.w_gate_up, &w.w_down].into_iter().zip(&muon_shapes) {
-                muon.push(MuonParam::new(engine, kernels, &muon_scratch, &grad_sq, p, rows, cols, 0.95));
+                muon.push(MuonParam::new(engine, kernels, &muon_scratch, &grad_sq, p, rows, cols, OptimConfig::default().muon_momentum));
             }
         }
 
@@ -778,6 +778,7 @@ impl PolarisTransformer {
 
         Ok(Self {
             config,
+            optim: OptimConfig::default(),
             embed,
             alpha,
             layers,

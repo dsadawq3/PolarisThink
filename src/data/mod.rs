@@ -99,6 +99,75 @@ impl BpeTokenizer {
     }
 }
 
+/// The tokenizer a checkpoint was trained with. Both variants expose the same surface, so
+/// the trainer can encode prompts for the critic probe without knowing which one it has.
+#[derive(Clone)]
+pub enum Tokenizer {
+    Byte(ByteTokenizer),
+    Bpe(BpeTokenizer),
+}
+
+impl Tokenizer {
+    pub fn vocab_size(&self) -> usize {
+        match self {
+            Self::Byte(t) => t.vocab_size,
+            Self::Bpe(t) => t.vocab_size,
+        }
+    }
+
+    pub fn bos_token(&self) -> u32 {
+        match self {
+            Self::Byte(t) => t.bos_token,
+            Self::Bpe(t) => t.bos_token,
+        }
+    }
+
+    pub fn eos_token(&self) -> u32 {
+        match self {
+            Self::Byte(t) => t.eos_token,
+            Self::Bpe(t) => t.eos_token,
+        }
+    }
+
+    pub fn encode(&self, text: &str) -> Vec<u32> {
+        match self {
+            Self::Byte(t) => t.encode(text),
+            Self::Bpe(t) => t.encode(text),
+        }
+    }
+
+    pub fn encode_prompt(&self, text: &str) -> Vec<u32> {
+        match self {
+            Self::Byte(t) => t.encode_prompt(text),
+            Self::Bpe(t) => t.encode_prompt(text),
+        }
+    }
+
+    pub fn decode(&self, tokens: &[u32]) -> String {
+        match self {
+            Self::Byte(t) => t.decode(tokens),
+            Self::Bpe(t) => t.decode(tokens),
+        }
+    }
+
+    /// Appends the raw bytes of one token to `out`, so streaming output never splits a
+    /// multi-byte UTF-8 character across two writes.
+    pub fn extend_token_bytes(&self, id: u32, out: &mut Vec<u8>) {
+        match self {
+            Self::Byte(_) => {
+                if id < 256 {
+                    out.push(id as u8);
+                }
+            }
+            Self::Bpe(t) => {
+                if let Some(bytes) = t.id_to_bytes.get(id as usize) {
+                    out.extend_from_slice(bytes);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ByteTokenizer {
     pub vocab_size: usize,

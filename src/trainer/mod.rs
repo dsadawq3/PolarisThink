@@ -14,7 +14,7 @@ mod probe;
 mod profile;
 mod schedule;
 
-use crate::data::DataLoader;
+use crate::data::{DataLoader, Tokenizer};
 use crate::kernels::KernelRegistry;
 use crate::nn::PolarisTransformer;
 use crate::telemetry::TelemetryLogger;
@@ -41,6 +41,15 @@ pub struct TrainingArgs {
     /// Evaluate the held-out batches every N steps (0 disables)
     pub eval_every: usize,
     pub eval_data: Vec<(Vec<u32>, Vec<u32>)>,
+    /// Micro-batches accumulated per optimizer step
+    pub accum: usize,
+    /// Target GPU duty cycle in percent (100 = no pacing)
+    pub gpu_duty: f32,
+    pub step_delay_ms: u64,
+    pub cooldown_every: usize,
+    pub cooldown_ms: u64,
+    /// Abort before training when the model exceeds this VRAM budget (0 disables)
+    pub max_vram_mb: u64,
 }
 
 pub struct Trainer<'a> {
@@ -51,6 +60,10 @@ pub struct Trainer<'a> {
     telemetry: &'a mut TelemetryLogger,
     args: TrainingArgs,
     critic: Option<LexicalCritic>,
+    /// Exactly the tokenizer the training corpus was encoded with
+    tokenizer: Tokenizer,
+    /// Duty-cycle pacing and step-time watchdog
+    throttle: crate::runtime::Throttle,
 }
 
 impl<'a> Trainer<'a> {
@@ -60,8 +73,15 @@ impl<'a> Trainer<'a> {
         model: &'a mut PolarisTransformer,
         dataloader: &'a mut DataLoader,
         telemetry: &'a mut TelemetryLogger,
+        tokenizer: Tokenizer,
         args: TrainingArgs,
     ) -> Self {
+        let throttle = crate::runtime::Throttle::new(
+            args.gpu_duty,
+            args.step_delay_ms,
+            args.cooldown_every,
+            args.cooldown_ms,
+        );
         let critic = if let Some(ref path) = args.critic_file {
             println!("  🛡️  Activating Online Lexical & Semantic Critic from: {}", path.display());
             match LexicalCritic::from_file(path) {
@@ -83,6 +103,8 @@ impl<'a> Trainer<'a> {
             telemetry,
             args,
             critic,
+            tokenizer,
+            throttle,
         }
     }
 }

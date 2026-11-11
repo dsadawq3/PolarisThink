@@ -1,5 +1,5 @@
 use crate::cli::TrainArgs;
-use crate::data::{BpeTokenizer, ByteTokenizer, DataLoader};
+use crate::data::{BpeTokenizer, ByteTokenizer, DataLoader, Tokenizer};
 use crate::kernels::KernelRegistry;
 use crate::nn::{ModelConfig, PolarisTransformer};
 use crate::rng;
@@ -35,7 +35,7 @@ pub async fn run_training(
         None
     });
 
-    let (vocab_size, mut dataloader) = if let Some(ref bp) = bpe_path {
+    let (tokenizer, mut dataloader) = if let Some(ref bp) = bpe_path {
         println!("  🔤 Activating Polaris Subword BPE Engine from: {}", bp.display());
         let bpe = BpeTokenizer::from_assets_file(bp)?;
         let dl = if let Some(ref path) = args.data_file {
@@ -56,7 +56,7 @@ pub async fn run_training(
                 DataLoader::synthetic_corpus(&dummy_byte, 100_000, args.batch_size, args.seq_len)
             }
         };
-        (bpe.vocab_size, dl)
+        (Tokenizer::Bpe(bpe), dl)
     } else {
         let tokenizer = ByteTokenizer::new();
         let dl = if let Some(ref path) = args.data_file {
@@ -65,8 +65,9 @@ pub async fn run_training(
         } else {
             DataLoader::synthetic_corpus(&tokenizer, 100_000, args.batch_size, args.seq_len)
         };
-        (tokenizer.vocab_size, dl)
+        (Tokenizer::Byte(tokenizer), dl)
     };
+    let vocab_size = tokenizer.vocab_size();
 
     // Seed the shared stream before any weights or batches are drawn, so two runs with the
     // same --seed are paired (identical init, identical batch order).
@@ -106,6 +107,10 @@ pub async fn run_training(
         }
     }
 
+    // The GEMM selector reads POLARIS_GEMM lazily on the first dispatch, so the override
+    // has to land before the model is built.
+    crate::runtime::apply_gemm_override(args.gemm.as_deref())?;
+
     let param_count = config.total_parameters();
     let mut telemetry = TelemetryLogger::new(
         param_count,
@@ -117,6 +122,13 @@ pub async fn run_training(
     telemetry.print_device_banner(&engine.info);
 
     let mut model = PolarisTransformer::new(engine, kernels, config, args.batch_size)?;
+    crate::runtime::check_vram_budget(engine, args.max_vram_mb)?;
+    model.optim = crate::nn::OptimConfig {
+        beta2: args.beta2,
+        eps: args.adam_eps,
+        muon_momentum: args.muon_momentum,
+        ..Default::default()
+    };
 
     let training_args = TrainingArgs {
         max_steps: args.steps,
@@ -135,6 +147,12 @@ pub async fn run_training(
         probe_every: args.probe_every,
         eval_every: args.eval_every,
         eval_data,
+        accum: args.accum.max(1),
+        gpu_duty: args.gpu_duty,
+        step_delay_ms: args.step_delay_ms,
+        cooldown_every: args.cooldown_every,
+        cooldown_ms: args.cooldown_ms,
+        max_vram_mb: args.max_vram_mb,
     };
 
     let mut trainer = Trainer::new(
@@ -143,6 +161,7 @@ pub async fn run_training(
         &mut model,
         &mut dataloader,
         &mut telemetry,
+        tokenizer,
         training_args,
     );
 

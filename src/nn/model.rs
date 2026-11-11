@@ -90,8 +90,26 @@ pub struct GlobalBindGroups {
     pub embed_bwd: BindGroup,
 }
 
+/// Optimizer hyperparameters, settable from the CLI after the model is built.
+/// Keeping them here instead of in `step_optimizer`'s argument list means the trainer,
+/// the eval pass and the critic probe all update the model the same way.
+#[derive(Debug, Clone)]
+pub struct OptimConfig {
+    pub beta1: f32,
+    pub beta2: f32,
+    pub eps: f32,
+    pub muon_momentum: f32,
+}
+
+impl Default for OptimConfig {
+    fn default() -> Self {
+        Self { beta1: 0.9, beta2: 0.95, eps: 1e-8, muon_momentum: 0.95 }
+    }
+}
+
 pub struct PolarisTransformer {
     pub config: ModelConfig,
+    pub optim: OptimConfig,
     pub embed: Parameter,
     /// Depth-mixing scalars, layer-major [L x L]: entry (l, j) weights the output of
     /// block j-1 (j == 0 is the embedding) on the way into block l. Identity at init,

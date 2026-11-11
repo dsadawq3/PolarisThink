@@ -1,12 +1,8 @@
 use super::*;
 use crate::kernels::KernelRegistry;
-use rand::Rng;
 use crate::vulkan::{GpuBuffer, VulkanEngine};
 use rand::Rng;
 use wgpu::CommandEncoderDescriptor;
-
-    use super::*;
-    use rand::Rng;
 
     fn loss_and_grads(engine: &VulkanEngine, kernels: &KernelRegistry, model: &mut PolarisTransformer) -> f32 {
         let mut encoder = engine.device.create_command_encoder(&CommandEncoderDescriptor { label: None });
