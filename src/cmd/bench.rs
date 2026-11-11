@@ -96,9 +96,13 @@ struct VariantSet {
 impl VariantSet {
     /// `both` keeps the reference pair (v1 against v3); otherwise a `+`/`,` separated list
     /// of kernel names, e.g. `v3+v4`, prints one row per kernel over the same shapes.
+    ///
+    /// `auto` times the same pair and leaves the decision to `is_auto_pick`, which tags the
+    /// row the training run would actually dispatch for each shape: the answer to "what does
+    /// auto cost" is one row per kernel, not one number.
     fn parse(text: &str) -> Option<Self> {
         let lowered = text.trim().to_ascii_lowercase();
-        if lowered == "both" || lowered == "compare" || lowered == "v1v3" {
+        if lowered == "both" || lowered == "compare" || lowered == "v1v3" || lowered == "auto" {
             return Some(Self { list: vec![GemmVariant::V1, GemmVariant::V3] });
         }
         let mut list = Vec::new();
@@ -348,7 +352,7 @@ pub async fn run_benchmark(
 
     let variant_set = VariantSet::parse(&args.variant).ok_or_else(|| {
         anyhow::anyhow!(
-            "unknown GEMM variant '{}': expected v1, v3, both, or a 'v1+v3' list",
+            "unknown GEMM variant '{}': expected v1, v3, auto, both, or a 'v1+v3' list",
             args.variant
         )
     })?;

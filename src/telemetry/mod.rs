@@ -6,8 +6,43 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+/// Version of the metrics JSONL row.
+///
+/// Append a key and bump this; never rename or drop one. The readers
+/// (`experiments/report.py`, and `ab_report.py` which forwards to it) look rows up by key, so a
+/// renamed key turns into a silently missing metric rather than an error.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// One row of the metrics JSONL file, exactly one per logged optimizer step.
+///
+/// # Schema contract
+///
+/// This struct is the on-disk schema: the field names are the JSON keys, written as one object
+/// per line by `log_step`. `schema` carries [`SCHEMA_VERSION`]. A row describes the whole
+/// accumulated group (all `micro_batches` of one optimizer step), not a single micro-batch.
+///
+/// | key | unit | meaning |
+/// |---|---|---|
+/// | `schema` | int | [`SCHEMA_VERSION`] of this row |
+/// | `step` | 1-based index | optimizer step the row reports |
+/// | `total_steps` | steps | planned length of the run (`--max-steps`) |
+/// | `loss` | nats | mean cross-entropy over the micro-batches of this step |
+/// | `perplexity` | - | `exp(loss)`; `inf` once `loss >= 20` instead of overflowing `f32` |
+/// | `learning_rate` | - | learning rate applied at this step |
+/// | `tokens_per_second` | tokens/s | tokens of the group divided by the wall time of the period |
+/// | `tflops` | TFLOP/s | `6 * parameters * tokens / period`, the usual fwd+bwd estimate |
+/// | `vram_mb` | MiB | resident device memory at the step |
+/// | `step_duration_ms` | ms/step | wall time of the period divided by the steps in it |
+/// | `elapsed_seconds` | s | wall time since the logger was created |
+/// | `paused_ms` | ms | part of the period spent paused by `--gpu-duty` pacing |
+/// | `busy_ms` | ms | the rest of the same period; `paused_ms + busy_ms` is the period |
+///
+/// `paused_ms` and `busy_ms` are per logged period (not running totals), and their sum is
+/// exactly the window `tokens_per_second` and `tflops` were measured over, which is what tells
+/// a duty-cycled run from a slow one.
 #[derive(Debug, Serialize, Clone)]
 pub struct StepMetrics {
+    pub schema: u32,
     pub step: usize,
     pub total_steps: usize,
     pub loss: f32,
@@ -101,6 +136,8 @@ impl TelemetryLogger {
         println!("{}", "────────────────────────────────────────────────────────────────────────────────────────".bright_black());
     }
 
+    /// Times the period since the previous call, prints the console line and, when a log file
+    /// is configured, appends one [`StepMetrics`] object as a JSONL line.
     pub fn log_step(
         &mut self,
         step: usize,
@@ -152,6 +189,7 @@ impl TelemetryLogger {
         };
 
         let metrics = StepMetrics {
+            schema: SCHEMA_VERSION,
             step,
             total_steps,
             loss,

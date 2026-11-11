@@ -25,13 +25,144 @@ struct Prebake<'a> {
     gamma_sum_uniform: wgpu::Buffer,
 }
 
+/// Every helper here bakes one node of the graph. The node's name doubles as the label of its
+/// uniform buffer (`u_<node>`) and of its bind group (`<node>_bg`); shape arguments follow the
+/// node name and the buffer arguments come in binding order, so a call site reads like the
+/// kernel signature plus its shape.
 impl<'a> Prebake<'a> {
+    fn uniform<T: bytemuck::Pod>(&self, node: &str, val: &T) -> wgpu::Buffer {
+        make_uniform_buf(&self.engine.device, &format!("u_{node}"), val)
+    }
+
+    fn bind(&self, node: &str, layout: &wgpu::BindGroupLayout, buffers: &[&wgpu::Buffer]) -> BindGroup {
+        make_bind_group(&self.engine.device, layout, &format!("{node}_bg"), buffers)
+    }
+
+    /// RMSNorm forward over `b_s` rows of `hidden_dim`: `out = rms(src) * gamma`, with the
+    /// `1/rms` of every row kept in `rsqrt` for the backward.
+    fn normalise_bg(
+        &self,
+        node: &str,
+        src: &wgpu::Buffer,
+        gamma: &wgpu::Buffer,
+        out: &wgpu::Buffer,
+        rsqrt: &wgpu::Buffer,
+    ) -> BindGroup {
+        let u = self.uniform(node, &self.norm_uniforms());
+        self.bind(
+            node,
+            &self.kernels.rmsnorm_forward_pipeline.get_bind_group_layout(0),
+            &[&u, src, gamma, out, rsqrt],
+        )
+    }
+
+    /// RMSNorm backward: `dx` from `dy` against the forward input `src`, plus this group's
+    /// slice of the dgamma partials that `gamma_sum` reduces.
+    fn normalise_bwd_bg(
+        &self,
+        node: &str,
+        dy: &wgpu::Buffer,
+        src: &wgpu::Buffer,
+        gamma: &wgpu::Buffer,
+        rsqrt: &wgpu::Buffer,
+        dx: &wgpu::Buffer,
+    ) -> BindGroup {
+        let u = self.uniform(node, &self.norm_uniforms());
+        self.bind(
+            node,
+            &self.kernels.rmsnorm_backward_pipeline.get_bind_group_layout(0),
+            &[&u, dy, src, gamma, rsqrt, dx, &self.norm_partials.buffer],
+        )
+    }
+
+    /// The uniform both norm directions take; `rows_per_group` is read by the backward only.
+    fn norm_uniforms(&self) -> RmsNormUniforms {
+        RmsNormUniforms {
+            rows: self.b_s as u32,
+            dim: self.config.hidden_dim as u32,
+            eps: self.config.eps,
+            rows_per_group: RMSNORM_BWD_ROWS as u32,
+        }
+    }
+
+    /// `C[b_s x n] = A[b_s x k] * B[k x n]`, laid out for the forward variant the dispatcher
+    /// will pick for `(k, n)`.
+    fn gemm_fwd_bg(
+        &self,
+        node: &str,
+        k: usize,
+        n: usize,
+        a: &wgpu::Buffer,
+        b: &wgpu::Buffer,
+        c: &wgpu::Buffer,
+    ) -> BindGroup {
+        let u = self.uniform(node, &self.gemm_uniforms(k, n));
+        self.bind(node, &self.kernels.gemm_forward_layout(k, n), &[&u, a, b, c])
+    }
+
+    /// `dA[b_s x k] = dC[b_s x n] * B[k x n]^T`, the input-gradient GEMM: `dc` carries the
+    /// incoming gradient, `b` the forward weight.
+    fn gemm_bwd_a_bg(
+        &self,
+        node: &str,
+        k: usize,
+        n: usize,
+        dc: &wgpu::Buffer,
+        b: &wgpu::Buffer,
+        da: &wgpu::Buffer,
+    ) -> BindGroup {
+        let u = self.uniform(node, &self.gemm_uniforms(k, n));
+        self.bind(node, &self.kernels.gemm_backward_a_layout(k, n), &[&u, dc, b, da])
+    }
+
+    /// `dB[k x n] = A[b_s x k]^T * dC[b_s x n]`, the weight-gradient GEMM: `a` is the forward
+    /// input of the projection and `dc` the gradient flowing out of it.
+    fn gemm_bwd_b_bg(
+        &self,
+        node: &str,
+        k: usize,
+        n: usize,
+        a: &wgpu::Buffer,
+        dc: &wgpu::Buffer,
+        db: &wgpu::Buffer,
+    ) -> BindGroup {
+        let u = self.uniform(node, &self.gemm_uniforms(k, n));
+        self.bind(node, &self.kernels.gemm_backward_b_layout(k, n), &[&u, a, dc, db])
+    }
+
+    /// `m` is always the token count, `k` the reduction length and `n` the output width.
+    fn gemm_uniforms(&self, k: usize, n: usize) -> GemmUniforms {
+        GemmUniforms {
+            m: self.b_s as u32,
+            k: k as u32,
+            n: n as u32,
+            _pad: 0,
+        }
+    }
+
+    /// Residual connection `dst += src` over the whole `b_s x hidden_dim` stream.
+    fn residual_bg(&self, node: &str, src: &wgpu::Buffer, dst: &wgpu::Buffer) -> BindGroup {
+        let u = self.uniform(
+            node,
+            &AddTensorsUniforms {
+                count_vec4: ((self.b_s * self.config.hidden_dim) / 4) as u32,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            },
+        );
+        self.bind(
+            node,
+            &self.kernels.add_tensors_pipeline.get_bind_group_layout(0),
+            &[&u, src, dst],
+        )
+    }
+
     /// Bind group that sums the per-group dgamma partials of `grad` into `grad` itself
-    fn gamma_sum(&self, grad: &GpuBuffer, label: &str) -> BindGroup {
-        make_bind_group(
-            &self.engine.device,
+    fn gamma_sum(&self, grad: &GpuBuffer, node: &str) -> BindGroup {
+        self.bind(
+            node,
             &self.kernels.column_sum_pipeline.get_bind_group_layout(0),
-            label,
             &[&self.gamma_sum_uniform, &self.norm_partials.buffer, &grad.buffer],
         )
     }
@@ -140,31 +271,22 @@ fn prebake_layer(
     let prev_d_x_buffer = &d_mix.buffer;
 
     // 1. RMSNorm 1 Forward
-    let u_norm1_fwd = make_uniform_buf(dev, "u_norm1_fwd", &RmsNormUniforms {
-        rows: b_s as u32,
-        dim: d as u32,
-        eps,
-        rows_per_group: RMSNORM_BWD_ROWS as u32,
-    });
-    let norm1_fwd = make_bind_group(
-        dev,
-        &kernels.rmsnorm_forward_pipeline.get_bind_group_layout(0),
-        "norm1_fwd_bg",
-        &[&u_norm1_fwd, cur_x_buffer, &weights.attn_norm.val.buffer, &acts.norm1_out.buffer, &acts.rsqrt_norm1.buffer],
+    let norm1_fwd = ctx.normalise_bg(
+        "norm1_fwd",
+        cur_x_buffer,
+        &weights.attn_norm.val.buffer,
+        &acts.norm1_out.buffer,
+        &acts.rsqrt_norm1.buffer,
     );
 
     // 2. QKV Projection Forward: [b_s, d] x [d, 3*d] -> [b_s, 3*d]
-    let u_qkv_fwd = make_uniform_buf(dev, "u_qkv_fwd", &GemmUniforms {
-        m: b_s as u32,
-        k: d as u32,
-        n: (3 * d) as u32,
-        _pad: 0,
-    });
-    let qkv_fwd = make_bind_group(
-        dev,
-        &kernels.gemm_forward_layout(d, 3 * d),
-        "qkv_fwd_bg",
-        &[&u_qkv_fwd, &acts.norm1_out.buffer, &weights.w_qkv.val.buffer, &acts.qkv.buffer],
+    let qkv_fwd = ctx.gemm_fwd_bg(
+        "qkv_fwd",
+        d,
+        3 * d,
+        &acts.norm1_out.buffer,
+        &weights.w_qkv.val.buffer,
+        &acts.qkv.buffer,
     );
 
     // 3. RoPE Forward
@@ -224,59 +346,35 @@ fn prebake_layer(
     );
 
     // 5. Out Projection Forward: [b_s, d] x [d, d] -> [b_s, d]
-    let u_out_fwd = make_uniform_buf(dev, "u_out_fwd", &GemmUniforms {
-        m: b_s as u32,
-        k: d as u32,
-        n: d as u32,
-        _pad: 0,
-    });
-    let out_fwd = make_bind_group(
-        dev,
-        &kernels.gemm_forward_layout(d, d),
-        "out_fwd_bg",
-        &[&u_out_fwd, &acts.attn_context.buffer, &weights.w_o.val.buffer, &acts.attn_proj.buffer],
+    let out_fwd = ctx.gemm_fwd_bg(
+        "out_fwd",
+        d,
+        d,
+        &acts.attn_context.buffer,
+        &weights.w_o.val.buffer,
+        &acts.attn_proj.buffer,
     );
 
     // 6. Residual 1 Forward: attn_proj += cur_x
-    let u_res1_fwd = make_uniform_buf(dev, "u_res1_fwd", &AddTensorsUniforms {
-        count_vec4: ((b_s * d) / 4) as u32,
-        _pad0: 0,
-        _pad1: 0,
-        _pad2: 0,
-    });
-    let residual1_fwd = make_bind_group(
-        dev,
-        &kernels.add_tensors_pipeline.get_bind_group_layout(0),
-        "res1_fwd_bg",
-        &[&u_res1_fwd, cur_x_buffer, &acts.attn_proj.buffer],
-    );
+    let residual1_fwd = ctx.residual_bg("res1_fwd", cur_x_buffer, &acts.attn_proj.buffer);
 
     // 7. RMSNorm 2 Forward
-    let u_norm2_fwd = make_uniform_buf(dev, "u_norm2_fwd", &RmsNormUniforms {
-        rows: b_s as u32,
-        dim: d as u32,
-        eps,
-        rows_per_group: RMSNORM_BWD_ROWS as u32,
-    });
-    let norm2_fwd = make_bind_group(
-        dev,
-        &kernels.rmsnorm_forward_pipeline.get_bind_group_layout(0),
-        "norm2_fwd_bg",
-        &[&u_norm2_fwd, &acts.attn_proj.buffer, &weights.mlp_norm.val.buffer, &acts.norm2_out.buffer, &acts.rsqrt_norm2.buffer],
+    let norm2_fwd = ctx.normalise_bg(
+        "norm2_fwd",
+        &acts.attn_proj.buffer,
+        &weights.mlp_norm.val.buffer,
+        &acts.norm2_out.buffer,
+        &acts.rsqrt_norm2.buffer,
     );
 
     // 8. Fused Gate-Up Forward: [b_s, d] x [d, 2*inter] -> [b_s, 2*inter]
-    let u_gate_up_fwd = make_uniform_buf(dev, "u_gate_up_fwd", &GemmUniforms {
-        m: b_s as u32,
-        k: d as u32,
-        n: (2 * inter) as u32,
-        _pad: 0,
-    });
-    let gate_up_fwd = make_bind_group(
-        dev,
-        &kernels.gemm_forward_layout(d, 2 * inter),
-        "gate_up_fwd_bg",
-        &[&u_gate_up_fwd, &acts.norm2_out.buffer, &weights.w_gate_up.val.buffer, &acts.gate_up.buffer],
+    let gate_up_fwd = ctx.gemm_fwd_bg(
+        "gate_up_fwd",
+        d,
+        2 * inter,
+        &acts.norm2_out.buffer,
+        &weights.w_gate_up.val.buffer,
+        &acts.gate_up.buffer,
     );
 
     // 9. Fused SwiGLU Forward
@@ -294,63 +392,40 @@ fn prebake_layer(
     );
 
     // 10. Down Projection Forward: [b_s, inter] x [inter, d] -> [b_s, d]
-    let u_down_fwd = make_uniform_buf(dev, "u_down_fwd", &GemmUniforms {
-        m: b_s as u32,
-        k: inter as u32,
-        n: d as u32,
-        _pad: 0,
-    });
-    let down_fwd = make_bind_group(
-        dev,
-        &kernels.gemm_forward_layout(inter, d),
-        "down_fwd_bg",
-        &[&u_down_fwd, &acts.swiglu_out.buffer, &weights.w_down.val.buffer, &acts.mlp_down.buffer],
+    let down_fwd = ctx.gemm_fwd_bg(
+        "down_fwd",
+        inter,
+        d,
+        &acts.swiglu_out.buffer,
+        &weights.w_down.val.buffer,
+        &acts.mlp_down.buffer,
     );
 
     // 11. Residual 2 Forward: mlp_down += attn_proj
-    let u_res2_fwd = make_uniform_buf(dev, "u_res2_fwd", &AddTensorsUniforms {
-        count_vec4: ((b_s * d) / 4) as u32,
-        _pad0: 0,
-        _pad1: 0,
-        _pad2: 0,
-    });
-    let residual2_fwd = make_bind_group(
-        dev,
-        &kernels.add_tensors_pipeline.get_bind_group_layout(0),
-        "res2_fwd_bg",
-        &[&u_res2_fwd, &acts.attn_proj.buffer, &acts.mlp_down.buffer],
-    );
+    let residual2_fwd = ctx.residual_bg("res2_fwd", &acts.attn_proj.buffer, &acts.mlp_down.buffer);
 
     // -----------------------------------------------------------------
     // BACKWARD PASS BIND GROUPS
     // -----------------------------------------------------------------
 
     // 12. Down Projection Backward B: d_w_down = swiglu_out^T x d_mlp_down
-    let u_down_bwd_b = make_uniform_buf(dev, "u_down_bwd_b", &GemmUniforms {
-        m: b_s as u32,
-        k: inter as u32,
-        n: d as u32,
-        _pad: 0,
-    });
-    let down_bwd_b = make_bind_group(
-        dev,
-        &kernels.gemm_backward_b_layout(inter, d),
-        "down_bwd_b_bg",
-        &[&u_down_bwd_b, &acts.swiglu_out.buffer, &acts.d_mlp_down.buffer, &weights.w_down.grad.buffer],
+    let down_bwd_b = ctx.gemm_bwd_b_bg(
+        "down_bwd_b",
+        inter,
+        d,
+        &acts.swiglu_out.buffer,
+        &acts.d_mlp_down.buffer,
+        &weights.w_down.grad.buffer,
     );
 
     // 13. Down Projection Backward A: d_swiglu = d_mlp_down x w_down^T
-    let u_down_bwd_a = make_uniform_buf(dev, "u_down_bwd_a", &GemmUniforms {
-        m: b_s as u32,
-        k: inter as u32,
-        n: d as u32,
-        _pad: 0,
-    });
-    let down_bwd_a = make_bind_group(
-        dev,
-        &kernels.gemm_backward_a_layout(inter, d),
-        "down_bwd_a_bg",
-        &[&u_down_bwd_a, &acts.d_mlp_down.buffer, &weights.w_down.val.buffer, &acts.d_swiglu.buffer],
+    let down_bwd_a = ctx.gemm_bwd_a_bg(
+        "down_bwd_a",
+        inter,
+        d,
+        &acts.d_mlp_down.buffer,
+        &weights.w_down.val.buffer,
+        &acts.d_swiglu.buffer,
     );
 
     // 14. Fused SwiGLU Backward
@@ -368,88 +443,57 @@ fn prebake_layer(
     );
 
     // 15. Fused Gate-Up Backward B: d_w_gate_up = norm2_out^T x d_gate_up
-    let u_gate_up_bwd_b = make_uniform_buf(dev, "u_gate_up_bwd_b", &GemmUniforms {
-        m: b_s as u32,
-        k: d as u32,
-        n: (2 * inter) as u32,
-        _pad: 0,
-    });
-    let gate_up_bwd_b = make_bind_group(
-        dev,
-        &kernels.gemm_backward_b_layout(d, 2 * inter),
-        "gate_up_bwd_b_bg",
-        &[&u_gate_up_bwd_b, &acts.norm2_out.buffer, &acts.d_gate_up.buffer, &weights.w_gate_up.grad.buffer],
+    let gate_up_bwd_b = ctx.gemm_bwd_b_bg(
+        "gate_up_bwd_b",
+        d,
+        2 * inter,
+        &acts.norm2_out.buffer,
+        &acts.d_gate_up.buffer,
+        &weights.w_gate_up.grad.buffer,
     );
 
     // 16. Fused Gate-Up Backward A: d_norm2_out = d_gate_up x w_gate_up^T
-    let u_gate_up_bwd_a = make_uniform_buf(dev, "u_gate_up_bwd_a", &GemmUniforms {
-        m: b_s as u32,
-        k: d as u32,
-        n: (2 * inter) as u32,
-        _pad: 0,
-    });
-    let gate_up_bwd_a = make_bind_group(
-        dev,
-        &kernels.gemm_backward_a_layout(d, 2 * inter),
-        "gate_up_bwd_a_bg",
-        &[&u_gate_up_bwd_a, &acts.d_gate_up.buffer, &weights.w_gate_up.val.buffer, &acts.d_norm2_out.buffer],
+    let gate_up_bwd_a = ctx.gemm_bwd_a_bg(
+        "gate_up_bwd_a",
+        d,
+        2 * inter,
+        &acts.d_gate_up.buffer,
+        &weights.w_gate_up.val.buffer,
+        &acts.d_norm2_out.buffer,
     );
 
     // 17. RMSNorm 2 Backward
-    let u_norm2_bwd = make_uniform_buf(dev, "u_norm2_bwd", &RmsNormUniforms {
-        rows: b_s as u32,
-        dim: d as u32,
-        eps,
-        rows_per_group: RMSNORM_BWD_ROWS as u32,
-    });
-    let norm2_bwd = make_bind_group(
-        dev,
-        &kernels.rmsnorm_backward_pipeline.get_bind_group_layout(0),
-        "norm2_bwd_bg",
-        &[&u_norm2_bwd, &acts.d_norm2_out.buffer, &acts.attn_proj.buffer, &weights.mlp_norm.val.buffer, &acts.rsqrt_norm2.buffer, &acts.d_attn_proj.buffer, &ctx.norm_partials.buffer],
+    let norm2_bwd = ctx.normalise_bwd_bg(
+        "norm2_bwd",
+        &acts.d_norm2_out.buffer,
+        &acts.attn_proj.buffer,
+        &weights.mlp_norm.val.buffer,
+        &acts.rsqrt_norm2.buffer,
+        &acts.d_attn_proj.buffer,
     );
-    let norm2_gamma_sum = ctx.gamma_sum(&weights.mlp_norm.grad, "norm2_gamma_sum_bg");
+    let norm2_gamma_sum = ctx.gamma_sum(&weights.mlp_norm.grad, "norm2_gamma_sum");
 
     // 18. Residual Backward 2: d_attn_proj += d_mlp_down
-    let u_res_bwd2 = make_uniform_buf(dev, "u_res_bwd2", &AddTensorsUniforms {
-        count_vec4: ((b_s * d) / 4) as u32,
-        _pad0: 0,
-        _pad1: 0,
-        _pad2: 0,
-    });
-    let residual_bwd2 = make_bind_group(
-        dev,
-        &kernels.add_tensors_pipeline.get_bind_group_layout(0),
-        "res_bwd2_bg",
-        &[&u_res_bwd2, &acts.d_mlp_down.buffer, &acts.d_attn_proj.buffer],
-    );
+    let residual_bwd2 = ctx.residual_bg("res_bwd2", &acts.d_mlp_down.buffer, &acts.d_attn_proj.buffer);
 
     // 19. Out Projection Backward B: d_w_o = attn_context^T x d_attn_proj
-    let u_out_bwd_b = make_uniform_buf(dev, "u_out_bwd_b", &GemmUniforms {
-        m: b_s as u32,
-        k: d as u32,
-        n: d as u32,
-        _pad: 0,
-    });
-    let out_bwd_b = make_bind_group(
-        dev,
-        &kernels.gemm_backward_b_layout(d, d),
-        "out_bwd_b_bg",
-        &[&u_out_bwd_b, &acts.attn_context.buffer, &acts.d_attn_proj.buffer, &weights.w_o.grad.buffer],
+    let out_bwd_b = ctx.gemm_bwd_b_bg(
+        "out_bwd_b",
+        d,
+        d,
+        &acts.attn_context.buffer,
+        &acts.d_attn_proj.buffer,
+        &weights.w_o.grad.buffer,
     );
 
     // 20. Out Projection Backward A: d_attn_context = d_attn_proj x w_o^T
-    let u_out_bwd_a = make_uniform_buf(dev, "u_out_bwd_a", &GemmUniforms {
-        m: b_s as u32,
-        k: d as u32,
-        n: d as u32,
-        _pad: 0,
-    });
-    let out_bwd_a = make_bind_group(
-        dev,
-        &kernels.gemm_backward_a_layout(d, d),
-        "out_bwd_a_bg",
-        &[&u_out_bwd_a, &acts.d_attn_proj.buffer, &weights.w_o.val.buffer, &acts.d_attn_context.buffer],
+    let out_bwd_a = ctx.gemm_bwd_a_bg(
+        "out_bwd_a",
+        d,
+        d,
+        &acts.d_attn_proj.buffer,
+        &weights.w_o.val.buffer,
+        &acts.d_attn_context.buffer,
     );
 
     // 21. Attention Backward
@@ -501,61 +545,38 @@ fn prebake_layer(
     );
 
     // 23. QKV Projection Backward B: d_w_qkv = norm1_out^T x d_qkv
-    let u_qkv_bwd_b = make_uniform_buf(dev, "u_qkv_bwd_b", &GemmUniforms {
-        m: b_s as u32,
-        k: d as u32,
-        n: (3 * d) as u32,
-        _pad: 0,
-    });
-    let qkv_bwd_b = make_bind_group(
-        dev,
-        &kernels.gemm_backward_b_layout(d, 3 * d),
-        "qkv_bwd_b_bg",
-        &[&u_qkv_bwd_b, &acts.norm1_out.buffer, &acts.d_qkv.buffer, &weights.w_qkv.grad.buffer],
+    let qkv_bwd_b = ctx.gemm_bwd_b_bg(
+        "qkv_bwd_b",
+        d,
+        3 * d,
+        &acts.norm1_out.buffer,
+        &acts.d_qkv.buffer,
+        &weights.w_qkv.grad.buffer,
     );
 
     // 24. QKV Projection Backward A: d_norm1_out = d_qkv x w_qkv^T
-    let u_qkv_bwd_a = make_uniform_buf(dev, "u_qkv_bwd_a", &GemmUniforms {
-        m: b_s as u32,
-        k: d as u32,
-        n: (3 * d) as u32,
-        _pad: 0,
-    });
-    let qkv_bwd_a = make_bind_group(
-        dev,
-        &kernels.gemm_backward_a_layout(d, 3 * d),
-        "qkv_bwd_a_bg",
-        &[&u_qkv_bwd_a, &acts.d_qkv.buffer, &weights.w_qkv.val.buffer, &acts.d_norm1_out.buffer],
+    let qkv_bwd_a = ctx.gemm_bwd_a_bg(
+        "qkv_bwd_a",
+        d,
+        3 * d,
+        &acts.d_qkv.buffer,
+        &weights.w_qkv.val.buffer,
+        &acts.d_norm1_out.buffer,
     );
 
     // 25. RMSNorm 1 Backward
-    let u_norm1_bwd = make_uniform_buf(dev, "u_norm1_bwd", &RmsNormUniforms {
-        rows: b_s as u32,
-        dim: d as u32,
-        eps,
-        rows_per_group: RMSNORM_BWD_ROWS as u32,
-    });
-    let norm1_bwd = make_bind_group(
-        dev,
-        &kernels.rmsnorm_backward_pipeline.get_bind_group_layout(0),
-        "norm1_bwd_bg",
-        &[&u_norm1_bwd, &acts.d_norm1_out.buffer, cur_x_buffer, &weights.attn_norm.val.buffer, &acts.rsqrt_norm1.buffer, prev_d_x_buffer, &ctx.norm_partials.buffer],
+    let norm1_bwd = ctx.normalise_bwd_bg(
+        "norm1_bwd",
+        &acts.d_norm1_out.buffer,
+        cur_x_buffer,
+        &weights.attn_norm.val.buffer,
+        &acts.rsqrt_norm1.buffer,
+        prev_d_x_buffer,
     );
-    let norm1_gamma_sum = ctx.gamma_sum(&weights.attn_norm.grad, "norm1_gamma_sum_bg");
+    let norm1_gamma_sum = ctx.gamma_sum(&weights.attn_norm.grad, "norm1_gamma_sum");
 
     // 26. Residual Backward 1: prev_d_x += d_attn_proj
-    let u_res_bwd1 = make_uniform_buf(dev, "u_res_bwd1", &AddTensorsUniforms {
-        count_vec4: ((b_s * d) / 4) as u32,
-        _pad0: 0,
-        _pad1: 0,
-        _pad2: 0,
-    });
-    let residual_bwd1 = make_bind_group(
-        dev,
-        &kernels.add_tensors_pipeline.get_bind_group_layout(0),
-        "res_bwd1_bg",
-        &[&u_res_bwd1, &acts.d_attn_proj.buffer, prev_d_x_buffer],
-    );
+    let residual_bwd1 = ctx.residual_bg("res_bwd1", &acts.d_attn_proj.buffer, prev_d_x_buffer);
 
     let bind_groups = LayerBindGroups {
         norm1_fwd,
@@ -662,7 +683,6 @@ fn prebake_global(
     let b_s = ctx.b_s;
     let d = ctx.config.hidden_dim;
     let vocab = ctx.config.vocab_size;
-    let eps = ctx.config.eps;
 
     // 1. Embedding Forward (128-bit vec4 memory bursts)
     let u_embed_fwd = make_uniform_buf(dev, "u_embed_fwd", &EmbeddingForwardUniforms {
@@ -679,31 +699,22 @@ fn prebake_global(
     );
 
     // 2. Final RMSNorm Forward
-    let u_final_norm_fwd = make_uniform_buf(dev, "u_final_norm_fwd", &RmsNormUniforms {
-        rows: b_s as u32,
-        dim: d as u32,
-        eps,
-        rows_per_group: RMSNORM_BWD_ROWS as u32,
-    });
-    let final_norm_fwd = make_bind_group(
-        dev,
-        &kernels.rmsnorm_forward_pipeline.get_bind_group_layout(0),
-        "final_norm_fwd_bg",
-        &[&u_final_norm_fwd, &last_acts.mlp_down.buffer, &tensors.final_norm.val.buffer, &tensors.x_final_norm.buffer, &tensors.rsqrt_final_norm.buffer],
+    let final_norm_fwd = ctx.normalise_bg(
+        "final_norm_fwd",
+        &last_acts.mlp_down.buffer,
+        &tensors.final_norm.val.buffer,
+        &tensors.x_final_norm.buffer,
+        &tensors.rsqrt_final_norm.buffer,
     );
 
     // 3. LM Head Forward: [b_s, d] x [d, vocab] -> [b_s, vocab]
-    let u_lm_head_fwd = make_uniform_buf(dev, "u_lm_head_fwd", &GemmUniforms {
-        m: b_s as u32,
-        k: d as u32,
-        n: vocab as u32,
-        _pad: 0,
-    });
-    let lm_head_fwd = make_bind_group(
-        dev,
-        &kernels.gemm_forward_layout(d, vocab),
-        "lm_head_fwd_bg",
-        &[&u_lm_head_fwd, &tensors.x_final_norm.buffer, &tensors.lm_head.val.buffer, &tensors.logits.buffer],
+    let lm_head_fwd = ctx.gemm_fwd_bg(
+        "lm_head_fwd",
+        d,
+        vocab,
+        &tensors.x_final_norm.buffer,
+        &tensors.lm_head.val.buffer,
+        &tensors.logits.buffer,
     );
 
     // 4. Cross Entropy Forward & Backward
@@ -721,48 +732,36 @@ fn prebake_global(
     );
 
     // 5. LM Head Backward B: d_lm_head = x_final_norm^T x d_logits
-    let u_lm_head_bwd_b = make_uniform_buf(dev, "u_lm_head_bwd_b", &GemmUniforms {
-        m: b_s as u32,
-        k: d as u32,
-        n: vocab as u32,
-        _pad: 0,
-    });
-    let lm_head_bwd_b = make_bind_group(
-        dev,
-        &kernels.gemm_backward_b_layout(d, vocab),
-        "lm_head_bwd_b_bg",
-        &[&u_lm_head_bwd_b, &tensors.x_final_norm.buffer, &tensors.d_logits.buffer, &tensors.lm_head.grad.buffer],
+    let lm_head_bwd_b = ctx.gemm_bwd_b_bg(
+        "lm_head_bwd_b",
+        d,
+        vocab,
+        &tensors.x_final_norm.buffer,
+        &tensors.d_logits.buffer,
+        &tensors.lm_head.grad.buffer,
     );
 
     // 6. LM Head Backward A: d_x_head = d_logits x lm_head^T (scratch: d_x is the
     //    embedding gradient, accumulated by the depth-mixing scatter)
-    let u_lm_head_bwd_a = make_uniform_buf(dev, "u_lm_head_bwd_a", &GemmUniforms {
-        m: b_s as u32,
-        k: d as u32,
-        n: vocab as u32,
-        _pad: 0,
-    });
-    let lm_head_bwd_a = make_bind_group(
-        dev,
-        &kernels.gemm_backward_a_layout(d, vocab),
-        "lm_head_bwd_a_bg",
-        &[&u_lm_head_bwd_a, &tensors.d_logits.buffer, &tensors.lm_head.val.buffer, &tensors.d_x_head.buffer],
+    let lm_head_bwd_a = ctx.gemm_bwd_a_bg(
+        "lm_head_bwd_a",
+        d,
+        vocab,
+        &tensors.d_logits.buffer,
+        &tensors.lm_head.val.buffer,
+        &tensors.d_x_head.buffer,
     );
 
     // 7. Final RMSNorm Backward
-    let u_final_norm_bwd = make_uniform_buf(dev, "u_final_norm_bwd", &RmsNormUniforms {
-        rows: b_s as u32,
-        dim: d as u32,
-        eps,
-        rows_per_group: RMSNORM_BWD_ROWS as u32,
-    });
-    let final_norm_bwd = make_bind_group(
-        dev,
-        &kernels.rmsnorm_backward_pipeline.get_bind_group_layout(0),
-        "final_norm_bwd_bg",
-        &[&u_final_norm_bwd, &tensors.d_x_head.buffer, &last_acts.mlp_down.buffer, &tensors.final_norm.val.buffer, &tensors.rsqrt_final_norm.buffer, &last_acts.d_mlp_down.buffer, &ctx.norm_partials.buffer],
+    let final_norm_bwd = ctx.normalise_bwd_bg(
+        "final_norm_bwd",
+        &tensors.d_x_head.buffer,
+        &last_acts.mlp_down.buffer,
+        &tensors.final_norm.val.buffer,
+        &tensors.rsqrt_final_norm.buffer,
+        &last_acts.d_mlp_down.buffer,
     );
-    let final_norm_gamma_sum = ctx.gamma_sum(&tensors.final_norm.grad, "final_norm_gamma_sum_bg");
+    let final_norm_gamma_sum = ctx.gamma_sum(&tensors.final_norm.grad, "final_norm_gamma_sum");
 
     // 8. Embedding Backward
     let u_embed_bwd = make_uniform_buf(dev, "u_embed_bwd", &EmbeddingBackwardUniforms {

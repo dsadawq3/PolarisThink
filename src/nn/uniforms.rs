@@ -1,3 +1,34 @@
+//! Uniform payloads and the two helpers that bake them into buffers.
+//!
+//! Every struct is `#[repr(C)]` and `Pod`, and a wgpu uniform buffer must be a multiple of 16
+//! bytes: all of these are 16 or 32 bytes, and the `_pad*` fields exist for that rule and
+//! nothing else. Field names match the WGSL `struct` of the shader that reads them, so the
+//! payload reads the same on both sides of the pipe:
+//!
+//! | struct | shader |
+//! |---|---|
+//! | `GemmUniforms` | all six GEMM kernels (`gemm.rs`), also the Muon scratch GEMMs |
+//! | `RmsNormUniforms` | `RMSNORM_FORWARD_WGSL` / `RMSNORM_BACKWARD_WGSL` (`rows_per_group` backward only) |
+//! | `ColumnSumUniforms` | `COLUMN_SUM_WGSL` |
+//! | `RoPEUniforms` | `ROPE_WGSL` |
+//! | `AttnUniforms` | attention forward and the three backward kernels |
+//! | `SwiGLUUniforms` | `SWIGLU_FORWARD_WGSL` / `SWIGLU_BACKWARD_WGSL` |
+//! | `EmbeddingForwardUniforms` | `EMBEDDING_FORWARD_WGSL` |
+//! | `EmbeddingBackwardUniforms` | `EMBEDDING_BACKWARD_WGSL` |
+//! | `CrossEntropyUniforms` | `CROSS_ENTROPY_WGSL` |
+//! | `AddTensorsUniforms` | `ADD_TENSORS_WGSL`, also the plain buffer adds in `param.rs` and `muon.rs` |
+//! | `MixUniforms` | `MIX_AXPBY_WGSL` / `MIX_DOT_WGSL` |
+//! | `AdamWUniforms` | `ADAMW_WGSL` |
+//! | `QkNormUniforms` | `QK_NORM_FORWARD_WGSL` / `QK_NORM_BACKWARD_WGSL` |
+//!
+//! Most uniforms are uploaded once: bind groups are baked when the model is built, so anything
+//! that varies per node (the depth-mixing index, the sign of a rotation) is part of the uniform
+//! instead. The exception is the optimizer: `AdamWUniforms` is rewritten into its buffer before
+//! every update because `lr` and `step` change with the schedule (`src/nn/optim.rs`).
+//!
+//! `make_bind_group` turns a flat buffer list into a bind group, binding `i` for element `i`,
+//! which is why every shader's bindings are numbered from 0 without gaps.
+
 use wgpu::util::DeviceExt;
 use wgpu::*;
 

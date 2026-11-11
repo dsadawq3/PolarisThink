@@ -1,3 +1,21 @@
+//! Loss kernels: the fused cross-entropy that terminates the LM head, and the global gradient
+//! sq-norm reduction the optimizers take their clip factor from.
+//!
+//! Memory layout: `logits[batch_seq x vocab_size]` row-major f32, `targets[batch_seq]` u32
+//! token ids, `d_logits` the same shape as `logits`, `loss_out[1]` an f32 kept as
+//! `atomic<u32>` because every row adds into it. One 64-lane workgroup per row: row max, then
+//! the sum of `exp`, then the gradient `(p - onehot) / batch_seq`. Dividing each row by
+//! `batch_seq` makes the atomic sum over rows the mean loss, so the kernel both writes the loss
+//! scalar and the gradient in one pass and `loss_out` must be zero before it runs (the
+//! training prologue and `loss_only` clear it).
+//!
+//! The row is walked with a stride of 64, so `vocab_size` need not be a multiple of 64; it is
+//! a multiple of 4 only because the LM head GEMM reads it as vec4.
+//!
+//! `GRAD_SQNORM_WGSL` reads `grad` as `array<vec4<f32>>` with `count_vec4 = elements / 4`, so
+//! every tensor it scans is padded to a multiple of 4 floats. It runs a fixed `SQNORM_GROUPS`
+//! grid with a grid-stride loop, so only that many CAS updates contend on the shared scalar.
+
 /// Cross-Entropy Loss & Fused Softmax Gradient
 pub(crate) const CROSS_ENTROPY_WGSL: &str = r#"
 struct Uniforms {

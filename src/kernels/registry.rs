@@ -1,5 +1,56 @@
 //! Pipeline registry: compiles every shader once, keeps the optional GPU profiler and
 //! exposes the pre-baked dispatch helpers the model graph calls.
+//!
+//! # Pipeline families
+//!
+//! The registry holds 30 compute pipelines in six groups, each compiled by one private
+//! helper in `KernelRegistry::new`:
+//!
+//! | group | count | what it computes |
+//! |---|---|---|
+//! | `GemmPipelines` | 6 | `C = A * B` forward, `dA = dC * B^T` and `dB = A^T * dC`, in two tile variants |
+//! | `EmbedPipelines` | 2 | token lookup into the embedding table, and its scatter-add gradient |
+//! | `NormPipelines` | 5 | RMSNorm forward/backward, QK-Norm forward/backward, dgamma column sum |
+//! | `AttnPipelines` | 4 | causal flash-attention forward plus the dQ, dK and dV passes |
+//! | `OptimPipelines` | 5 | AdamW, the three Muon passes, and the Newton-Schulz `axpby` term |
+//! | `ElementwisePipelines` | 8 | RoPE, SwiGLU forward/backward, cross-entropy, residual add, grad-sq-norm, depth-mix axpby and dot |
+//!
+//! Compilation order inside `new` is the order of these calls; the pipelines do not depend on
+//! each other, so the order only affects which shader the driver reports first in a log.
+//!
+//! # Why the scalar and the float4 GEMM both exist
+//!
+//! Both forward kernels share one bind group layout byte for byte (`M, K, N` uniform, then
+//! `A`, `B`, `C` as storage buffers), so a bind group built for one is valid for the other and
+//! only the pipeline and the dispatch grid change.
+//!
+//! - `V1` is a 64x64 workgroup tile with a 4x4 per-thread tile and scalar `f32` loads. It
+//!   guards every access against `M`, `N` and `K`, so it runs any shape, including odd row
+//!   counts and `K` that does not tile.
+//! - `V3` is a 128x64 tile with a 8x4 per-thread tile, `vec4` global loads and `vec4` stores.
+//!   It needs whole 16-wide `k` tiles and 16-byte aligned rows (`K % 16 == 0 && N % 4 == 0`
+//!   forward), because it stages and stores `vec4`s without a scalar tail. Halving the number
+//!   of memory transactions and doubling the rows per workgroup is what buys its speed; the
+//!   tail cases are what make it unusable on arbitrary shapes.
+//!
+//! # How a variant is chosen
+//!
+//! `GemmVariant::select`, `select_backward_a` and `select_backward_b` hold the measured
+//! rules (the comment blocks in `gemm.rs` carry the numbers). In short:
+//!
+//! - forward: a long reduction into a narrow output (`k >= 512 && n <= 192`) prefers `V1`,
+//!   because 4096x512x192 measured 0.451 ms on v1 against 0.482 ms on v3; every other shape
+//!   that `V3` supports takes `V3`.
+//! - `dA`: `V3` wins short reductions (`n == 192, 576`), `V1` wins the long ones
+//!   (`n >= 1024`), so the cut is a single `n >= 1024` check.
+//! - `dB`: the output is the weight, the smallest grid of the step, so `V1` wins unless the
+//!   `V3` grid has at least four workgroups per compute unit and no 128-row padding.
+//! - `POLARIS_GEMM=v1|v3` forces one variant when it supports the shape, for A/B runs.
+//!
+//! Because the pick depends on the shape, a bind group must be built with the layout of the
+//! kernel that will run: `gemm_forward_layout`, `gemm_backward_a_layout` and
+//! `gemm_backward_b_layout` answer with the layout of the pipeline the matching dispatch
+//! helper selects.
 
 use super::attention::{
     CAUSAL_ATTN_BACKWARD_DK_WGSL, CAUSAL_ATTN_BACKWARD_DQ_WGSL, CAUSAL_ATTN_BACKWARD_DV_WGSL,
@@ -186,70 +237,167 @@ impl KernelRegistry {
     }
 }
 
+/// The two GEMM variants of the forward pass and the four of the backward passes.
+struct GemmPipelines {
+    forward: ComputePipeline,
+    forward_v3: ComputePipeline,
+    backward_a: ComputePipeline,
+    backward_b: ComputePipeline,
+    backward_a_v3: ComputePipeline,
+    backward_b_v3: ComputePipeline,
+}
+
+/// Token lookup into the embedding table and its scatter-add gradient.
+struct EmbedPipelines {
+    forward: ComputePipeline,
+    backward: ComputePipeline,
+}
+
+/// RMSNorm and QK-Norm in both directions, plus the column sum that folds the dgamma
+/// partials of every backward pass into the gradient buffer.
+struct NormPipelines {
+    forward: ComputePipeline,
+    backward: ComputePipeline,
+    qk_forward: ComputePipeline,
+    qk_backward: ComputePipeline,
+    column_sum: ComputePipeline,
+}
+
+/// Causal flash attention: the forward pass and the three backward passes it needs.
+struct AttnPipelines {
+    forward: ComputePipeline,
+    backward_dq: ComputePipeline,
+    backward_dk: ComputePipeline,
+    backward_dv: ComputePipeline,
+}
+
+/// AdamW, the three Muon passes and the Newton-Schulz linear combination between them.
+struct OptimPipelines {
+    adamw: ComputePipeline,
+    muon_momentum: ComputePipeline,
+    scale_by_inv_norm: ComputePipeline,
+    axpby: ComputePipeline,
+    muon_update: ComputePipeline,
+}
+
+/// Everything that walks a whole tensor once: position encoding, activation, loss, residual
+/// add, the gradient sq-norm reduction and the two depth-mixing passes.
+struct ElementwisePipelines {
+    rope: ComputePipeline,
+    swiglu_forward: ComputePipeline,
+    swiglu_backward: ComputePipeline,
+    cross_entropy: ComputePipeline,
+    add_tensors: ComputePipeline,
+    grad_sqnorm: ComputePipeline,
+    mix_axpby: ComputePipeline,
+    mix_dot: ComputePipeline,
+}
+
 impl KernelRegistry {
+    fn gemm_pipelines(engine: &VulkanEngine) -> Result<GemmPipelines> {
+        Ok(GemmPipelines {
+            forward: engine.create_compute_pipeline("GEMM Forward", GEMM_FORWARD_WGSL, "main")?,
+            forward_v3: engine.create_compute_pipeline("GEMM Forward v3", GEMM_FORWARD_V3_WGSL, "main")?,
+            backward_a: engine.create_compute_pipeline("GEMM Backward A", GEMM_BACKWARD_A_WGSL, "main")?,
+            backward_b: engine.create_compute_pipeline("GEMM Backward B", GEMM_BACKWARD_B_WGSL, "main")?,
+            backward_a_v3: engine.create_compute_pipeline("GEMM Backward A v3", GEMM_BACKWARD_A_V3_WGSL, "main")?,
+            backward_b_v3: engine.create_compute_pipeline("GEMM Backward B v3", GEMM_BACKWARD_B_V3_WGSL, "main")?,
+        })
+    }
+
+    fn embed_pipelines(engine: &VulkanEngine) -> Result<EmbedPipelines> {
+        Ok(EmbedPipelines {
+            forward: engine.create_compute_pipeline("Embedding Forward", EMBEDDING_FORWARD_WGSL, "main")?,
+            backward: engine.create_compute_pipeline("Embedding Backward", EMBEDDING_BACKWARD_WGSL, "main")?,
+        })
+    }
+
+    fn norm_pipelines(engine: &VulkanEngine) -> Result<NormPipelines> {
+        Ok(NormPipelines {
+            forward: engine.create_compute_pipeline("RMSNorm Forward", RMSNORM_FORWARD_WGSL, "main")?,
+            backward: engine.create_compute_pipeline("RMSNorm Backward", RMSNORM_BACKWARD_WGSL, "main")?,
+            qk_forward: engine.create_compute_pipeline("QK-Norm Forward", QK_NORM_FORWARD_WGSL, "main")?,
+            qk_backward: engine.create_compute_pipeline("QK-Norm Backward", QK_NORM_BACKWARD_WGSL, "main")?,
+            column_sum: engine.create_compute_pipeline("Column Sum", COLUMN_SUM_WGSL, "main")?,
+        })
+    }
+
+    fn attn_pipelines(engine: &VulkanEngine) -> Result<AttnPipelines> {
+        Ok(AttnPipelines {
+            forward: engine.create_compute_pipeline("Attn Forward", CAUSAL_ATTN_FORWARD_WGSL, "main")?,
+            backward_dq: engine.create_compute_pipeline("Attn Backward dQ", CAUSAL_ATTN_BACKWARD_DQ_WGSL, "main")?,
+            backward_dk: engine.create_compute_pipeline("Attn Backward dK", CAUSAL_ATTN_BACKWARD_DK_WGSL, "main")?,
+            backward_dv: engine.create_compute_pipeline("Attn Backward dV", CAUSAL_ATTN_BACKWARD_DV_WGSL, "main")?,
+        })
+    }
+
+    fn optim_pipelines(engine: &VulkanEngine) -> Result<OptimPipelines> {
+        Ok(OptimPipelines {
+            adamw: engine.create_compute_pipeline("AdamW", ADAMW_WGSL, "main")?,
+            muon_momentum: engine.create_compute_pipeline("Muon Momentum", MUON_MOMENTUM_WGSL, "main")?,
+            scale_by_inv_norm: engine.create_compute_pipeline("Scale By Inv Norm", SCALE_BY_INV_NORM_WGSL, "main")?,
+            axpby: engine.create_compute_pipeline("AXPBY", AXPBY_WGSL, "main")?,
+            muon_update: engine.create_compute_pipeline("Muon Update", MUON_UPDATE_WGSL, "main")?,
+        })
+    }
+
+    fn elementwise_pipelines(engine: &VulkanEngine) -> Result<ElementwisePipelines> {
+        Ok(ElementwisePipelines {
+            rope: engine.create_compute_pipeline("RoPE", ROPE_WGSL, "main")?,
+            swiglu_forward: engine.create_compute_pipeline("SwiGLU Forward", SWIGLU_FORWARD_WGSL, "main")?,
+            swiglu_backward: engine.create_compute_pipeline("SwiGLU Backward", SWIGLU_BACKWARD_WGSL, "main")?,
+            cross_entropy: engine.create_compute_pipeline("CrossEntropy", CROSS_ENTROPY_WGSL, "main")?,
+            add_tensors: engine.create_compute_pipeline("Add Tensors", ADD_TENSORS_WGSL, "main")?,
+            grad_sqnorm: engine.create_compute_pipeline("Grad SqNorm", GRAD_SQNORM_WGSL, "main")?,
+            mix_axpby: engine.create_compute_pipeline("Mix AXPBY", MIX_AXPBY_WGSL, "main")?,
+            mix_dot: engine.create_compute_pipeline("Mix Dot", MIX_DOT_WGSL, "main")?,
+        })
+    }
+}
+
+impl KernelRegistry {
+    /// Compiles every shader once, one named group at a time. The groups are independent, so a
+    /// shader that fails to compile is named by the pipeline label handed to
+    /// `create_compute_pipeline`.
     pub fn new(engine: &VulkanEngine) -> Result<Self> {
-        let gemm_forward_pipeline = engine.create_compute_pipeline("GEMM Forward", GEMM_FORWARD_WGSL, "main")?;
-        let gemm_forward_v3_pipeline = engine.create_compute_pipeline("GEMM Forward v3", GEMM_FORWARD_V3_WGSL, "main")?;
-        let gemm_backward_a_pipeline = engine.create_compute_pipeline("GEMM Backward A", GEMM_BACKWARD_A_WGSL, "main")?;
-        let gemm_backward_b_pipeline = engine.create_compute_pipeline("GEMM Backward B", GEMM_BACKWARD_B_WGSL, "main")?;
-        let gemm_backward_a_v3_pipeline = engine.create_compute_pipeline("GEMM Backward A v3", GEMM_BACKWARD_A_V3_WGSL, "main")?;
-        let gemm_backward_b_v3_pipeline = engine.create_compute_pipeline("GEMM Backward B v3", GEMM_BACKWARD_B_V3_WGSL, "main")?;
-        let embedding_forward_pipeline = engine.create_compute_pipeline("Embedding Forward", EMBEDDING_FORWARD_WGSL, "main")?;
-        let embedding_backward_pipeline = engine.create_compute_pipeline("Embedding Backward", EMBEDDING_BACKWARD_WGSL, "main")?;
-        let rmsnorm_forward_pipeline = engine.create_compute_pipeline("RMSNorm Forward", RMSNORM_FORWARD_WGSL, "main")?;
-        let rmsnorm_backward_pipeline = engine.create_compute_pipeline("RMSNorm Backward", RMSNORM_BACKWARD_WGSL, "main")?;
-        let rope_pipeline = engine.create_compute_pipeline("RoPE", ROPE_WGSL, "main")?;
-        let swiglu_forward_pipeline = engine.create_compute_pipeline("SwiGLU Forward", SWIGLU_FORWARD_WGSL, "main")?;
-        let swiglu_backward_pipeline = engine.create_compute_pipeline("SwiGLU Backward", SWIGLU_BACKWARD_WGSL, "main")?;
-        let cross_entropy_forward_backward_pipeline = engine.create_compute_pipeline("CrossEntropy", CROSS_ENTROPY_WGSL, "main")?;
-        let adamw_pipeline = engine.create_compute_pipeline("AdamW", ADAMW_WGSL, "main")?;
-        let add_tensors_pipeline = engine.create_compute_pipeline("Add Tensors", ADD_TENSORS_WGSL, "main")?;
-        let attn_forward_pipeline = engine.create_compute_pipeline("Attn Forward", CAUSAL_ATTN_FORWARD_WGSL, "main")?;
-        let attn_backward_dq_pipeline = engine.create_compute_pipeline("Attn Backward dQ", CAUSAL_ATTN_BACKWARD_DQ_WGSL, "main")?;
-        let attn_backward_dk_pipeline = engine.create_compute_pipeline("Attn Backward dK", CAUSAL_ATTN_BACKWARD_DK_WGSL, "main")?;
-        let attn_backward_dv_pipeline = engine.create_compute_pipeline("Attn Backward dV", CAUSAL_ATTN_BACKWARD_DV_WGSL, "main")?;
-        let qk_norm_forward_pipeline = engine.create_compute_pipeline("QK-Norm Forward", QK_NORM_FORWARD_WGSL, "main")?;
-        let qk_norm_backward_pipeline = engine.create_compute_pipeline("QK-Norm Backward", QK_NORM_BACKWARD_WGSL, "main")?;
-        let grad_sqnorm_pipeline = engine.create_compute_pipeline("Grad SqNorm", GRAD_SQNORM_WGSL, "main")?;
-        let column_sum_pipeline = engine.create_compute_pipeline("Column Sum", COLUMN_SUM_WGSL, "main")?;
-        let muon_momentum_pipeline = engine.create_compute_pipeline("Muon Momentum", MUON_MOMENTUM_WGSL, "main")?;
-        let scale_by_inv_norm_pipeline = engine.create_compute_pipeline("Scale By Inv Norm", SCALE_BY_INV_NORM_WGSL, "main")?;
-        let axpby_pipeline = engine.create_compute_pipeline("AXPBY", AXPBY_WGSL, "main")?;
-        let mix_axpby_pipeline = engine.create_compute_pipeline("Mix AXPBY", MIX_AXPBY_WGSL, "main")?;
-        let mix_dot_pipeline = engine.create_compute_pipeline("Mix Dot", MIX_DOT_WGSL, "main")?;
-        let muon_update_pipeline = engine.create_compute_pipeline("Muon Update", MUON_UPDATE_WGSL, "main")?;
+        let gemm = Self::gemm_pipelines(engine)?;
+        let embed = Self::embed_pipelines(engine)?;
+        let norm = Self::norm_pipelines(engine)?;
+        let attn = Self::attn_pipelines(engine)?;
+        let optim = Self::optim_pipelines(engine)?;
+        let elementwise = Self::elementwise_pipelines(engine)?;
 
         Ok(Self {
-            gemm_forward_pipeline,
-            gemm_forward_v3_pipeline,
-            gemm_backward_a_pipeline,
-            gemm_backward_b_pipeline,
-            gemm_backward_a_v3_pipeline,
-            gemm_backward_b_v3_pipeline,
-            embedding_forward_pipeline,
-            embedding_backward_pipeline,
-            rmsnorm_forward_pipeline,
-            rmsnorm_backward_pipeline,
-            rope_pipeline,
-            swiglu_forward_pipeline,
-            swiglu_backward_pipeline,
-            cross_entropy_forward_backward_pipeline,
-            adamw_pipeline,
-            add_tensors_pipeline,
-            attn_forward_pipeline,
-            attn_backward_dq_pipeline,
-            attn_backward_dk_pipeline,
-            attn_backward_dv_pipeline,
-            qk_norm_forward_pipeline,
-            qk_norm_backward_pipeline,
-            grad_sqnorm_pipeline,
-            column_sum_pipeline,
-            muon_momentum_pipeline,
-            scale_by_inv_norm_pipeline,
-            axpby_pipeline,
-            mix_axpby_pipeline,
-            mix_dot_pipeline,
-            muon_update_pipeline,
+            gemm_forward_pipeline: gemm.forward,
+            gemm_forward_v3_pipeline: gemm.forward_v3,
+            gemm_backward_a_pipeline: gemm.backward_a,
+            gemm_backward_b_pipeline: gemm.backward_b,
+            gemm_backward_a_v3_pipeline: gemm.backward_a_v3,
+            gemm_backward_b_v3_pipeline: gemm.backward_b_v3,
+            embedding_forward_pipeline: embed.forward,
+            embedding_backward_pipeline: embed.backward,
+            rmsnorm_forward_pipeline: norm.forward,
+            rmsnorm_backward_pipeline: norm.backward,
+            rope_pipeline: elementwise.rope,
+            swiglu_forward_pipeline: elementwise.swiglu_forward,
+            swiglu_backward_pipeline: elementwise.swiglu_backward,
+            cross_entropy_forward_backward_pipeline: elementwise.cross_entropy,
+            adamw_pipeline: optim.adamw,
+            add_tensors_pipeline: elementwise.add_tensors,
+            attn_forward_pipeline: attn.forward,
+            attn_backward_dq_pipeline: attn.backward_dq,
+            attn_backward_dk_pipeline: attn.backward_dk,
+            attn_backward_dv_pipeline: attn.backward_dv,
+            qk_norm_forward_pipeline: norm.qk_forward,
+            qk_norm_backward_pipeline: norm.qk_backward,
+            grad_sqnorm_pipeline: elementwise.grad_sqnorm,
+            column_sum_pipeline: norm.column_sum,
+            muon_momentum_pipeline: optim.muon_momentum,
+            scale_by_inv_norm_pipeline: optim.scale_by_inv_norm,
+            axpby_pipeline: optim.axpby,
+            mix_axpby_pipeline: elementwise.mix_axpby,
+            mix_dot_pipeline: elementwise.mix_dot,
+            muon_update_pipeline: optim.muon_update,
             profiler: RefCell::new(None),
         })
     }

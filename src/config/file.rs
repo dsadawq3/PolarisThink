@@ -1,0 +1,273 @@
+//! `polaris.toml`: a run described as data.
+//!
+//! Every key is optional, so a file carries only the knobs it changes and the rest keeps the
+//! built-in default. Unknown keys are an error: a typo that silently does nothing is how a
+//! three-hour run gets spent on the wrong configuration.
+//!
+//! Precedence is CLI > file > default, applied in `resolve`. `to_toml_string` writes the
+//! resolved values back out, so `--emit-config` produces a file that reproduces the run and
+//! `--print-config` shows exactly what the flags added up to.
+
+use crate::cli::GemmChoice;
+use crate::config::resolve::ResolvedTrain;
+use anyhow::{bail, Context, Result};
+use std::path::{Path, PathBuf};
+
+/// Looked up in the current directory when `train` gets no `--config`.
+pub const DEFAULT_FILE_NAME: &str = "polaris.toml";
+
+/// Header of every file this module writes, so a hand-edited copy keeps the precedence rule.
+const HEADER: &str = "\
+# PolarisThink run config.
+# A key left out keeps the built-in default; a flag on the command line overrides the file.
+# Unknown keys are an error: `deny_unknown_fields` reports the line.
+
+";
+
+#[derive(Debug, Default, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileConfig {
+    /// Which file was read, for the startup line. Not part of the schema.
+    #[serde(skip)]
+    pub source: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelSection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub optim: Option<OptimSection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<DataSection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunSection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<RuntimeSection>,
+}
+
+#[derive(Debug, Default, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelSection {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hidden_dim: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub intermediate_dim: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub num_layers: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub num_heads: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seq_len: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qk_norm: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depth_mix: Option<bool>,
+}
+
+#[derive(Debug, Default, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OptimSection {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lr: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lr_min: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warmup_steps: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weight_decay: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grad_clip: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub beta2: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adam_eps: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub muon_lr: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub muon_momentum: Option<f32>,
+}
+
+#[derive(Debug, Default, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DataSection {
+    /// Corpus for the run: a pre-tokenized `.bin` file or UTF-8 text (`--data-file`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub train_file: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eval_file: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bpe_assets: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_size: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eval_batches: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eval_every: Option<usize>,
+}
+
+#[derive(Debug, Default, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunSection {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_every: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub save_every: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probe_every: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub critic_file: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_step: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metrics_file: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint_dir: Option<PathBuf>,
+    /// Checkpoint file, or a directory whose newest step wins
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume: Option<PathBuf>,
+}
+
+#[derive(Debug, Default, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeSection {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_duty: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_delay_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cooldown_every: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cooldown_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_vram_mb: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accum: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gemm: Option<GemmChoice>,
+}
+
+impl FileConfig {
+    /// `Some(path)` must exist and parse or the run stops; `None` reads `polaris.toml` from
+    /// the current directory when it is there and is silent when it is not, so a bare
+    /// `train --steps 10` keeps working in a directory without a config.
+    pub fn load(path: Option<&Path>) -> Result<FileConfig> {
+        let path = match path {
+            Some(p) => {
+                if !p.is_file() {
+                    bail!(
+                        "config file {} does not exist or is not a regular file",
+                        p.display()
+                    );
+                }
+                p.to_path_buf()
+            }
+            None => {
+                let candidate = PathBuf::from(DEFAULT_FILE_NAME);
+                if !candidate.is_file() {
+                    return Ok(FileConfig::default());
+                }
+                candidate
+            }
+        };
+
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading config file {}", path.display()))?;
+        // toml's parse error carries the line and column plus the offending source line; the
+        // context only adds which file that line lives in.
+        let mut parsed: FileConfig = toml::from_str(&text)
+            .with_context(|| format!("parsing config file {}", path.display()))?;
+        parsed.source = Some(path);
+        Ok(parsed)
+    }
+}
+
+/// The resolved run as a complete config file: every knob sits explicitly at the value the
+/// run will use, so the output can be fed back with `--config` and reproduce it.
+pub fn to_toml_string(resolved: &ResolvedTrain) -> Result<String> {
+    let config = FileConfig {
+        source: None,
+        model: Some(ModelSection {
+            hidden_dim: Some(resolved.model.hidden_dim),
+            intermediate_dim: Some(resolved.model.intermediate_dim),
+            num_layers: Some(resolved.model.num_layers),
+            num_heads: Some(resolved.model.num_heads),
+            seq_len: Some(resolved.model.seq_len),
+            qk_norm: Some(resolved.model.qk_norm),
+            depth_mix: Some(resolved.model.depth_mix),
+        }),
+        optim: Some(OptimSection {
+            lr: Some(resolved.optim.lr),
+            lr_min: Some(resolved.optim.lr_min),
+            warmup_steps: Some(resolved.optim.warmup_steps),
+            weight_decay: Some(resolved.optim.weight_decay),
+            grad_clip: Some(resolved.optim.grad_clip),
+            beta2: Some(resolved.optim.beta2),
+            adam_eps: Some(resolved.optim.adam_eps),
+            muon_lr: Some(resolved.optim.muon_lr),
+            muon_momentum: Some(resolved.optim.muon_momentum),
+        }),
+        data: Some(DataSection {
+            train_file: resolved.data.train_file.clone(),
+            eval_file: resolved.data.eval_file.clone(),
+            bpe_assets: resolved.data.bpe_assets.clone(),
+            batch_size: Some(resolved.data.batch_size),
+            eval_batches: Some(resolved.data.eval_batches),
+            seed: Some(resolved.data.seed),
+            eval_every: Some(resolved.data.eval_every),
+        }),
+        run: Some(RunSection {
+            steps: Some(resolved.run.steps),
+            log_every: Some(resolved.run.log_every),
+            save_every: Some(resolved.run.save_every),
+            probe_every: Some(resolved.run.probe_every),
+            critic_file: resolved.run.critic_file.clone(),
+            profile_step: resolved.run.profile_step,
+            metrics_file: Some(resolved.run.metrics_file.clone()),
+            checkpoint_dir: Some(resolved.run.checkpoint_dir.clone()),
+            resume: resolved.run.resume.clone(),
+        }),
+        runtime: Some(RuntimeSection {
+            gpu_duty: Some(resolved.runtime.gpu_duty),
+            step_delay_ms: Some(resolved.runtime.step_delay_ms),
+            cooldown_every: Some(resolved.runtime.cooldown_every),
+            cooldown_ms: Some(resolved.runtime.cooldown_ms),
+            max_vram_mb: Some(resolved.runtime.max_vram_mb),
+            accum: Some(resolved.runtime.accum),
+            // Written as `auto` rather than omitted: the reader should see that the kernel
+            // selector is on the measured table and was not silently left out.
+            gemm: Some(resolved.runtime.gemm.unwrap_or(GemmChoice::Auto)),
+        }),
+    };
+
+    let body = toml::to_string(&config).context("serializing the resolved config as TOML")?;
+    Ok(format!("{HEADER}{}", shorten_floats(&body)))
+}
+
+/// Every float in the config is an f32, but the toml crate serialises f64 and prints the exact
+/// widening (`0.0020000000949949026`). Rendering the shortest f32 that round-trips keeps an
+/// emitted config readable and identical to what the trainer actually uses.
+fn shorten_floats(body: &str) -> String {
+    body.lines()
+        .map(|line| {
+            let Some((key, value)) = line.split_once(" = ") else {
+                return line.to_string();
+            };
+            let Ok(widened) = value.parse::<f64>() else {
+                return line.to_string();
+            };
+            if !value.contains('.') || value.contains(['e', 'E']) {
+                return line.to_string();
+            }
+            let mut short = (widened as f32).to_string();
+            if !short.contains('.') {
+                // TOML needs a float to carry a decimal point or an exponent, otherwise the
+                // reader sees an integer and the field type no longer round-trips.
+                short.push_str(".0");
+            }
+            format!("{key} = {short}")
+        })
+        .collect::<Vec<_>>()
+        .join("
+")
+}

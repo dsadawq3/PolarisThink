@@ -1,3 +1,15 @@
+//! Fused SwiGLU: `out = silu(gate) * up`, reading the two halves of a fused gate_up projection
+//! and writing the product, plus the backward that splits the incoming gradient again.
+//!
+//! Memory layout: `gate_up[rows x 2 * inter]` row-major, read as `array<vec4<f32>>` in both
+//! directions with `inter_dim_vec4 = inter / 4`. For row `r` the gate half is columns
+//! `[0, inter)` and the up half `[inter, 2 * inter)`, so the two halves of one row are
+//! `inter_dim_vec4` vectors apart. `output` / `d_out` are `[rows x inter]`; the backward writes
+//! `d_gate_up[rows x 2 * inter]` with plain stores into both halves (it does not accumulate).
+//!
+//! Constraints: `inter % 4 == 0`, so the up half starts on a vec4 boundary; `rows` is free.
+//! Both dispatch `rows * inter_dim_vec4` elements on the flat 2D grid.
+
 /// Fused 128-bit vec4 SwiGLU Forward: takes contiguous gate_up [rows, 2 * inter_dim_vec4]
 pub(crate) const SWIGLU_FORWARD_WGSL: &str = r#"
 struct SwiGLUUniforms {

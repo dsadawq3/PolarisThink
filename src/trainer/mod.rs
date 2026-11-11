@@ -8,7 +8,9 @@ pub use critic::LexicalCritic;
 const SINK_EVERY_STEPS: usize = 8;
 
 mod checkpoint;
+mod checkpoint_format;
 mod eval;
+mod resume;
 mod train_loop;
 mod probe;
 mod profile;
@@ -20,6 +22,8 @@ use crate::nn::PolarisTransformer;
 use crate::telemetry::TelemetryLogger;
 use crate::vulkan::VulkanEngine;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 pub struct TrainingArgs {
     pub max_steps: usize,
@@ -36,6 +40,9 @@ pub struct TrainingArgs {
     pub log_every: usize,
     pub save_every: usize,
     pub checkpoint_dir: PathBuf,
+    /// Continue a previous run: a checkpoint file, or a directory whose newest
+    /// `polaris_model_step_<N>.bin` wins. Weights, optimizer state and the step all come back.
+    pub resume: Option<PathBuf>,
     pub critic_file: Option<PathBuf>,
     pub probe_every: usize,
     /// Evaluate the held-out batches every N steps (0 disables)
@@ -67,6 +74,11 @@ pub struct Trainer<'a> {
     /// Last training loss written to telemetry. The loss scalar on the device is overwritten
     /// by held-out evaluation and by the critic probe, so the checkpoint sidecar reads this.
     last_loss: f32,
+    /// Set by the Ctrl-C handler; the loop reads it once per optimizer step
+    interrupt: Arc<AtomicBool>,
+    /// Tokens consumed since the beginning of the run, resumed runs included. `step` alone
+    /// cannot say how much text the weights have seen once --accum or --batch-size changed.
+    tokens_seen: u64,
 }
 
 impl<'a> Trainer<'a> {
@@ -109,6 +121,10 @@ impl<'a> Trainer<'a> {
             tokenizer,
             throttle,
             last_loss: 0.0,
+            // Installed once for the process, whoever asks: two registrations of the same
+            // signal would hand the second one an error and leave the flag dead.
+            interrupt: crate::runtime::install_interrupt_handler(),
+            tokens_seen: 0,
         }
     }
 }

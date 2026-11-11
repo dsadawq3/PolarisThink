@@ -1,7 +1,13 @@
 pub mod bench;
+pub mod dataset;
 pub mod generate;
+pub mod inspect;
+pub mod tokenize;
 pub mod train;
 
 pub use bench::run_benchmark;
+pub use dataset::run_dataset;
 pub use generate::run_generation;
-pub use train::run_training;
+pub use inspect::run_inspect;
+pub use tokenize::run_tokenize;
+pub use train::{prepare_training, run_training};

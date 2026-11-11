@@ -1,3 +1,28 @@
+//! Normalisation kernels: RMSNorm forward and backward, the dgamma column sum that folds the
+//! backward's partials, and the gain-free QK-Norm that keeps a head vector at unit RMS.
+//!
+//! Memory layout: rows of `dim` contiguous f32. The forward reads `x[rows x dim]` and writes
+//! `y[rows x dim]` plus `rsqrt_var[rows]` (the shared 1/RMS the backward needs). The backward
+//! reads `dy`, `x`, `gamma[dim]` and `rsqrt_var`, and writes `dx[rows x dim]` and
+//! `dgamma_partial[groups x dim]`, one row per group of `rows_per_group` rows. `COLUMN_SUM_WGSL`
+//! then reduces the partials into `dgamma[dim]`: two stages instead of a float CAS per row,
+//! which serialized thousands of retries once gradients were non-zero.
+//!
+//! One workgroup of 64 lanes handles one row (forward) or one group of `RMSNORM_BWD_ROWS` rows
+//! (backward). Shape constraints:
+//!
+//! - `dim <= 1024`: the backward keeps `dgamma` for `dim / 64 <= 16` lanes in a fixed
+//!   `array<f32, 16>`, and every 64-lane loop is bound-checked, so a `dim` that is not a
+//!   multiple of 64 only leaves the tail lane idle.
+//! - the forward writes `rsqrt_var` and the backward reads it, so the two dispatches must run in
+//!   that order for the same rows; `rsqrt_var` is per row, not per group.
+//! - QK-Norm gets one 64-lane workgroup per (token, head) and reduces a whole head row in a
+//!   single `array<f32, 64>` LDS buffer, so it needs `head_dim <= 64`. It rewrites Q and K in
+//!   place inside the fused QKV buffer and saves the two RMS values per (token, head) in
+//!   `rsqrt_qk[token * num_heads * 2]`. Running it after RoPE is equivalent to running it
+//!   before, because a rotation preserves the vector norm, and the backward then reuses the
+//!   normalised values still stored in QKV.
+
 /// RMSNorm Forward
 pub(crate) const RMSNORM_FORWARD_WGSL: &str = r#"
 struct Uniforms {

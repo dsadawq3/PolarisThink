@@ -1,3 +1,25 @@
+//! Optimizer kernels: AdamW, and the four Muon passes (momentum, Frobenius rescale, the
+//! Newton-Schulz AXPBY term, and the final decoupled-decay update).
+//!
+//! Memory layout: every tensor is `array<vec4<f32>>` and `count_vec4` is its element count
+//! divided by 4, so each parameter, gradient and moment buffer is padded to a multiple of 4
+//! floats. All five kernels share one flat 2D dispatch mapping,
+//! `tid = (group.y * 32768 + group.x) * 64 + lane`, which keeps both grid axes inside the
+//! 65535 workgroup limit for any tensor this model size allocates.
+//!
+//! Per kernel:
+//!
+//! - `ADAMW_WGSL`: param, grad, m and v in the same layout, plus `grad_sq_sum[1]` read by
+//!   every lane. The gradient is scaled by `min(1, max_grad_norm / (sqrt(sq) + 1e-6))`, and
+//!   `max_grad_norm <= 0` disables the clip. `step` is 1-based: it drives both bias
+//!   corrections, so a resumed run must restore it with the moments.
+//! - `MUON_MOMENTUM_WGSL`: the clipped Nesterov momentum, `mom = beta * mom + g` written back,
+//!   and `x = g + beta * mom` into the working buffer.
+//! - `SCALE_BY_INV_NORM_WGSL`: `x /= ||x||_F`, with `sq_sum[0]` already reduced by
+//!   `GRAD_SQNORM_WGSL`, so the two dispatches are ordered.
+//! - `AXPBY_WGSL`: `y = alpha * x + beta * y`, one Newton-Schulz polynomial term per dispatch.
+//! - `MUON_UPDATE_WGSL`: `param = param * (1 - lr * weight_decay) - lr * update`.
+
 /// GPU-Resident 128-bit vec4 AdamW Optimizer with 2D Grid Mapping.
 /// Gradients are scaled by min(1, max_grad_norm / global_norm) first (off when max_grad_norm <= 0).
 pub(crate) const ADAMW_WGSL: &str = r#"

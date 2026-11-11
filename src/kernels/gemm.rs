@@ -1,3 +1,26 @@
+//! GEMM kernels: every matmul of the graph, each in a scalar and a float4 tile variant.
+//!
+//! Memory layout: A, B and C are row-major f32 storage, read as `array<f32>` by the scalar
+//! kernels and as `array<vec4<f32>>` by the float4 ones (same bytes, 16-byte rows). Uniforms
+//! are `{ m, k, n, _pad }`, with the meaning fixed per direction:
+//!
+//! - forward `C[m x n] = A[m x k] * B[k x n]`: A is m x k, B is k x n, C is m x n.
+//! - `dA[m x k] = dC[m x n] * B[k x n]^T`: B is the same forward weight, laid out k x n.
+//! - `dB[k x n] = A[m x k]^T * dC[m x n]`: A is m x k, dB is k x n (the weight's own shape).
+//!
+//! Both variants of a direction declare the same bindings (0 uniform, then the two inputs and
+//! the output), so one bind group serves either pipeline; only the pipeline and the grid
+//! differ. `GemmVariant::select*` decides which one runs.
+//!
+//! Shape constraints that make a variant selectable (enforced by `GemmVariant::supports*`):
+//! float4 forward needs `k % 16 == 0 && n % 4 == 0`, float4 dA needs `n % 16 == 0 && k % 4 == 0`,
+//! float4 dB needs `k % 16 == 0 && n % 4 == 0`. Each of these is a whole-`vec4` stage or store
+//! on that axis; the scalar kernels bound-check instead and take any shape.
+//!
+//! Workgroup size is 16x16 in all six kernels: four Wave64 wavefronts, 256 threads. The LDS
+//! tiles are bank-skewed (+1 float per `tile_a` row, +1 vec4 per `tile_b` row), which is what
+//! removes the 32-way bank conflicts of a naive 16-wide tile.
+
 /// 2D Register-Tiled GEMM Forward: C = A * B
 /// Workgroup tile 64x64 computed by 256 threads (16x16 = 4 Wave64 wavefronts).
 /// Thread tile: 4x4 elements in VGPR registers (acc0..acc3: vec4<f32>).
@@ -205,9 +228,9 @@ fn main(
 "#;
 
 /// Vectorized GEMM forward: 128x64 workgroup tile, 8x4 per-thread tile, float4 global
-/// loads and float4 stores. Requires K % 4 == 0 and N % 4 == 0 so that every row of A, B
-/// and C is 16-byte aligned; `KernelRegistry::select_forward` falls back to the scalar
-/// kernel otherwise. All three buffers are read as `array<vec4<f32>>` views of the same
+/// loads and float4 stores. Requires K % 16 == 0 and N % 4 == 0 so that it can stage whole
+/// 16-wide k-tiles and write whole float4 rows; `GemmVariant::supports` falls back to the
+/// scalar kernel otherwise. All three buffers are read as `array<vec4<f32>>` views of the same
 /// float32 storage, so the bind group layout is byte-for-byte identical to the scalar kernel.
 pub(crate) const GEMM_FORWARD_V3_WGSL: &str = r#"
 struct Uniforms {
@@ -1096,7 +1119,6 @@ fn main(
 }
 "#;
 
-/// Embedding Forward with 128-bit vec4 Memory Bursts and 2D Virtual Grid Mapping
 /// Selectable forward GEMM implementations. Both share the same bind group layout,
 /// so call sites only need to pick a pipeline and a matching dispatch grid.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

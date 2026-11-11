@@ -1,14 +1,59 @@
+/// Dimensions of the model. Every field is read by the kernels through a baked uniform, so the
+/// constraints below are the shapes the shaders were written for, not style choices:
+/// `validate` turns a violation into an error that names the flag to change.
 #[derive(Debug, Clone)]
 pub struct ModelConfig {
+    /// Size of the embedding table and of every logit row.
+    ///
+    /// `% 4 == 0`: `vocab_size` is the `n` of the LM head GEMM and its two backward GEMMs, and
+    /// the float4 variants stage whole `vec4` rows along `n`, so a width that is not a multiple
+    /// of 4 has no fast kernel and the scalar fallback loses them all.
     pub vocab_size: usize,
+    /// Width of the residual stream: rows of every norm, of the QKV/O/Gate-Up/Down GEMMs and
+    /// of every depth-mix and residual pass.
+    ///
+    /// `% 4 == 0` because all of those walk it as `vec4`; `<= 1024` because
+    /// `RMSNORM_BACKWARD_WGSL` keeps 16 `dgamma` values per lane (`16 * 64` lanes) and
+    /// bound-checks the tail instead of looping again; `% num_heads == 0` so `head_dim` is an
+    /// integer.
     pub hidden_dim: usize,
+    /// Width of the SwiGLU hidden layer, and therefore the `2 * intermediate_dim` output of the
+    /// fused gate-up projection.
+    ///
+    /// `% 4 == 0`: `SWIGLU_FORWARD_WGSL` and `SWIGLU_BACKWARD_WGSL` address both halves of a
+    /// row as `vec4`, so the up half starts on a vec4 boundary.
     pub intermediate_dim: usize,
+    /// Number of transformer blocks.
+    ///
+    /// `>= 1`: the final norm and LM head read the last block's `mlp_down`. Also sizes the
+    /// flat depth-mixing table, `num_layers * num_layers` scalars rounded up to `vec4`.
     pub num_layers: usize,
+    /// Attention heads per block.
+    ///
+    /// `>= 1` and divides `hidden_dim`; the attention kernels launch one workgroup per
+    /// `(batch, head)` and need `head_dim = hidden_dim / num_heads` to fit the register budget
+    /// below.
     pub num_heads: usize,
+    /// Floats per head, `hidden_dim / num_heads`, derivable from the two fields above.
+    ///
+    /// `<= 64`: `QK_NORM_*` reduces a whole head row in one 64-lane workgroup, and the
+    /// attention kernels keep one head row in registers as 16 `vec4`. `% 4 == 0` so the row
+    /// splits evenly across lanes; the same constraint makes it even, which RoPE needs because
+    /// it rotates adjacent float pairs.
     pub head_dim: usize,
+    /// Tokens per sample. Every activation buffer is `batch_size * seq_len` rows.
+    ///
+    /// `> 0`: the attention forward launches `seq_len.div_ceil(64)` workgroups per head and
+    /// RoPE takes its position as `row % seq_len`, so a zero length would divide by zero in
+    /// both.
     pub seq_len: usize,
+    /// Epsilon inside the RMS of RMSNorm and QK-Norm. Passed as `f32` in the uniform; the same
+    /// value serves forward and backward, because the backward reuses the stored `1/rms`.
     pub eps: f32,
-    /// RMS-normalize Q and K per head; checkpoints trained before it existed need false
+    /// RMS-normalize Q and K per head; checkpoints trained before it existed need false.
+    ///
+    /// When false the `qk_norm` pipelines are never dispatched, in the forward or the
+    /// backward, so the flag must match the checkpoint the weights came from.
     pub qk_norm: bool,
     /// Learn the depth-mixing weights (attention over previous layer outputs).
     /// With the identity initialisation this flag only controls whether the scalars move.

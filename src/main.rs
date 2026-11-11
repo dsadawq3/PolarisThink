@@ -2,6 +2,7 @@
 
 mod cli;
 mod cmd;
+mod config;
 mod data;
 mod kernels;
 mod nn;
@@ -15,7 +16,10 @@ mod vulkan;
 use anyhow::Result;
 use clap::Parser;
 use cli::{Commands, PolarisCli};
-use cmd::{run_benchmark, run_generation, run_training};
+use cmd::{
+    prepare_training, run_benchmark, run_dataset, run_generation, run_inspect, run_tokenize,
+    run_training,
+};
 use kernels::KernelRegistry;
 use telemetry::TelemetryLogger;
 use vulkan::VulkanEngine;
@@ -54,14 +58,25 @@ async fn async_main() -> Result<()> {
         }
 
         Commands::Train(train_args) => {
+            // Config resolution, --print-config and --emit-config all happen before the device
+            // is opened: a bad config must fail on a machine without a driver.
+            let Some(resolved) = prepare_training(&train_args)? else {
+                return Ok(());
+            };
             let (engine, kernels) = gpu().await?;
-            run_training(&engine, &kernels, train_args).await?;
+            run_training(&engine, &kernels, resolved).await?;
         }
 
         Commands::Generate(gen_args) => {
             let (engine, kernels) = gpu().await?;
             run_generation(&engine, &kernels, gen_args).await?;
         }
+
+        Commands::Inspect(inspect_args) => run_inspect(&inspect_args)?,
+
+        Commands::Tokenize(tokenize_args) => run_tokenize(&tokenize_args)?,
+
+        Commands::Dataset(dataset_args) => run_dataset(&dataset_args)?,
     }
 
     Ok(())

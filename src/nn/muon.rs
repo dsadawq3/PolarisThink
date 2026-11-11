@@ -5,6 +5,7 @@
 use super::{make_bind_group, make_uniform_buf, AddTensorsUniforms, GemmUniforms, Parameter};
 use crate::kernels::KernelRegistry;
 use crate::vulkan::{GpuBuffer, VulkanEngine};
+use anyhow::Result;
 use wgpu::*;
 
 // Quintic Newton-Schulz coefficients from the reference Muon implementation
@@ -73,6 +74,8 @@ struct NsIteration {
 }
 
 pub struct MuonParam {
+    /// Name of the matrix, for messages about its saved momentum
+    label: String,
     rows: usize,
     cols: usize,
     mom: GpuBuffer,
@@ -212,7 +215,7 @@ impl MuonParam {
             &[&update_u, &scratch.x[NS_STEPS % 2].buffer, &param.val.buffer],
         );
 
-        Self { rows, cols, mom, sq, momentum, momentum_u, momentum_bg, sqnorm_bg, scale_bg, iters, update_u, update_bg }
+        Self { label: param.val.label.clone(), rows, cols, mom, sq, momentum, momentum_u, momentum_bg, sqnorm_bg, scale_bg, iters, update_u, update_bg }
     }
 
     /// Muon's momentum is a training hyperparameter, but the CLI only writes `OptimConfig`
@@ -221,6 +224,43 @@ impl MuonParam {
     /// enough: no uniform or bind group has to be re-baked.
     pub fn set_momentum(&mut self, momentum: f32) {
         self.momentum = momentum;
+    }
+
+    /// Shape of the matrix, as the weights file and the moments file both count it.
+    pub fn elements(&self) -> usize {
+        self.rows * self.cols
+    }
+
+    /// The Nesterov momentum buffer: the only optimizer state Muon carries between steps.
+    /// `sq` is deliberately absent — every `step` clears it and refills it with the norm of the
+    /// momentum before anything reads it, so a saved copy would be overwritten unseen.
+    pub async fn momentum_to_host(&self, engine: &VulkanEngine) -> Result<Vec<f32>> {
+        let momentum = engine.read_buffer(&self.mom).await?;
+        anyhow::ensure!(
+            momentum.len() == self.rows * self.cols,
+            "read back {} momentum values for {} which is {}x{}",
+            momentum.len(),
+            self.label,
+            self.rows,
+            self.cols
+        );
+        Ok(momentum)
+    }
+
+    /// Restores the momentum of a resumed run, refusing a buffer that belongs to another shape.
+    pub fn load_momentum(&self, engine: &VulkanEngine, momentum: &[f32]) -> Result<()> {
+        anyhow::ensure!(
+            momentum.len() == self.rows * self.cols,
+            "Muon momentum holds {} values for {} which is {}x{} ({} elements): the file was \
+             written by a different model",
+            momentum.len(),
+            self.label,
+            self.rows,
+            self.cols,
+            self.rows * self.cols
+        );
+        engine.write_buffer(&self.mom, momentum);
+        Ok(())
     }
 
     /// Records the whole Muon update for this matrix into `encoder`.

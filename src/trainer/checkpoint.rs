@@ -1,83 +1,95 @@
+use super::checkpoint_format::{
+    interrupted_weights_path, manifest_path, moments_path, step_from_path, AtomicFile,
+    CheckpointManifest, ModelShape, MomentsWriter, FORMAT_VERSION,
+};
 use super::Trainer;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use colored::*;
-use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 
-/// Step number as written into the checkpoint name (`polaris_model_step_<N>.bin`). The save
-/// signature stays as it is, so the sidecar takes the step from the file name the loop chose.
-fn step_from_path(path: &Path) -> Option<usize> {
-    path.file_stem()?.to_str()?.rsplit('_').next()?.parse().ok()
-}
-
 impl<'a> Trainer<'a> {
-    /// Save model parameters into a binary checkpoint file
+    /// Writes the whole state of the run at the step named by `path`: the weights (the version
+    /// 1 byte layout, untouched), the optimizer state, and the metadata.
+    ///
+    /// Each file goes to `<path>.tmp` and is renamed, and the metadata is renamed last, so a
+    /// directory that has a metadata file has the other two complete. The step comes from the
+    /// file name, which is what the loop and `--resume` both read, so the manifest can never
+    /// claim a step the file name does not.
     pub async fn save_checkpoint(&self, path: &Path) -> Result<()> {
-        let mut file = File::create(path)?;
-        let embed_data = self.engine.read_buffer(&self.model.embed.val).await?;
-        file.write_all(bytemuck::cast_slice(&embed_data))?;
+        let step = step_from_path(path).with_context(|| {
+            format!(
+                "{} has no step in its name: the checkpoint name carries the step and the \
+                 metadata is derived from it",
+                path.display()
+            )
+        })?;
 
-        for layer in &self.model.layers {
-            let attn_norm = self.engine.read_buffer(&layer.attn_norm.val).await?;
-            file.write_all(bytemuck::cast_slice(&attn_norm))?;
+        // One walk over the frozen weights order serves all three files: the weights are
+        // written along it, and the optimizer state is sliced along it, so a tensor's moments
+        // always sit where its weights do.
+        let tensors = self.model.weights_in_save_order();
 
-            let qkv = self.engine.read_buffer(&layer.w_qkv.val).await?;
-            file.write_all(bytemuck::cast_slice(&qkv))?;
-
-            let o = self.engine.read_buffer(&layer.w_o.val).await?;
-            file.write_all(bytemuck::cast_slice(&o))?;
-
-            let mlp_norm = self.engine.read_buffer(&layer.mlp_norm.val).await?;
-            file.write_all(bytemuck::cast_slice(&mlp_norm))?;
-
-            let gate_up = self.engine.read_buffer(&layer.w_gate_up.val).await?;
-            file.write_all(bytemuck::cast_slice(&gate_up))?;
-
-            let down = self.engine.read_buffer(&layer.w_down.val).await?;
-            file.write_all(bytemuck::cast_slice(&down))?;
+        let mut weights = AtomicFile::create(path)?;
+        for (param, _) in &tensors {
+            let data = self.engine.read_buffer(&param.val).await?;
+            weights.writer().write_all(bytemuck::cast_slice(&data))?;
         }
+        weights.commit()?;
 
-        let final_norm = self.engine.read_buffer(&self.model.final_norm.val).await?;
-        file.write_all(bytemuck::cast_slice(&final_norm))?;
+        let opt_path = moments_path(path);
+        let mut optimizer = MomentsWriter::create(&opt_path, tensors.len())?;
+        for (param, _) in &tensors {
+            let (m, v) = param.moments_to_host(self.engine).await?;
+            optimizer.write_moments(&m, &v)?;
+        }
+        for (_, slot) in &tensors {
+            if let Some(idx) = *slot {
+                let momentum = self.model.muon[idx].momentum_to_host(self.engine).await?;
+                optimizer.write_momentum(&momentum)?;
+            }
+        }
+        optimizer.commit()?;
 
-        let lm_data = self.engine.read_buffer(&self.model.lm_head.val).await?;
-        file.write_all(bytemuck::cast_slice(&lm_data))?;
-
-        let alpha = self.engine.read_buffer(&self.model.alpha.val).await?;
-        file.write_all(bytemuck::cast_slice(&alpha))?;
-
-        // The .bin carries weights only, so the step, the architecture and the loss it was
-        // taken at would vanish with the console scroll. The sidecar keeps them next to the
-        // file; the byte layout of the checkpoint itself is untouched.
-        //
         // The device scalar is the cross-entropy of whatever ran last, which after an eval or a
         // probe is not the training loss; the loop keeps the logged value for this.
-        let last_logged_loss = if self.last_loss > 0.0 { Some(self.last_loss) } else { None };
-        let config = &self.model.config;
-        let metadata = serde_json::json!({
-            "step": step_from_path(path),
-            "parameters": config.total_parameters(),
-            "vram_mb": self.engine.allocated_vram_mb(),
-            "last_logged_loss": last_logged_loss,
-            "model_config": {
-                "vocab_size": config.vocab_size,
-                "hidden_dim": config.hidden_dim,
-                "intermediate_dim": config.intermediate_dim,
-                "num_layers": config.num_layers,
-                "num_heads": config.num_heads,
-                "head_dim": config.head_dim,
-                "seq_len": config.seq_len,
-                "eps": config.eps,
-                "qk_norm": config.qk_norm,
-                "train_depth_mix": config.train_depth_mix,
-            },
-        });
-        let sidecar = path.with_extension("json");
-        std::fs::write(&sidecar, serde_json::to_string_pretty(&metadata)?)?;
+        let manifest = CheckpointManifest {
+            format_version: FORMAT_VERSION,
+            step,
+            tokens_seen: self.tokens_seen,
+            last_loss: (self.last_loss > 0.0).then_some(self.last_loss),
+            has_optimizer_state: true,
+            parameters: self.model.config.total_parameters(),
+            vram_mb: self.engine.allocated_vram_mb(),
+            model_config: ModelShape::of(&self.model.config),
+        };
+        let sidecar = manifest_path(path);
+        manifest.save(&sidecar)?;
 
         println!("  💾 Checkpoint saved: {}", path.display().to_string().cyan());
+        println!("  🧠 Optimizer state: {}", opt_path.display().to_string().cyan());
         println!("  🧾 Checkpoint metadata: {}", sidecar.display().to_string().cyan());
+        Ok(())
+    }
+
+    /// Saves after the loop sees the interrupt flag: the same triple under the `_interrupted`
+    /// name, then a summary that says where the run stands and which command picks it up.
+    pub(crate) async fn save_interrupted(&self, step: usize) -> Result<()> {
+        let path = interrupted_weights_path(&self.args.checkpoint_dir, step);
+        self.save_checkpoint(&path).await?;
+        println!();
+        println!(
+            "{}",
+            format!("  🛑 Interrupted after optimizer step {step}, state saved.").yellow().bold()
+        );
+        println!("     weights:  {}", path.display());
+        println!("     resume with: polaris train --resume \"{}\"", path.display());
+        println!(
+            "     the other flags are the ones this run used; keep --steps at {} or higher to \
+             go past this point",
+            self.args.max_steps
+        );
+        println!("     a second Ctrl-C while saving exits at once, without a checkpoint");
         Ok(())
     }
 }

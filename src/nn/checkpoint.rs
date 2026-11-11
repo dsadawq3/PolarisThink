@@ -1,8 +1,36 @@
 use super::model::PolarisTransformer;
+use super::param::Parameter;
 use crate::vulkan::{GpuBuffer, VulkanEngine};
 use anyhow::Result;
 
 impl PolarisTransformer {
+    /// Every weight tensor in the frozen checkpoint order: `embed`, then per layer
+    /// `attn_norm, w_qkv, w_o, mlp_norm, w_gate_up, w_down`, then `final_norm`, `lm_head` and
+    /// the depth-mixing `alpha`. The second element is the tensor's slot in `self.muon`, where
+    /// its momentum lives, for the four hidden matrices of a layer and `None` for everything
+    /// else.
+    ///
+    /// One list, not two: the weights file and the optimizer-state file are both sliced along
+    /// this walk, so the moment arrays can never land on the wrong tensor.
+    pub fn weights_in_save_order(&self) -> Vec<(&Parameter, Option<usize>)> {
+        let mut out = Vec::with_capacity(7 * self.layers.len() + 3);
+        out.push((&self.embed, None));
+        for (l, layer) in self.layers.iter().enumerate() {
+            let slot = |i: usize| self.muon.get(i).map(|_| i);
+            let base = 4 * l;
+            out.push((&layer.attn_norm, None));
+            out.push((&layer.w_qkv, slot(base)));
+            out.push((&layer.w_o, slot(base + 1)));
+            out.push((&layer.mlp_norm, None));
+            out.push((&layer.w_gate_up, slot(base + 2)));
+            out.push((&layer.w_down, slot(base + 3)));
+        }
+        out.push((&self.final_norm, None));
+        out.push((&self.lm_head, None));
+        out.push((&self.alpha, None));
+        out
+    }
+
     /// Load model parameters directly into VRAM from a binary checkpoint file.
     ///
     /// The layout is frozen: little-endian f32, `embed`, per layer `attn_norm, w_qkv, w_o,
@@ -45,21 +73,20 @@ impl PolarisTransformer {
             Ok(())
         };
 
-        read_param(&self.embed.val)?;
-        for l in 0..self.config.num_layers {
-            read_param(&self.layers[l].attn_norm.val)?;
-            read_param(&self.layers[l].w_qkv.val)?;
-            read_param(&self.layers[l].w_o.val)?;
-            read_param(&self.layers[l].mlp_norm.val)?;
-            read_param(&self.layers[l].w_gate_up.val)?;
-            read_param(&self.layers[l].w_down.val)?;
+        let params = self.weights_in_save_order();
+        let last = params.len().saturating_sub(1);
+        for (i, (param, _)) in params.iter().enumerate() {
+            if let Err(err) = read_param(&param.val) {
+                // Depth-mixing scalars sit at the very end; checkpoints written before the
+                // mechanism existed stop right here and keep their identity initialisation.
+                // Anywhere else a short file is a different architecture, which read_param
+                // already spelled out.
+                if i == last {
+                    break;
+                }
+                return Err(err);
+            }
         }
-        read_param(&self.final_norm.val)?;
-        read_param(&self.lm_head.val)?;
-
-        // Depth-mixing scalars sit at the very end; checkpoints written before the
-        // mechanism existed stop right here and keep their identity initialisation.
-        let _ = read_param(&self.alpha.val);
 
         println!("  💾 Checkpoint successfully loaded into VRAM from: {}", path.display());
         Ok(())

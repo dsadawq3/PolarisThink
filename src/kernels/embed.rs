@@ -1,3 +1,18 @@
+//! Embedding lookup and its gradient.
+//!
+//! Memory layout: `weight[vocab_size x dim]` row-major f32; the forward reads it as
+//! `array<vec4<f32>>` (`dim_vec4 = dim / 4`), the backward reads the incoming gradient as
+//! scalar f32 (`dim`). `tokens[num_tokens]` holds u32 ids and `output` / `d_output` are
+//! `[num_tokens x dim]`.
+//!
+//! A token id `>= vocab_size` writes a zero row in the forward and is skipped by the backward,
+//! so a batch padded with an out-of-table id cannot read past the table. The forward therefore
+//! needs `dim % 4 == 0` (vec4 rows); the backward accumulates gradients through a float CAS
+//! atomic per element, because two tokens of the same batch can hit the same row and their
+//! gradients have to be summed.
+//!
+//! Both dispatch on the flat 2D mapping `tid = (group.y * 32768 + group.x) * 64 + lane`.
+
 pub(crate) const EMBEDDING_FORWARD_WGSL: &str = r#"
 struct Uniforms {
     num_tokens: u32,

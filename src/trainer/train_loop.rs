@@ -1,7 +1,9 @@
+use super::checkpoint_format::weights_path;
 use super::{Trainer, SINK_EVERY_STEPS};
 use anyhow::Result;
 use colored::*;
 use std::fs;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use wgpu::CommandEncoderDescriptor;
 
@@ -13,6 +15,25 @@ impl<'a> Trainer<'a> {
         if !self.args.checkpoint_dir.exists() {
             fs::create_dir_all(&self.args.checkpoint_dir)?;
         }
+
+        // A previous run's state comes back before anything else touches the model: the micro
+        // profiler below runs a real optimizer update and the schedule starts from the resumed
+        // step, and both would be wrong against freshly initialised weights.
+        let resume_step = self.resume_state()?;
+        if resume_step >= self.args.max_steps {
+            println!(
+                "{}",
+                format!(
+                    "  ✅ The checkpoint is already at step {resume_step}, which is the whole \
+                     --steps budget ({}). Nothing to do: raise --steps to train further.",
+                    self.args.max_steps
+                )
+                .yellow()
+            );
+            return Ok(());
+        }
+        let first_step = resume_step + 1;
+        println!("  🛑 Ctrl-C stops after the current optimizer step and saves polaris_model_step_<N>_interrupted.bin");
 
         // Pacing is a wall-clock budget, not a step budget: at duty d a step that costs `t` of
         // GPU time occupies `t / d` of wall clock, so every ETA printed below grows by 1/d.
@@ -34,12 +55,21 @@ impl<'a> Trainer<'a> {
             println!("{}", line.yellow());
         }
 
-        self.micro_profile();
+        // Step 0 is a hardware diagnostic that runs a full forward, backward and optimizer
+        // update on one batch. That update is real: after a resume it would perturb the weights
+        // it just restored, before the first training step of the continued run.
+        if resume_step == 0 {
+            self.micro_profile();
+        }
 
         // --accum N means N micro-batches per optimizer step. The cross-entropy kernel atomically
         // adds its normalised loss into loss_scalar and only forward_backward_accum(clear_grads)
         // zeroes it, so after a group the scalar holds the SUM over the group's micro-batches.
         let accum = self.args.accum.max(1);
+        // A zero interval divides by zero at the first step. The defaults are never zero, and a
+        // config that writes 0 for one of these means "every step".
+        let log_every = self.args.log_every.max(1);
+        let save_every = self.args.save_every.max(1);
         self.telemetry.set_micro_batches(accum);
         if accum > 1 {
             println!(
@@ -56,7 +86,10 @@ impl<'a> Trainer<'a> {
         // Sleep accumulated since the last telemetry row, reported as the period's paused time.
         let mut paused_since_log = Duration::ZERO;
 
-        for step in 1..=self.args.max_steps {
+        // `step` is the global optimizer step from here on: the schedule, the AdamW bias
+        // correction and the checkpoint names all read it, so a resumed run continues on the
+        // learning-rate curve it left instead of restarting warmup.
+        for step in first_step..=self.args.max_steps {
             let lr = self.get_lr(step);
             let step_start = Instant::now();
 
@@ -106,6 +139,10 @@ impl<'a> Trainer<'a> {
                 self.engine.queue.submit(std::iter::once(encoder.finish()));
             }
 
+            // Every micro-batch of the group ran a full context window, so one optimizer step
+            // consumes `accum * batch_size * seq_len` tokens whatever their content was.
+            self.tokens_seen += self.tokens_per_step();
+
             // wgpu keeps roughly 100+ MB of submitted work alive per step until the device is
             // actually waited on, and Submit/Maintain::Poll is not enough. With sparse
             // --log-every nothing else drains it, so host commit grows until the machine dies.
@@ -147,8 +184,15 @@ impl<'a> Trainer<'a> {
                 }
             }
 
+            // One atomic load per optimizer step. The Ctrl-C handler only flips the flag; the
+            // save happens here, after the submit and outside the pacing sleep, where every
+            // submission of the step is finished and the queue is empty.
+            let interrupted = self.interrupt.load(Ordering::Relaxed);
+
             // The sleep that keeps the card off 100%: duty budget plus any fixed delay/cooldown.
-            let slept = self.throttle.pace(step);
+            // A run that is stopping skips it: the save is next and the sleep would only delay
+            // the operator.
+            let slept = if interrupted { Duration::ZERO } else { self.throttle.pace(step) };
             paused_since_log += slept;
 
             if profiling {
@@ -156,7 +200,10 @@ impl<'a> Trainer<'a> {
             }
 
             // Asynchronous Telemetry: ONLY stall GPU pipeline when logging is requested!
-            let should_log = step % self.args.log_every == 0 || step == 1 || step == self.args.max_steps;
+            let should_log = step % log_every == 0
+                || step == first_step
+                || step == self.args.max_steps
+                || interrupted;
             if should_log {
                 let loss_vec = self.engine.read_buffer(&self.model.loss_scalar).await?;
                 // SUM over the group, so the reported loss is the group's mean per micro-batch.
@@ -166,6 +213,14 @@ impl<'a> Trainer<'a> {
                     .log_step(step, self.args.max_steps, loss, lr, vram_mb, paused_since_log);
                 self.last_loss = loss;
                 paused_since_log = Duration::ZERO;
+            }
+
+            if interrupted {
+                // Held-out evaluation and the critic probe both cost GPU time and one of them
+                // updates the weights, so neither has any business running on a model that is
+                // about to be written to disk.
+                self.save_interrupted(step).await?;
+                return Ok(());
             }
 
             // 2b. Held-out evaluation on a frozen batch set. It reruns forward_backward and so
@@ -179,13 +234,13 @@ impl<'a> Trainer<'a> {
             }
 
             // 3. Online Rollout Probing & Lexical Critic Error Feedback Loop
-            if self.critic.is_some() && step % self.args.probe_every == 0 {
+            if self.critic.is_some() && step % self.args.probe_every.max(1) == 0 {
                 self.run_online_probe(step).await?;
             }
 
             // 4. Checkpointing & Benchmark Suite
-            if step % self.args.save_every == 0 || step == self.args.max_steps {
-                let ckpt_path = self.args.checkpoint_dir.join(format!("polaris_model_step_{}.bin", step));
+            if step % save_every == 0 || step == self.args.max_steps {
+                let ckpt_path = weights_path(&self.args.checkpoint_dir, step);
                 self.save_checkpoint(&ckpt_path).await?;
 
                 if self.critic.is_some() {
@@ -204,6 +259,9 @@ impl<'a> Trainer<'a> {
         };
 
         println!();
+        // Tokens, not steps: with --accum and --batch-size changing between runs the step count
+        // no longer says how much text the weights have seen, the token count does.
+        println!("  🧮 Tokens seen: {}", self.tokens_seen);
         println!(
             "  🌡️  Pacing summary: {:.1} min asleep of {:.1} min wall, {:.1}% of wall not deliberately slept ({:.0}% duty requested), slow steps {}/{}",
             paused.as_secs_f64() / 60.0,

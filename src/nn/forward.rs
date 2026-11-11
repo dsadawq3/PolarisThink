@@ -2,6 +2,51 @@ use super::model::PolarisTransformer;
 use crate::kernels::{KernelRegistry, RMSNORM_BWD_ROWS, SQNORM_GROUPS};
 use wgpu::CommandEncoder;
 
+/// The dispatch graph of one step. Every node below is a pre-baked bind group from
+/// `builder.rs`; nothing in this file allocates or compiles.
+///
+/// # Forward (`forward_pass`, shared by training, `loss_only` and `forward_only`)
+///
+/// `embed` then, per layer: `mix[l] += sum_j alpha[l][j] * X_j`, `rmsnorm1`, fused `qkv`,
+/// `rope`, `qk_norm`, causal `attention`, `out` projection, residual, `rmsnorm2`, fused
+/// `gate_up`, `swiglu`, `down` projection, residual. Then `final_norm`, `lm_head`, `logits`.
+///
+/// A block's residual add writes into the projection output itself (`attn_proj`, `mlp_down`),
+/// so `X_l` is `mlp_down` of layer `l` and the residual stream the next block sees is the
+/// depth mix, not a dedicated buffer.
+///
+/// # Loss
+///
+/// `dispatch_cross_entropy` reads `logits` and `targets`, adds into `loss_scalar` and writes
+/// `d_logits`. Training and held-out evaluation share it.
+///
+/// # Backward (`forward_backward_accum`), the forward in reverse
+///
+/// LM head `dB`/`dA`, final norm, then per layer in reverse: `down` `dB`/`dA`, `swiglu`,
+/// `gate_up` `dB`/`dA`, `rmsnorm2`, residual, `out` `dB`/`dA`, attention `dQ`/`dK`/`dV`,
+/// `qk_norm` and `rope` in place on `d_qkv`, `qkv` `dB`/`dA`, `rmsnorm1`, residual, depth-mix
+/// scatter (`dX_j += alpha * dX` and `d_alpha += <dX, X_j>`). Finally the embedding scatter.
+///
+/// Each backward node consumes the activations its forward counterpart produced (`qkv`,
+/// `gate_up`, `attn_context`, `attn_lse`, `rsqrt_*`) and writes either a parameter gradient
+/// (weights, gammas, `alpha`) or an input gradient that the next node upstream reads.
+///
+/// # What a micro-batch clears, and what an optimizer step clears
+///
+/// The two classes of accumulator are cleared in different places, on purpose:
+///
+/// - **Per micro-batch, forward accumulators**, cleared by `forward_pass`: `mix[l]`. A block
+///   input is built by `+=` from every earlier stream, so it has to start at zero for every
+///   forward. Clearing it with the gradients would let the second micro-batch of a group read
+///   the first one's activations, and would leak held-out evaluation into the next step.
+/// - **Per optimizer step, gradient accumulators**, cleared by `clear_gradients` when
+///   `clear_grads` is set: every parameter gradient, `alpha.grad`, `d_x` (the embedding
+///   gradient, accumulated by the depth-mix scatter), `d_mix[l]`, and
+///   `layer_acts[l].d_mlp_down` (which receives the LM head gradient through the final norm
+///   backward). They sum over every micro-batch of a group, so a group runs this once.
+///
+/// `loss_scalar` belongs to the second class; `loss_only` zeroes it itself because evaluation
+/// never runs the training prologue.
 impl PolarisTransformer {
     /// Forward depth mixing: mix[l] += alpha[l][j] * X_j for every earlier output
     /// (j == 0 is the embedding, j == l is the previous block). One pass per source.
@@ -49,20 +94,16 @@ impl PolarisTransformer {
         let seq = self.config.seq_len as u32;
         let heads = self.config.num_heads as u32;
 
-        // 1. Clear the loss scalar and every gradient/accumulator
+        // The optimizer-step prologue: gradients and every accumulator that sums across the
+        // micro-batches of this group go to zero once, before the first of them runs.
+        // `forward_pass` clears the per-micro-batch accumulators itself (see `clear_gradients`).
         if clear_grads {
             self.clear_gradients(encoder);
         }
 
-        // 2. FORWARD PASS (shared with `loss_only` and `forward_only`)
         self.forward_pass(kernels, encoder);
 
-        // 3. Fused cross-entropy writes `loss_scalar` and `d_logits`
         self.dispatch_cross_entropy(kernels, encoder);
-
-        // ==========================================
-        // 4. BACKWARD PASS (AUTOGRAD REVERSE GRAPH)
-        // ==========================================
 
         // LM Head backward:
         // d_lm_head = x_final_norm^T x d_logits

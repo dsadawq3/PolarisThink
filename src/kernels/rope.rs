@@ -1,3 +1,17 @@
+//! Rotary position encoding on the fused QKV buffer, forward and backward.
+//!
+//! Memory layout: `QKV[batch_seq x 3 x hidden_dim]` with `hidden_dim = num_heads * head_dim`,
+//! i.e. per token a contiguous `[Q | K | V]` of `hidden_dim` floats each. One thread rotates
+//! one (token, head, pair) — a pair being two adjacent floats — with
+//! `theta^(-2i/head_dim)`, `theta = 10000`, and the position taken as `row % seq_len`. The
+//! stride between Q and K is `hidden_dim` inside the token, and V is never touched.
+//!
+//! `sign = 1.0` rotates (`q0 c - q1 s`, `q0 s + q1 c`), `sign = -1.0` is the inverse rotation
+//! the backward applies in place, which is why one pipeline serves both directions.
+//!
+//! Constraints: `head_dim` must be even (pairs are adjacent floats) and the launch is
+//! `batch_seq * num_heads * head_dim / 2` elements on the flat 2D grid.
+
 /// Rotary Position Embeddings (RoPE) on Fused QKV layout with stride 3*D
 /// Supports sign = 1.0 (forward) and sign = -1.0 (backward rotation)
 pub(crate) const ROPE_WGSL: &str = r#"

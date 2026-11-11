@@ -12,7 +12,40 @@
 
 use crate::vulkan::VulkanEngine;
 use anyhow::{bail, Result};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+
+/// Process-wide interrupt flag, registered once however often the trainer is built.
+static INTERRUPT: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+
+/// Installs the Ctrl-C handler and returns the flag the training loop polls.
+///
+/// The handler runs on a signal thread, so it does nothing but flip the flag: no GPU call, no
+/// allocation, no printing. The loop sees it between optimizer steps, saves an interrupted
+/// checkpoint and returns. A second Ctrl-C during that save must not wait for a multi-gigabyte
+/// write, so it exits immediately with the shell's interrupt status.
+pub fn install_interrupt_handler() -> Arc<AtomicBool> {
+    INTERRUPT
+        .get_or_init(|| {
+            let interrupted = Arc::new(AtomicBool::new(false));
+            let flag = interrupted.clone();
+            if let Err(err) = ctrlc::set_handler(move || {
+                if flag.swap(true, Ordering::SeqCst) {
+                    std::process::exit(130);
+                }
+            }) {
+                // Another handler owns SIGINT: the flag then never flips and the run can only
+                // be stopped by killing it, which is worth saying out loud.
+                eprintln!(
+                    "  ⚠️  Could not install the Ctrl-C handler ({err}): the run will not \
+                     checkpoint on interrupt"
+                );
+            }
+            interrupted
+        })
+        .clone()
+}
 
 /// Duty-cycle pacing and step-time trend tracking.
 pub struct Throttle {

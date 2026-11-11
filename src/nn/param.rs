@@ -1,3 +1,4 @@
+use anyhow::Result;
 use wgpu::BindGroup;
 use super::uniforms::{make_bind_group, make_uniform_buf, AddTensorsUniforms, AdamWUniforms};
 use crate::kernels::KernelRegistry;
@@ -124,5 +125,46 @@ impl Parameter {
     ) -> Self {
         let data = vec![1.0f32; elements];
         Self::new(engine, kernels, grad_sq, label, elements, &data)
+    }
+
+    /// AdamW's first and second moment, in that order, for the checkpoint writer. Both are
+    /// read in full: a checkpoint that saved one and not the other is not a resumable state.
+    pub async fn moments_to_host(&self, engine: &VulkanEngine) -> Result<(Vec<f32>, Vec<f32>)> {
+        let m = engine.read_buffer(&self.m).await?;
+        let v = engine.read_buffer(&self.v).await?;
+        anyhow::ensure!(
+            m.len() == self.elements && v.len() == self.elements,
+            "read back {} and {} first/second moments for {} which has {} elements",
+            m.len(),
+            v.len(),
+            self.val.label,
+            self.elements
+        );
+        Ok((m, v))
+    }
+
+    /// Restores both moments of a resumed run. Both lengths are checked before either buffer
+    /// is written: a parameter half-restored from one file and half from another is a state
+    /// nothing downstream can reason about, so a mismatch is refused outright.
+    pub fn load_moments(&self, engine: &VulkanEngine, m: &[f32], v: &[f32]) -> Result<()> {
+        anyhow::ensure!(
+            m.len() == self.elements,
+            "optimizer state holds {} first moments for {} which has {} elements: the file was \
+             written by a different model",
+            m.len(),
+            self.val.label,
+            self.elements
+        );
+        anyhow::ensure!(
+            v.len() == self.elements,
+            "optimizer state holds {} second moments for {} which has {} elements: the file was \
+             written by a different model",
+            v.len(),
+            self.val.label,
+            self.elements
+        );
+        engine.write_buffer(&self.m, m);
+        engine.write_buffer(&self.v, v);
+        Ok(())
     }
 }

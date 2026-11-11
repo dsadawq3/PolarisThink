@@ -1,0 +1,67 @@
+# PolarisThink run configuration.
+#
+# Copy next to the binary or into the working directory as `polaris.toml`, or pass
+# `--config <file>`. Precedence is: command-line flag > this file > built-in default, so a
+# file is a set of defaults for a machine or a hypothesis, not a second CLI.
+#
+# `train --print-config` resolves everything and prints it without touching the GPU;
+# `train --emit-config out.toml` writes the currently resolved values as a starting point.
+#
+# The values below are the reference A/B model: 3.44M parameters, 2048-token BPE over a
+# Russian literary corpus. Everything is optional; delete a section and its defaults apply.
+
+[model]
+hidden_dim = 192          # must be divisible by num_heads and by 4
+intermediate_dim = 512    # SwiGLU hidden size, multiple of 4
+num_layers = 6
+num_heads = 6             # head_dim = hidden_dim / num_heads, must be <= 64
+seq_len = 256
+qk_norm = true            # per-head RMS on Q and K; false for old checkpoints
+depth_mix = false         # learn the weights over all previous block outputs
+
+[optim]
+lr = 2e-3
+lr_min = 1e-4
+warmup_steps = 100
+weight_decay = 0.01
+grad_clip = 1.0           # global norm, 0 disables clipping
+beta2 = 0.95              # 0.999 reacts too slowly to loss spikes on this model size
+adam_eps = 1e-8
+muon_lr = 0.0             # > 0 switches the hidden matrices from AdamW to Muon
+muon_momentum = 0.95
+
+[data]
+train_file = "data_train_lit2048.bin"   # u32 LE, pre-tokenized
+eval_file = "data_val_2048.bin"         # held out, never trained on
+bpe_assets = "bpe_assets_2048.json"
+batch_size = 16
+eval_batches = 3          # frozen batches averaged at each evaluation
+seed = 1                  # same seed = same init and same batch order, for paired runs
+eval_every = 250
+
+[run]
+steps = 2000
+log_every = 50
+save_every = 500
+probe_every = 40          # critic probe cadence, only used with critic_file
+metrics_file = "training_metrics.jsonl"
+checkpoint_dir = "checkpoints"
+# resume = "checkpoints/polaris_model_step_500.bin"   # file or directory, newest step wins
+# critic_file = "books/corpus_grand.txt"
+# profile_step = 100                                   # per-kernel GPU timing for one step
+
+[runtime]
+gpu_duty = 85             # percent of wall clock the GPU works; 100 = no pacing
+step_delay_ms = 0         # fixed extra sleep per step
+cooldown_every = 0        # full pause every N steps, for long runs next to other work
+cooldown_ms = 0
+max_vram_mb = 0           # abort before training if the model exceeds this, 0 disables
+accum = 1                 # micro-batches per optimizer step
+gemm = "auto"             # auto | v1 | v3, auto follows the measured selector
+
+# The "keep using the machine" profile for an overnight run: uncomment two lines and the
+# card spends roughly one step in three idle instead of pinning at its power limit.
+# [runtime]
+# gpu_duty = 70
+# cooldown_every = 200
+# cooldown_ms = 8000
