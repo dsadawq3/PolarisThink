@@ -28,10 +28,19 @@ impl PolarisTransformer {
 
     /// Full GPU Forward and Backward Pass:
     /// Executes pre-baked pipeline graphs with ZERO CPU memory allocations!
-    pub fn forward_backward(
+    /// Full forward and backward for one batch, clearing gradients first.
+    pub fn forward_backward(&mut self, kernels: &KernelRegistry, encoder: &mut CommandEncoder) {
+        self.forward_backward_accum(kernels, encoder, true);
+    }
+
+    /// One micro-batch of forward+backward. `clear_grads` zeroes every gradient and
+    /// accumulator first, so a run of micro-batches accumulates into the same buffers and
+    /// the optimizer steps once for the whole group.
+    pub fn forward_backward_accum(
         &mut self,
         kernels: &KernelRegistry,
         encoder: &mut CommandEncoder,
+        clear_grads: bool,
     ) {
         let b_s = (self.batch_size * self.config.seq_len) as u32;
         let d = self.config.hidden_dim as u32;
@@ -42,6 +51,7 @@ impl PolarisTransformer {
         let head_d = self.config.head_dim as u32;
 
         // 1. Clear loss scalar and parameter gradients via direct hardware DMA fill
+        if clear_grads {
         encoder.clear_buffer(&self.loss_scalar.buffer, 0, None);
         encoder.clear_buffer(&self.embed.grad.buffer, 0, None);
         for l in 0..self.config.num_layers {
@@ -63,6 +73,7 @@ impl PolarisTransformer {
             encoder.clear_buffer(&self.mix[l].buffer, 0, None);
             encoder.clear_buffer(&self.d_mix[l].buffer, 0, None);
             encoder.clear_buffer(&self.layer_acts[l].d_mlp_down.buffer, 0, None);
+        }
         }
 
         // ==========================================
@@ -359,6 +370,26 @@ impl PolarisTransformer {
         kernels: &KernelRegistry,
         encoder: &mut CommandEncoder,
     ) {
+        self.forward_pass(kernels, encoder);
+    }
+
+    /// Forward pass plus the fused cross-entropy: writes `loss_scalar` and `d_logits` but
+    /// never runs the backward. This is what held-out evaluation needs, at half the cost
+    /// of `forward_backward`.
+    pub fn loss_only(&mut self, kernels: &KernelRegistry, encoder: &mut CommandEncoder) {
+        self.forward_pass(kernels, encoder);
+        let b_s = (self.batch_size * self.config.seq_len) as u32;
+        kernels.dispatch_prebaked(
+            encoder,
+            "CrossEntropy Forward/Backward",
+            &kernels.cross_entropy_forward_backward_pipeline,
+            &self.global_bind_groups.cross_entropy,
+            (b_s, 1, 1),
+        );
+    }
+
+    /// The shared forward body of `forward_only` and `loss_only`.
+    fn forward_pass(&mut self, kernels: &KernelRegistry, encoder: &mut CommandEncoder) {
         let b_s = (self.batch_size * self.config.seq_len) as u32;
         let d = self.config.hidden_dim as u32;
         let inter = self.config.intermediate_dim as u32;

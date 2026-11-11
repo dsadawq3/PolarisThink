@@ -254,6 +254,10 @@ pub struct GenerateArgs {
     /// Disable 3-gram repetition blocking (shows the raw "the the the" loops of an undertrained model)
     #[arg(long)]
     pub no_ngram_block: bool,
+
+    /// Seed for sampling; equal seeds reproduce the same text
+    #[arg(long)]
+    pub seed: Option<u64>,
 }
 
 #[derive(Parser, Debug)]
