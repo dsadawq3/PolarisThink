@@ -8,6 +8,13 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use wgpu::CommandEncoderDescriptor;
 
+// The wall-clock side of `--profile-step`. It lives in its own file but is only ever used by
+// this loop, so it is declared here with an explicit path instead of widening the trainer's
+// module list for something no other module reads.
+#[path = "budget.rs"]
+mod budget;
+use self::budget::Phase;
+
 impl<'a> Trainer<'a> {
     pub async fn train_loop(&mut self) -> Result<()> {
         println!("{}", "🚀 Initializing PolarisThink Actor-Critic Training Engine on RX 580...".green().bold());
@@ -136,6 +143,16 @@ impl<'a> Trainer<'a> {
         // --target-loss is a milestone, not a stop: printed once, then the budget still runs.
         let mut target_hit = false;
 
+        // Wall-clock budget of the same step the GPU profiler will time. It needs the sink
+        // window, not the step alone: the device is waited on once per window, so that wait is
+        // the only place where the queue's own duration is observable.
+        let mut budget = budget::StepBudget::new(
+            first_step,
+            self.args.profile_step,
+            self.args.max_steps,
+            SINK_EVERY_STEPS,
+        );
+
         // `step` is the global optimizer step from here on: the schedule, the AdamW bias
         // correction and the checkpoint names all read it, so a resumed run continues on the
         // learning-rate curve it left instead of restarting warmup. It is a `while` rather than
@@ -145,6 +162,12 @@ impl<'a> Trainer<'a> {
         while step <= self.args.max_steps {
             let lr = self.get_lr(step) * lr_multiplier;
             let step_start = Instant::now();
+            budget.begin(step);
+            // The window that ended with the previous step has its last wall clock now.
+            if budget.take_ready() {
+                self.telemetry.break_progress_line();
+                budget.print();
+            }
 
             let profiling = self.args.profile_step == Some(step) && self.kernels.enable_profiler(self.engine);
 
@@ -155,18 +178,23 @@ impl<'a> Trainer<'a> {
                 // therefore make every micro-batch read the last batch's tokens, so each
                 // micro-batch is uploaded and submitted on its own, and the queue keeps them in
                 // order.
+                let t_load = Instant::now();
                 let (inputs, targets) = self.dataloader.next_batch();
                 self.engine.write_u32_buffer(&self.model.input_buf, &inputs);
                 self.engine.write_u32_buffer(&self.model.target_buf, &targets);
+                budget.record(Phase::BatchLoad, t_load);
 
+                let t_encode = Instant::now();
                 let mut encoder = self.engine.device.create_command_encoder(&CommandEncoderDescriptor {
                     label: Some("Polaris Training Step Encoder"),
                 });
 
                 // Gradients accumulate across the group; only the first micro-batch clears them.
                 self.model.forward_backward_accum(self.kernels, &mut encoder, micro == 0);
+                budget.record(Phase::Encode, t_encode);
 
                 if micro + 1 == accum {
+                    let t_optimizer = Instant::now();
                     // Optimizer Step directly on GPU using pre-baked AdamW bind groups, once for
                     // the accumulated group. `step` counts optimizer steps, which is also what
                     // the LR schedule and the bias correction expect.
@@ -186,10 +214,13 @@ impl<'a> Trainer<'a> {
                         // be recorded after the last of them, in the last submission.
                         self.kernels.resolve_profiler(&mut encoder);
                     }
+                    budget.record(Phase::OptimizerEncode, t_optimizer);
                 }
 
                 // Submit pre-baked command stream to AMD Vulkan Queue
+                let t_submit = Instant::now();
                 self.engine.queue.submit(std::iter::once(encoder.finish()));
+                budget.record(Phase::Submit, t_submit);
             }
 
             // Every micro-batch of the group ran a full context window, so one optimizer step
@@ -203,7 +234,9 @@ impl<'a> Trainer<'a> {
             // step waits too, so a run shorter than SINK_EVERY_STEPS still yields one sample.
             let sink = step % SINK_EVERY_STEPS == 0 || step == self.args.max_steps;
             if sink {
+                let t_wait = Instant::now();
                 self.engine.device.poll(wgpu::Maintain::Wait);
+                budget.record(Phase::DeviceWait, t_wait);
             }
 
             // The clock stops here, before telemetry: its readback maps a buffer and blocks on
@@ -251,7 +284,10 @@ impl<'a> Trainer<'a> {
 
             if profiling {
                 self.telemetry.break_progress_line();
-                self.print_profile(step);
+                let t_profile = Instant::now();
+                let (pass_ms, passes) = self.print_profile(step);
+                budget.record(Phase::ProfileReadback, t_profile);
+                budget.set_pass_sum(step, pass_ms, passes);
             }
 
             // Asynchronous Telemetry: ONLY stall GPU pipeline when logging is requested!
@@ -271,9 +307,11 @@ impl<'a> Trainer<'a> {
             if guard_due {
                 // The global squared gradient norm is a four-byte scalar the optimizer already
                 // reduced before clipping.
+                let t_readback = Instant::now();
                 let grad_sq = self.engine.read_buffer(&self.model.grad_sq).await?;
                 let grad_norm = grad_sq.first().copied().unwrap_or(0.0).max(0.0).sqrt();
                 let loss_vec = self.engine.read_buffer(&self.model.loss_scalar).await?;
+                budget.record(Phase::Readback, t_readback);
                 // SUM over the group, so the reported loss is the group's mean per micro-batch.
                 let loss = loss_vec.first().copied().unwrap_or(0.0) / accum as f32;
                 measured_loss = Some(loss);
@@ -339,6 +377,7 @@ impl<'a> Trainer<'a> {
                     }
                 }
             }
+
             if should_log {
                 // The logger only runs on guard_due steps, where both values were just read.
                 let loss = measured_loss.unwrap_or(0.0);
@@ -435,6 +474,14 @@ impl<'a> Trainer<'a> {
             }
 
             step += 1;
+        }
+
+        // A window that ends with the last step of the run never reaches the next `begin`, so it
+        // is closed here; the block below is the last chance to see it.
+        budget.finish();
+        if budget.take_ready() {
+            self.telemetry.break_progress_line();
+            budget.print();
         }
 
         let wall = run_start.elapsed();

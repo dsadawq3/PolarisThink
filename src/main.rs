@@ -74,6 +74,11 @@ async fn async_main() -> Result<()> {
             run_training(&engine, &kernels, resolved).await?;
         }
 
+        Commands::Task(task_args) => {
+            // No device: the generator only writes three corpora and a manifest.
+            crate::cmd::task::run_task(&task_args)?;
+        }
+
         Commands::Generate(gen_args) => {
             let (engine, kernels) = gpu().await?;
             run_generation(&engine, &kernels, gen_args).await?;

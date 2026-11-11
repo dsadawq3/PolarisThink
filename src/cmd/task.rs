@@ -34,6 +34,7 @@
 //! model that gets it right has seen both operands.
 
 use crate::rng;
+use crate::data::DataLoader;
 use anyhow::{bail, Context, Result};
 use colored::*;
 use serde::{Deserialize, Serialize};
@@ -497,7 +498,7 @@ fn report(summary: &FrogSummary, cfg: &FrogConfig, out_dir: &Path) {
     // next to the corpus and turn a 320-token byte vocabulary into a 2048-token BPE one.
     println!("  Train on it:");
     println!(
-        "    cd \"{}\" && \"{}\" train --task task.json --steps 8000 --eval-every 50 \\\n      --eval-batches {} --eval-accuracy --seq-len {} --batch-size {} --hidden-dim 128 \\\n      --num-layers 2 --intermediate-dim 256 --lr 1e-3 --lr-min 1e-3 \\\n      --weight-decay 1.0 --seed {}",
+        "    cd \"{}\" && \"{}\" train --task task.json --steps 8000 --eval-every 50 \\\n      --eval-batches {} --seq-len {} --batch-size {} --hidden-dim 128 \\\n      --num-layers 2 --intermediate-dim 256 --lr 1e-3 --lr-min 1e-3 \\\n      --weight-decay 1.0 --seed {}",
         dir, exe, eval_batches, summary.seq_len, BATCH, cfg.seed
     );
     println!();
@@ -520,4 +521,130 @@ fn command_paths(out_dir: &Path) -> (String, String) {
 
 fn slashes(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
+}
+
+/// CLI shape of `task`. It lives here rather than in `cli/` because the whole command is one
+/// self-contained generator: nothing else in the engine knows about it.
+#[derive(clap::Parser, Debug)]
+pub struct TaskArgs {
+    /// Task kind; the only implemented one is frog.modadd
+    #[arg(long, default_value = KIND)]
+    pub kind: String,
+
+    /// Modulus of the addition: every pair of operands below it is enumerated once
+    #[arg(long, default_value_t = 97)]
+    pub modulus: u32,
+
+    /// Decimal digits per number, zero padded
+    #[arg(long, default_value_t = 3)]
+    pub digits: usize,
+
+    /// Share of the TRAINING split whose second operand is small, i.e. reachable by the shortcut
+    #[arg(long, default_value_t = 0.9)]
+    pub bias_fraction: f32,
+
+    /// The shortcut region: second operands below this are what the training split is rich in
+    /// and the anti-shortcut split excludes
+    #[arg(long, default_value_t = 4)]
+    pub bias_max_b: u32,
+
+    /// Share of all pairs that goes into the training split; the rest is validation
+    #[arg(long, default_value_t = 0.5)]
+    pub train_fraction: f32,
+
+    /// Seed of the split shuffle; the same seed reproduces the three files exactly
+    #[arg(long, default_value_t = 1)]
+    pub seed: u64,
+
+    /// Directory the three corpora and task.json are written into
+    #[arg(long, default_value = "experiments/frog")]
+    pub out_dir: PathBuf,
+}
+
+/// Writes the corpus bundle and prints the command that trains on it.
+pub fn run_task(args: &TaskArgs) -> anyhow::Result<()> {
+    if args.kind != KIND {
+        anyhow::bail!("unknown task kind {:?}; the only one is {KIND}", args.kind);
+    }
+    let cfg = FrogConfig {
+        modulus: args.modulus,
+        digits: args.digits,
+        train_fraction: args.train_fraction,
+        bias_fraction: args.bias_fraction,
+        bias_max_b: args.bias_max_b,
+        seed: args.seed,
+    };
+    generate_frog(&cfg, &args.out_dir).map(|_| ())
+}
+
+/// Everything the trainer needs from a task directory: the aligned training stream, the three
+/// frozen evaluation sets and the span to score.
+///
+/// The splits are read through separate loaders on purpose. The training loader draws random
+/// windows from the shared RNG stream, so building the evaluation sets through it would shift
+/// the batch sequence of the run; these walk their file in order and touch no RNG.
+pub struct TaskCorpus {
+    pub label: String,
+    pub loader: DataLoader,
+    pub seq_len: usize,
+    pub eval_data: Vec<(Vec<u32>, Vec<u32>)>,
+    pub anti_data: Vec<(Vec<u32>, Vec<u32>)>,
+    pub probe_data: Vec<(Vec<u32>, Vec<u32>)>,
+    pub answer_span: (usize, usize),
+}
+
+/// Reads `task.json` and the three corpora beside it.
+pub fn load_corpus(
+    task_path: &Path,
+    batch_size: usize,
+    eval_batches: usize,
+) -> Result<TaskCorpus> {
+    let task = read_task(task_path)?;
+    let dir = task_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let train_path = dir.join("train.bin");
+    let val_path = dir.join("val.bin");
+    let anti_path = dir.join("val_anti.bin");
+
+    let loader = DataLoader::from_binary_file_aligned(&train_path, batch_size, task.seq_len)
+        .with_context(|| format!("opening the aligned training corpus {}", train_path.display()))?;
+
+    let mut take = |path: &Path, what: &str| -> Result<Vec<(Vec<u32>, Vec<u32>)>> {
+        let mut split =
+            DataLoader::from_binary_file_aligned_sequential(path, batch_size, task.seq_len)
+                .with_context(|| format!("opening the {what} split {}", path.display()))?;
+        let mut batches = Vec::with_capacity(eval_batches);
+        for _ in 0..eval_batches {
+            batches.push(split.next_batch());
+        }
+        Ok(batches)
+    };
+
+    let eval_data = take(&val_path, "held-out")?;
+    let anti_data = take(&anti_path, "anti-shortcut")?;
+    // The training probe comes from train.bin through its own sequential loader: it has to show
+    // what the model does on the data it was trained on, without disturbing the training draws.
+    let probe_data = take(&train_path, "training probe")?;
+
+    println!(
+        "  🐸 Task {}: {} train / {} held out / {} anti-shortcut sequences, answer span {}..{}",
+        task.kind,
+        task.train_sequences,
+        task.val_sequences,
+        task.val_anti_sequences,
+        task.answer_span[0],
+        task.answer_span[1]
+    );
+
+    Ok(TaskCorpus {
+        label: task_path.display().to_string(),
+        loader,
+        seq_len: task.seq_len,
+        eval_data,
+        anti_data,
+        probe_data,
+        answer_span: task.answer_span(),
+    })
 }

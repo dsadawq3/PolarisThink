@@ -1,7 +1,7 @@
 use crate::cli::GenerateArgs;
 use crate::data::{BpeTokenizer, ByteTokenizer, Tokenizer};
 use crate::kernels::KernelRegistry;
-use crate::nn::{ModelConfig, PolarisTransformer};
+use crate::nn::{Decoder, ModelConfig, PolarisTransformer};
 use crate::rng;
 use crate::text::{sample_token_bpe, sample_token_semantic, BookLexicon};
 use crate::vulkan::VulkanEngine;
@@ -51,6 +51,97 @@ fn read_sidecar(checkpoint: &Path) -> Option<SidecarArch> {
     })
 }
 
+/// Where the logits of the next token come from.
+///
+/// The window is the whole context: `--no-cache` uploads it padded to `seq_len` and runs the
+/// batched forward, `--cache` appends only the tokens the decoder has not seen yet. Both paths
+/// produce the same logits row for the last token of the window; the cache path just does not
+/// recompute the ones before it.
+struct Inference<'a> {
+    model: &'a mut PolarisTransformer,
+    engine: &'a VulkanEngine,
+    kernels: &'a KernelRegistry,
+    window: Vec<u32>,
+    seq_len: usize,
+    vocab: usize,
+    decoder: Option<Decoder>,
+    /// tokens the decoder has already consumed
+    fed: usize,
+}
+
+impl<'a> Inference<'a> {
+    fn new(
+        model: &'a mut PolarisTransformer,
+        engine: &'a VulkanEngine,
+        kernels: &'a KernelRegistry,
+        prompt: Vec<u32>,
+        seq_len: usize,
+        vocab: usize,
+        cache: bool,
+    ) -> Self {
+        // The decoder binds the model's weight buffers, so it has to be built after the
+        // checkpoint is loaded and before the first step.
+        let decoder = cache.then(|| Decoder::new(engine, kernels, model));
+        Self {
+            model,
+            engine,
+            kernels,
+            window: prompt,
+            seq_len,
+            vocab,
+            decoder,
+            fed: 0,
+        }
+    }
+
+    /// Logits of the last token of the window: exactly `vocab` floats.
+    async fn last_logits(&mut self) -> Result<Vec<f32>> {
+        anyhow::ensure!(!self.window.is_empty(), "generation needs at least one context token");
+
+        let (engine, kernels) = (self.engine, self.kernels);
+        if let Some(dec) = self.decoder.as_mut() {
+            // One token per submit: `step` writes the position and the token id into the queue
+            // ahead of the commands that read them.
+            for pos in self.fed..self.window.len() {
+                let mut encoder = engine.device.create_command_encoder(&CommandEncoderDescriptor {
+                    label: Some("Decode Encoder"),
+                });
+                dec.step(engine, kernels, &mut encoder, self.window[pos], pos);
+                engine.queue.submit(std::iter::once(encoder.finish()));
+            }
+            self.fed = self.window.len();
+            return engine.read_buffer(dec.logits()).await;
+        }
+
+        let mut padded = vec![0u32; self.seq_len];
+        padded[..self.window.len()].copy_from_slice(&self.window);
+        engine.write_u32_buffer(&self.model.input_buf, &padded);
+
+        let mut encoder = self.engine.device.create_command_encoder(&CommandEncoderDescriptor {
+            label: Some("Inference Encoder"),
+        });
+        self.model.forward_only(kernels, &mut encoder);
+        engine.queue.submit(std::iter::once(encoder.finish()));
+
+        let logits = engine.read_buffer(&self.model.logits).await?;
+        let last = self.window.len() - 1;
+        Ok(logits[last * self.vocab..(last + 1) * self.vocab].to_vec())
+    }
+
+    /// Append a sampled token. A full window slides one token left, which moves every cached
+    /// position out from under the decoder, so the cache is dropped and rebuilt from the window.
+    fn push(&mut self, token: u32) {
+        if self.window.len() >= self.seq_len {
+            self.window.remove(0);
+            if let Some(dec) = self.decoder.as_mut() {
+                dec.reset();
+                self.fed = 0;
+            }
+        }
+        self.window.push(token);
+    }
+}
+
 pub async fn run_generation(
     engine: &VulkanEngine,
     kernels: &KernelRegistry,
@@ -61,6 +152,8 @@ pub async fn run_generation(
     if let Some(seed) = args.seed {
         rng::seed(seed);
     }
+    // `--no-cache` wins over `--cache`; with neither flag the default is the cache.
+    let use_cache = args.cache && !args.no_cache;
 
     // The tokenizer has to match the one the checkpoint was trained with; the checkpoint name
     // carries the vocabulary size, so follow it when no asset was given explicitly.
@@ -115,38 +208,31 @@ pub async fn run_generation(
         println!("{}", "══════════════════════════════════════════════════════════════════════════════════".cyan().bold());
         println!("  ⚡ POLARISTHINK BPE SUBWORD AUTOREGRESSIVE GENERATION ON RX 580 (Vulkan Compute)");
         println!("{}", "══════════════════════════════════════════════════════════════════════════════════".cyan().bold());
-        print!("  Prompt: \"{}\"\n  Generated: \"{}", args.prompt.yellow(), args.prompt.green().bold());
-        std::io::stdout().flush()?;
 
-        let mut prompt_tokens = tokenizer.encode_prompt(&args.prompt);
-        if prompt_tokens.is_empty() {
-            prompt_tokens.push(tokenizer.bos_token());
+        let prompt_tokens = tokenizer.encode_prompt(&args.prompt);
+        let mut window: Vec<u32> = prompt_tokens.iter().copied().take(seq_len).collect();
+        if window.is_empty() {
+            window.push(tokenizer.bos_token());
         }
+        println!(
+            "  🧠 KV cache: {} ({} positions per layer)",
+            if use_cache { "on, one token per step" } else { "off, full context per token" },
+            seq_len
+        );
 
-        let mut current_tokens = vec![0u32; seq_len];
-        for (i, &t) in prompt_tokens.iter().enumerate().take(seq_len) {
-            current_tokens[i] = t;
-        }
-        let mut current_len = prompt_tokens.len().min(seq_len);
+        let mut inference = Inference::new(&mut model, engine, kernels, window, seq_len, vocab_size, use_cache);
         let mut recent_tokens: Vec<u32> = prompt_tokens.clone();
         let mut generated_bytes: Vec<u8> = Vec::new();
         let mut printed_bytes_len = 0;
 
+        print!("  Prompt: \"{}\"\n  Generated: \"{}", args.prompt.yellow(), args.prompt.green().bold());
+        std::io::stdout().flush()?;
+
         for step in 0..args.max_tokens {
-            engine.write_u32_buffer(&model.input_buf, &current_tokens);
-
-            let mut encoder = engine.device.create_command_encoder(&CommandEncoderDescriptor {
-                label: Some("Inference Encoder"),
-            });
-            model.forward_only(kernels, &mut encoder);
-            engine.queue.submit(std::iter::once(encoder.finish()));
-
-            let logits_vec = engine.read_buffer(&model.logits).await?;
-            let last_pos = current_len - 1;
-            let last_logits = &logits_vec[last_pos * vocab_size..(last_pos + 1) * vocab_size];
+            let logits = inference.last_logits().await?;
 
             let next_token = sample_token_bpe(
-                last_logits,
+                &logits,
                 &recent_tokens,
                 args.temperature,
                 args.repetition_penalty,
@@ -190,13 +276,7 @@ pub async fn run_generation(
                 }
             }
 
-            if current_len < seq_len {
-                current_tokens[current_len] = next_token;
-                current_len += 1;
-            } else {
-                current_tokens.copy_within(1..seq_len, 0);
-                current_tokens[seq_len - 1] = next_token;
-            }
+            inference.push(next_token);
         }
 
         if printed_bytes_len < generated_bytes.len() {
@@ -242,19 +322,19 @@ pub async fn run_generation(
     println!("{}", "══════════════════════════════════════════════════════════════════════════════════".cyan().bold());
     println!("  ⚡ POLARISTHINK SEMANTIC CONSTRAINED GENERATION ON RX 580 (Vulkan Compute)");
     println!("{}", "══════════════════════════════════════════════════════════════════════════════════".cyan().bold());
-    print!("  Prompt: \"{}\"\n  Generated: \"{}", args.prompt.yellow(), args.prompt.green().bold());
-    std::io::stdout().flush()?;
 
-    let mut prompt_tokens = tokenizer.encode_prompt(&args.prompt);
-    if prompt_tokens.is_empty() {
-        prompt_tokens.push(tokenizer.bos_token);
+    let prompt_tokens = tokenizer.encode_prompt(&args.prompt);
+    let mut window: Vec<u32> = prompt_tokens.iter().copied().take(seq_len).collect();
+    if window.is_empty() {
+        window.push(tokenizer.bos_token);
     }
+    println!(
+        "  🧠 KV cache: {} ({} positions per layer)",
+        if use_cache { "on, one token per step" } else { "off, full context per token" },
+        seq_len
+    );
 
-    let mut current_tokens = vec![0u32; seq_len];
-    for (i, &t) in prompt_tokens.iter().enumerate().take(seq_len) {
-        current_tokens[i] = t;
-    }
-    let mut current_len = prompt_tokens.len().min(seq_len);
+    let mut inference = Inference::new(&mut model, engine, kernels, window, seq_len, tokenizer.vocab_size, use_cache);
 
     let mut generated_bytes: Vec<u8> = Vec::new();
     let mut printed_bytes_len = 0;
@@ -262,23 +342,15 @@ pub async fn run_generation(
     let mut recent_words: Vec<String> = Vec::with_capacity(32);
     let mut current_word_bytes: Vec<u8> = Vec::with_capacity(32);
 
+    print!("  Prompt: \"{}\"\n  Generated: \"{}", args.prompt.yellow(), args.prompt.green().bold());
+    std::io::stdout().flush()?;
+
     for _ in 0..args.max_tokens {
-        engine.write_u32_buffer(&model.input_buf, &current_tokens);
-
-        let mut encoder = engine.device.create_command_encoder(&CommandEncoderDescriptor {
-            label: Some("Inference Encoder"),
-        });
-        model.forward_only(kernels, &mut encoder);
-        engine.queue.submit(std::iter::once(encoder.finish()));
-
-        let logits_vec = engine.read_buffer(&model.logits).await?;
-        let last_pos = current_len - 1;
-        let vocab = tokenizer.vocab_size;
-        let last_logits = &logits_vec[last_pos * vocab..(last_pos + 1) * vocab];
+        let logits = inference.last_logits().await?;
 
         // Advanced Semantic & Lexical Grounding Sampler
         let next_token = sample_token_semantic(
-            last_logits,
+            &logits,
             &recent_tokens,
             &recent_words,
             &current_word_bytes,
@@ -290,7 +362,7 @@ pub async fn run_generation(
         );
 
         if next_token == tokenizer.eos_token {
-            eprintln!("[EOS TRIGGERED at token pos {}]", current_len);
+            eprintln!("[EOS TRIGGERED at token pos {}]", inference.window.len());
         }
 
         recent_tokens.push(next_token);
@@ -341,14 +413,7 @@ pub async fn run_generation(
             break;
         }
 
-        if current_len < seq_len {
-            current_tokens[current_len] = next_token;
-            current_len += 1;
-        } else {
-            // Shift context left
-            current_tokens.copy_within(1..seq_len, 0);
-            current_tokens[seq_len - 1] = next_token;
-        }
+        inference.push(next_token);
     }
 
     if printed_bytes_len < generated_bytes.len() {

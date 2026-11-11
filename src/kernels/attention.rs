@@ -18,6 +18,12 @@
 //! evaluator rejects `Expression::Override` in that position, so an override could bound the
 //! loops but not the arrays, which is exactly the padding this specialisation removes.
 //!
+//! The three kernels at the bottom of the file (`ROPE_AT_WGSL`, `KV_APPEND_WGSL`,
+//! `CAUSAL_ATTN_DECODE_WGSL`) are the incremental-decoding family: one query row, keys and
+//! values in a per-layer cache instead of a `[batch_seq, ...]` buffer. They live here because
+//! they are the same attention at a different shape, and they keep the same arithmetic order so
+//! a cached answer equals the full-context answer bit for bit.
+//!
 //! A model whose `head_dim / 4` is below the compiled width simply leaves the tail lanes at
 //! zero, as every kernel did when the width was fixed at 16: the removed terms are
 //! `fma(0, 0, acc)` and add nothing, so the accumulation order of the live lanes does not change
@@ -506,6 +512,217 @@ fn main(
             }
         }
     }
+}
+"#;
+
+// ---------------------------------------------------------------------------------------------
+// Incremental decoding (`nn/decode.rs`)
+//
+// The three kernels below serve one token at a time out of a KV cache, so a generated token
+// costs one row of every GEMM instead of the whole context. They read and write the same fused
+// QKV row the batched graph leaves behind, at the same scale, with the same instruction order as
+// the batched kernels above: that is what makes the cached and the full-context forward
+// bit-identical instead of merely close.
+//
+// All three take `DecodeUniforms`, which the decoder rewrites once per step (position and cache
+// shape are the only things that change), so one uniform buffer is shared by every layer.
+// ---------------------------------------------------------------------------------------------
+
+/// RoPE at an explicit position: the same rotation as `rope::ROPE_WGSL`, on a one-row fused QKV
+/// buffer. That kernel takes the position from the row index (`bs_idx % seq_len`), which is
+/// always 0 for a single row, so incremental decoding needs this variant. `sign` is folded in
+/// as `+1` (the decode path only ever rotates forward) and `x * 1.0 == x` exactly, so the
+/// angles match the training shader bit for bit.
+pub const ROPE_AT_WGSL: &str = r#"
+struct DecodeUniforms {
+    pos: u32,
+    capacity: u32,
+    num_heads: u32,
+    head_dim: u32,
+    scale: f32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: DecodeUniforms;
+@group(0) @binding(1) var<storage, read_write> QKV: array<f32>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(workgroup_id) group_id: vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>
+) {
+    let half_dim = u.head_dim / 2u;
+    let total_pairs = u.num_heads * half_dim;
+    let tid = (group_id.y * 32768u + group_id.x) * 64u + local_id.x;
+    if (tid >= total_pairs) {
+        return;
+    }
+
+    let pair_idx = tid % half_dim;
+    let head_idx = tid / half_dim;
+
+    let freq = 1.0 / pow(10000.0, f32(2u * pair_idx) / f32(u.head_dim));
+    let angle = f32(u.pos) * freq;
+    let cos_val = cos(angle);
+    let sin_val = sin(angle);
+
+    let hidden_dim = u.num_heads * u.head_dim;
+
+    let q_offset = head_idx * u.head_dim + pair_idx * 2u;
+    let k_offset = hidden_dim + head_idx * u.head_dim + pair_idx * 2u;
+
+    let q0 = QKV[q_offset];
+    let q1 = QKV[q_offset + 1u];
+    QKV[q_offset]      = q0 * cos_val - q1 * sin_val;
+    QKV[q_offset + 1u] = q0 * sin_val + q1 * cos_val;
+
+    let k0 = QKV[k_offset];
+    let k1 = QKV[k_offset + 1u];
+    QKV[k_offset]      = k0 * cos_val - k1 * sin_val;
+    QKV[k_offset + 1u] = k0 * sin_val + k1 * cos_val;
+}
+"#;
+
+/// Append this token's K and V rows to the cache at `pos`. The fused QKV GEMM has already
+/// produced both for the single row of the buffer, post-RoPE and post-QK-Norm, so this is a copy
+/// of `hidden4` vec4 out of each of the two halves into `[num_heads][capacity][head_dim]`.
+pub const KV_APPEND_WGSL: &str = r#"
+struct DecodeUniforms {
+    pos: u32,
+    capacity: u32,
+    num_heads: u32,
+    head_dim: u32,
+    scale: f32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: DecodeUniforms;
+@group(0) @binding(1) var<storage, read> QKV: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> K: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> V: array<vec4<f32>>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(workgroup_id) group_id: vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>
+) {
+    let hd4 = u.head_dim / 4u;
+    let hidden4 = u.num_heads * hd4;
+    let tid = (group_id.y * 32768u + group_id.x) * 64u + local_id.x;
+    if (tid >= hidden4) {
+        return;
+    }
+
+    let head = tid / hd4;
+    let c = tid % hd4;
+    let dst = (head * u.capacity + u.pos) * hd4 + c;
+
+    // Row 0 of the buffer: the K half starts at `hidden4`, the V half at `2 * hidden4`.
+    K[dst] = QKV[hidden4 + tid];
+    V[dst] = QKV[2u * hidden4 + tid];
+}
+"#;
+
+/// Decode attention: one lens per head, one query row, keys and values read from the cache.
+///
+/// The key loop walks `0 ..= pos` in one thread, exactly as the tile loop of
+/// `CAUSAL_ATTN_FORWARD_WGSL` does for the block that holds the query, so the online-softmax
+/// `m`/`l`/`acc` sequence is the same sequence of roundings. One lane per head leaves the rest
+/// of the wave idle, which is the point: a second lane changing the reduction order would make
+/// the cache answer differently instead of faster.
+pub const CAUSAL_ATTN_DECODE_WGSL: &str = r#"
+struct DecodeUniforms {
+    pos: u32,
+    capacity: u32,
+    num_heads: u32,
+    head_dim: u32,
+    scale: f32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: DecodeUniforms;
+@group(0) @binding(1) var<storage, read> QKV: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> K: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> V: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> Out: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read_write> LSE: array<f32>;
+
+// Filled in by `registry::specialise_attn`, exactly like the batched kernels: the head width in
+// vec4 units sizes the register rows, so a narrow head does not run the padded trip count.
+const HD4: u32 = HD4_LANES;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(local_invocation_id) local_id: vec3<u32>,
+    @builtin(workgroup_id) group_id: vec3<u32>
+) {
+    let lane = local_id.x;
+    let head_idx = group_id.x * 64u + lane;
+    if (head_idx >= u.num_heads) {
+        return;
+    }
+
+    let hd4 = u.head_dim / 4u;
+    let q_base = head_idx * hd4;
+    let cache_base = head_idx * u.capacity * hd4;
+
+    var q: array<vec4<f32>, HD4>;
+    var acc: array<vec4<f32>, HD4>;
+    for (var i = 0u; i < HD4; i = i + 1u) {
+        acc[i] = vec4<f32>(0.0);
+        q[i] = vec4<f32>(0.0);
+        if (i < hd4) {
+            q[i] = QKV[q_base + i] * u.scale;
+        }
+    }
+
+    var m: f32 = -1e30;
+    var l: f32 = 0.0;
+    let n = u.pos + 1u;
+
+    for (var key = 0u; key < n; key = key + 1u) {
+        let row = cache_base + key * hd4;
+        var sv = vec4<f32>(0.0);
+        for (var i = 0u; i < HD4; i = i + 1u) {
+            var kv = vec4<f32>(0.0);
+            if (i < hd4) {
+                kv = K[row + i];
+            }
+            sv = fma(q[i], kv, sv);
+        }
+        let s = sv.x + sv.y + sv.z + sv.w;
+        if (s > m) {
+            let corr = exp(m - s);
+            l = l * corr;
+            for (var i = 0u; i < HD4; i = i + 1u) {
+                acc[i] = acc[i] * corr;
+            }
+            m = s;
+        }
+        let p = exp(s - m);
+        l = l + p;
+        for (var i = 0u; i < HD4; i = i + 1u) {
+            var vv = vec4<f32>(0.0);
+            if (i < hd4) {
+                vv = V[row + i];
+            }
+            acc[i] = fma(vec4<f32>(p), vv, acc[i]);
+        }
+    }
+
+    let inv_l = 1.0 / l;
+    for (var i = 0u; i < HD4; i = i + 1u) {
+        if (i < hd4) {
+            Out[q_base + i] = acc[i] * inv_l;
+        }
+    }
+    LSE[head_idx] = m + log(l);
 }
 "#;
 

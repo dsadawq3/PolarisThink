@@ -1,0 +1,692 @@
+//! Incremental decoding: one token per step, keys and values accumulated in a [`KvCache`].
+//!
+//! # Why this is a second graph and not the training graph with one row
+//!
+//! Every bind group of `nn/builder.rs` is baked for `b_s = batch_size * seq_len` rows: the GEMM
+//! uniforms carry `m = b_s`, the norms carry `rows = b_s`, the RoPE kernel takes its position
+//! from the row index. Feeding one row through that graph still walks every buffer, so it costs
+//! the whole context and buys nothing. This module therefore bakes its own single-row bind
+//! groups — `m = 1`, `rows = 1`, one RoPE dispatch at an explicit `pos` — against the *same*
+//! weight buffers the model already owns. No parameter is copied and no checkpoint code changes.
+//!
+//! # Why the answer is bit-identical to the full-context forward
+//!
+//! Attention is where an incremental decoder usually stops agreeing with the batched pass, and
+//! the shaders here are written to avoid that:
+//!
+//! - `KV_APPEND_WGSL` copies the K and V rows the fused QKV GEMM just produced, so
+//!   the cache holds exactly the values the batched kernel would have staged from the QKV buffer.
+//! - `CAUSAL_ATTN_DECODE_WGSL` gives one head to one lane and walks the keys `0 ..= pos` in one
+//!   thread. The batched kernel walks the same keys in ascending tile order, so the online
+//!   softmax sees the same sequence of maximums, rescales and `fma`s: same values, same order,
+//!   same rounding.
+//! - the GEMM kernels accumulate over the reduction length per row, so row 0 of an
+//!   `m x k x n` product is the same floating-point number for every `m`, and the per-shape
+//!   variant choice only looks at `(k, n)`.
+//! - RoPE at `pos`, RMSNorm on one row and QK-Norm on one `(token, head)` are row-local.
+//!
+//! The one thing that is *not* reproduced is the tile staging in LDS, which only moves bytes.
+//!
+//! # What this costs
+//!
+//! Prefill is one token per step: the prompt is appended position by position instead of being
+//! projected as a batch, so a `P`-token prompt costs `P` decode steps — `P` small submits rather
+//! than one wide GEMM. For the prompts generation is used with (tens of tokens) that is a
+//! rounding error next to a whole-context forward per generated token; a batched prefill would
+//! only need a second set of bind groups with `m = P`, which is why the loop below is written
+//! per token and not as a batched path.
+
+use super::KvCache;
+use super::model::PolarisTransformer;
+use super::uniforms::{
+    make_bind_group, make_uniform_buf, AddTensorsUniforms, EmbeddingForwardUniforms, GemmUniforms,
+    MixUniforms, QkNormUniforms, RmsNormUniforms, SwiGLUUniforms,
+};
+use crate::kernels::{KernelRegistry, RMSNORM_BWD_ROWS};
+use crate::vulkan::{GpuBuffer, VulkanEngine};
+use wgpu::{BindGroup, CommandEncoder};
+
+/// The uniform the three decode kernels share: written once per step, so the position and the
+/// cache shape never force a rebind.
+///
+/// `pos` is the position of the token being appended, `capacity` the cache depth, `scale` the
+/// softmax scale `1 / sqrt(head_dim)` — the same expression the batched path bakes.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct DecodeUniforms {
+    pos: u32,
+    capacity: u32,
+    num_heads: u32,
+    head_dim: u32,
+    scale: f32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+/// The single-row activations of one block. Every one of them is a row of the matching buffer in
+/// `LayerActivations`, and every kernel that reads them is the same kernel the training graph
+/// dispatches, only with `rows = 1` in its uniform.
+struct LayerRows {
+    /// depth-mixed input of this block, `[1, d]`
+    mix: GpuBuffer,
+    norm1_out: GpuBuffer,
+    rsqrt1: GpuBuffer,
+    /// fused `[Q | K | V]` of this token, `[1, 3d]`
+    qkv: GpuBuffer,
+    rsqrt_qk: GpuBuffer,
+    attn_context: GpuBuffer,
+    attn_lse: GpuBuffer,
+    attn_proj: GpuBuffer,
+    norm2_out: GpuBuffer,
+    rsqrt2: GpuBuffer,
+    gate_up: GpuBuffer,
+    swiglu_out: GpuBuffer,
+    mlp_down: GpuBuffer,
+}
+
+/// One node of the decoded graph. Baked once; nothing here is rebuilt per token.
+struct LayerBindings {
+    norm1: BindGroup,
+    qkv: BindGroup,
+    rope: BindGroup,
+    qk_norm: BindGroup,
+    append: BindGroup,
+    attn: BindGroup,
+    out: BindGroup,
+    residual1: BindGroup,
+    norm2: BindGroup,
+    gate_up: BindGroup,
+    swiglu: BindGroup,
+    down: BindGroup,
+    residual2: BindGroup,
+    /// `mix[l] += alpha[l][j] * X_j`, one per source: the embedding first, then blocks `0..l`.
+    mix: Vec<BindGroup>,
+}
+
+struct DecodeLayer {
+    rows: LayerRows,
+    bg: LayerBindings,
+}
+
+/// One-token decode graph plus its KV cache, built from an already loaded model.
+///
+/// `step` must be followed by a queue submit before the next `step`: the token id and the
+/// position uniform are host writes that the submitted commands read.
+pub struct Decoder {
+    hidden_dim: usize,
+    intermediate_dim: usize,
+    vocab_size: usize,
+    num_heads: usize,
+    head_dim: usize,
+    seq_len: usize,
+    qk_norm: bool,
+
+    tokens: GpuBuffer,
+    /// the per-step uniform shared by RoPE-at-`pos`, the cache append and the decode attention
+    uniform: wgpu::Buffer,
+    x_embed: GpuBuffer,
+    x_final_norm: GpuBuffer,
+    rsqrt_final_norm: GpuBuffer,
+    logits: GpuBuffer,
+
+    embed_bg: BindGroup,
+    final_norm_bg: BindGroup,
+    lm_head_bg: BindGroup,
+
+    layers: Vec<DecodeLayer>,
+    kv: KvCache,
+}
+
+impl Decoder {
+    /// Bake the single-token graph against the model's weight buffers. Nothing is copied: every
+    /// bind group points at the `Parameter::val` buffer the checkpoint was loaded into.
+    pub fn new(engine: &VulkanEngine, kernels: &KernelRegistry, model: &PolarisTransformer) -> Self {
+        let d = model.config.hidden_dim;
+        let inter = model.config.intermediate_dim;
+        let vocab = model.config.vocab_size;
+        let num_layers = model.config.num_layers;
+        let heads = model.config.num_heads;
+        let head_dim = model.config.head_dim;
+        let seq_len = model.config.seq_len;
+        let eps = model.config.eps;
+        let qk_norm = model.config.qk_norm;
+
+        let device = &engine.device;
+        let vec4 = (d / 4) as u32;
+        let inter_vec4 = (inter / 4) as u32;
+
+        // The graph's shape never changes, so the uniform's static fields are baked here and only
+        // `pos` is rewritten per step.
+        let uniform = make_uniform_buf(
+            device,
+            "u_decode",
+            &DecodeUniforms {
+                pos: 0,
+                capacity: seq_len as u32,
+                num_heads: heads as u32,
+                head_dim: head_dim as u32,
+                scale: 1.0 / (head_dim as f32).sqrt(),
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            },
+        );
+
+        let tokens = engine.create_u32_buffer_init("decode_token", &[0u32]);
+        let x_embed = engine.create_buffer("decode_x_embed", d);
+        let x_final_norm = engine.create_buffer("decode_x_final_norm", d);
+        let rsqrt_final_norm = engine.create_buffer("decode_rsqrt_final_norm", 1);
+        let logits = engine.create_buffer("decode_logits", vocab);
+
+        let norm_uniforms = |node: &str| {
+            make_uniform_buf(
+                device,
+                node,
+                &RmsNormUniforms {
+                    rows: 1,
+                    dim: d as u32,
+                    eps,
+                    rows_per_group: RMSNORM_BWD_ROWS as u32,
+                },
+            )
+        };
+
+        let kv = KvCache::new(engine, num_layers, heads, head_dim, seq_len);
+
+        // Activations first: a block's depth-mix sources are the earlier blocks' `mlp_down`.
+        let mut rows: Vec<LayerRows> = Vec::with_capacity(num_layers);
+        for l in 0..num_layers {
+            rows.push(LayerRows {
+                mix: engine.create_buffer(&format!("dec{l}_mix"), d),
+                norm1_out: engine.create_buffer(&format!("dec{l}_norm1_out"), d),
+                rsqrt1: engine.create_buffer(&format!("dec{l}_rsqrt1"), 1),
+                qkv: engine.create_buffer(&format!("dec{l}_qkv"), 3 * d),
+                rsqrt_qk: engine.create_buffer(&format!("dec{l}_rsqrt_qk"), heads * 2),
+                attn_context: engine.create_buffer(&format!("dec{l}_context"), d),
+                attn_lse: engine.create_buffer(&format!("dec{l}_lse"), heads),
+                attn_proj: engine.create_buffer(&format!("dec{l}_proj"), d),
+                norm2_out: engine.create_buffer(&format!("dec{l}_norm2_out"), d),
+                rsqrt2: engine.create_buffer(&format!("dec{l}_rsqrt2"), 1),
+                gate_up: engine.create_buffer(&format!("dec{l}_gate_up"), 2 * inter),
+                swiglu_out: engine.create_buffer(&format!("dec{l}_swiglu"), inter),
+                mlp_down: engine.create_buffer(&format!("dec{l}_down"), d),
+            });
+        }
+
+        // Then the bind groups, now that every source buffer exists.
+        let mut bindings: Vec<LayerBindings> = Vec::with_capacity(num_layers);
+        for l in 0..num_layers {
+            let row = &rows[l];
+            let w = &model.layers[l];
+
+            let mut mix = Vec::with_capacity(l + 1);
+            for j in 0..=l {
+                let u = make_uniform_buf(
+                    device,
+                    "u_dec_mix",
+                    &MixUniforms {
+                        count_vec4: vec4,
+                        idx: (l * num_layers + j) as u32,
+                        _pad0: 0,
+                        _pad1: 0,
+                    },
+                );
+                let src = if j == 0 { &x_embed } else { &rows[j - 1].mlp_down };
+                mix.push(make_bind_group(
+                    device,
+                    &kernels.mix_axpby_pipeline.get_bind_group_layout(0),
+                    "dec_mix_bg",
+                    &[&u, &model.alpha.val.buffer, &src.buffer, &row.mix.buffer],
+                ));
+            }
+
+            let norm1 = make_bind_group(
+                device,
+                &kernels.rmsnorm_forward_pipeline.get_bind_group_layout(0),
+                "dec_norm1_bg",
+                &[
+                    &norm_uniforms("u_dec_norm1"),
+                    &row.mix.buffer,
+                    &w.attn_norm.val.buffer,
+                    &row.norm1_out.buffer,
+                    &row.rsqrt1.buffer,
+                ],
+            );
+
+            let qkv = make_bind_group(
+                device,
+                &kernels.gemm_forward_layout(d, 3 * d),
+                "dec_qkv_bg",
+                &[
+                    &make_uniform_buf(device, "u_dec_qkv", &gemm_uniform(d, 3 * d)),
+                    &row.norm1_out.buffer,
+                    &w.w_qkv.val.buffer,
+                    &row.qkv.buffer,
+                ],
+            );
+
+            let rope = make_bind_group(
+                device,
+                &kernels.rope_at_pipeline.get_bind_group_layout(0),
+                "dec_rope_bg",
+                &[&uniform, &row.qkv.buffer],
+            );
+
+            let qk_norm = make_bind_group(
+                device,
+                &kernels.qk_norm_forward_pipeline.get_bind_group_layout(0),
+                "dec_qk_norm_bg",
+                &[
+                    &make_uniform_buf(
+                        device,
+                        "u_dec_qk_norm",
+                        &QkNormUniforms {
+                            batch_seq: 1,
+                            num_heads: heads as u32,
+                            head_dim: head_dim as u32,
+                            eps,
+                        },
+                    ),
+                    &row.qkv.buffer,
+                    &row.rsqrt_qk.buffer,
+                ],
+            );
+
+            let append = make_bind_group(
+                device,
+                &kernels.kv_append_pipeline.get_bind_group_layout(0),
+                "dec_kv_append_bg",
+                &[&uniform, &row.qkv.buffer, &kv.k(l).buffer, &kv.v(l).buffer],
+            );
+
+            let attn = make_bind_group(
+                device,
+                &kernels.attn_decode_pipeline_for(head_dim).get_bind_group_layout(0),
+                "dec_attn_bg",
+                &[
+                    &uniform,
+                    &row.qkv.buffer,
+                    &kv.k(l).buffer,
+                    &kv.v(l).buffer,
+                    &row.attn_context.buffer,
+                    &row.attn_lse.buffer,
+                ],
+            );
+
+            let out = make_bind_group(
+                device,
+                &kernels.gemm_forward_layout(d, d),
+                "dec_out_bg",
+                &[
+                    &make_uniform_buf(device, "u_dec_out", &gemm_uniform(d, d)),
+                    &row.attn_context.buffer,
+                    &w.w_o.val.buffer,
+                    &row.attn_proj.buffer,
+                ],
+            );
+
+            let residual1 = residual_bg(device, kernels, "dec_res1", &row.mix, &row.attn_proj, vec4);
+
+            let norm2 = make_bind_group(
+                device,
+                &kernels.rmsnorm_forward_pipeline.get_bind_group_layout(0),
+                "dec_norm2_bg",
+                &[
+                    &norm_uniforms("u_dec_norm2"),
+                    &row.attn_proj.buffer,
+                    &w.mlp_norm.val.buffer,
+                    &row.norm2_out.buffer,
+                    &row.rsqrt2.buffer,
+                ],
+            );
+
+            let gate_up = make_bind_group(
+                device,
+                &kernels.gemm_forward_layout(d, 2 * inter),
+                "dec_gate_up_bg",
+                &[
+                    &make_uniform_buf(device, "u_dec_gate_up", &gemm_uniform(d, 2 * inter)),
+                    &row.norm2_out.buffer,
+                    &w.w_gate_up.val.buffer,
+                    &row.gate_up.buffer,
+                ],
+            );
+
+            let swiglu = make_bind_group(
+                device,
+                &kernels.swiglu_forward_pipeline.get_bind_group_layout(0),
+                "dec_swiglu_bg",
+                &[
+                    &make_uniform_buf(
+                        device,
+                        "u_dec_swiglu",
+                        &SwiGLUUniforms {
+                            rows: 1,
+                            inter_dim_vec4: inter_vec4,
+                            _pad0: 0,
+                            _pad1: 0,
+                        },
+                    ),
+                    &row.gate_up.buffer,
+                    &row.swiglu_out.buffer,
+                ],
+            );
+
+            let down = make_bind_group(
+                device,
+                &kernels.gemm_forward_layout(inter, d),
+                "dec_down_bg",
+                &[
+                    &make_uniform_buf(device, "u_dec_down", &gemm_uniform(inter, d)),
+                    &row.swiglu_out.buffer,
+                    &w.w_down.val.buffer,
+                    &row.mlp_down.buffer,
+                ],
+            );
+
+            let residual2 = residual_bg(device, kernels, "dec_res2", &row.attn_proj, &row.mlp_down, vec4);
+
+            bindings.push(LayerBindings {
+                norm1,
+                qkv,
+                rope,
+                qk_norm,
+                append,
+                attn,
+                out,
+                residual1,
+                norm2,
+                gate_up,
+                swiglu,
+                down,
+                residual2,
+                mix,
+            });
+        }
+
+        let embed_bg = make_bind_group(
+            device,
+            &kernels.embedding_forward_pipeline.get_bind_group_layout(0),
+            "dec_embed_bg",
+            &[
+                &make_uniform_buf(
+                    device,
+                    "u_dec_embed",
+                    &EmbeddingForwardUniforms {
+                        num_tokens: 1,
+                        dim_vec4: vec4,
+                        vocab_size: vocab as u32,
+                        _pad: 0,
+                    },
+                ),
+                &tokens.buffer,
+                &model.embed.val.buffer,
+                &x_embed.buffer,
+            ],
+        );
+
+        // The final norm and the LM head read the last block's output, so they come last.
+        let last = &rows[num_layers - 1];
+        let final_norm_bg = make_bind_group(
+            device,
+            &kernels.rmsnorm_forward_pipeline.get_bind_group_layout(0),
+            "dec_final_norm_bg",
+            &[
+                &norm_uniforms("u_dec_final_norm"),
+                &last.mlp_down.buffer,
+                &model.final_norm.val.buffer,
+                &x_final_norm.buffer,
+                &rsqrt_final_norm.buffer,
+            ],
+        );
+
+        let lm_head_bg = make_bind_group(
+            device,
+            &kernels.gemm_forward_layout(d, vocab),
+            "dec_lm_head_bg",
+            &[
+                &make_uniform_buf(device, "u_dec_lm_head", &gemm_uniform(d, vocab)),
+                &x_final_norm.buffer,
+                &model.lm_head.val.buffer,
+                &logits.buffer,
+            ],
+        );
+
+        let layers = rows
+            .into_iter()
+            .zip(bindings)
+            .map(|(rows, bg)| DecodeLayer { rows, bg })
+            .collect();
+
+        Self {
+            hidden_dim: d,
+            intermediate_dim: inter,
+            vocab_size: vocab,
+            num_heads: heads,
+            head_dim,
+            seq_len,
+            qk_norm,
+            tokens,
+            uniform,
+            x_embed,
+            x_final_norm,
+            rsqrt_final_norm,
+            logits,
+            embed_bg,
+            final_norm_bg,
+            lm_head_bg,
+            layers,
+            kv,
+        }
+    }
+
+    /// The `[1, vocab]` logits row the last `step` wrote. Read it back after submitting.
+    pub fn logits(&self) -> &GpuBuffer {
+        &self.logits
+    }
+
+    /// Append `token` at `pos` and run one decode step into `encoder`.
+    ///
+    /// One token per call, one submit per call: `pos` and the token id are host writes that land
+    /// in the queue ahead of the submit, so two steps recorded into one encoder would both run
+    /// with the last position. `pos` must equal `kv.len()`.
+    pub fn step(
+        &mut self,
+        engine: &VulkanEngine,
+        kernels: &KernelRegistry,
+        encoder: &mut CommandEncoder,
+        token: u32,
+        pos: usize,
+    ) {
+        assert!(
+            pos < self.seq_len,
+            "decode position {pos} has reached the context length {}; slide the window and reset the cache",
+            self.seq_len
+        );
+        assert_eq!(
+            pos,
+            self.kv.len(),
+            "decode positions must be appended in order: cache holds {} positions, got {pos}",
+            self.kv.len()
+        );
+
+        let d = self.hidden_dim as u32;
+        let inter = self.intermediate_dim as u32;
+        let vocab = self.vocab_size as u32;
+        let heads = self.num_heads as u32;
+        let vec4 = (self.hidden_dim / 4) as usize;
+
+        engine.write_u32_buffer(&self.tokens, &[token]);
+        let shape = DecodeUniforms {
+            pos: pos as u32,
+            capacity: self.seq_len as u32,
+            num_heads: heads,
+            head_dim: self.head_dim as u32,
+            scale: 1.0 / (self.head_dim as f32).sqrt(),
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        engine.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&shape));
+
+        kernels.dispatch_prebaked_1d(
+            encoder,
+            "Decode Embedding Forward",
+            &kernels.embedding_forward_pipeline,
+            &self.embed_bg,
+            vec4,
+        );
+
+        for layer in &self.layers {
+            // A block's input is accumulated with `+=` from every source, exactly as in
+            // `dispatch_mix_forward`, so it starts at zero.
+            encoder.clear_buffer(&layer.rows.mix.buffer, 0, None);
+            for bg in &layer.bg.mix {
+                kernels.dispatch_prebaked_1d(
+                    encoder,
+                    "Decode Depth Mix Forward",
+                    &kernels.mix_axpby_pipeline,
+                    bg,
+                    vec4,
+                );
+            }
+
+            kernels.dispatch_prebaked(
+                encoder,
+                "Decode RMSNorm 1 Forward",
+                &kernels.rmsnorm_forward_pipeline,
+                &layer.bg.norm1,
+                (1, 1, 1),
+            );
+
+            kernels.dispatch_gemm_forward(encoder, "Decode QKV Projection", &layer.bg.qkv, 1, d, 3 * d);
+
+            kernels.dispatch_prebaked_1d(
+                encoder,
+                "Decode RoPE Forward",
+                &kernels.rope_at_pipeline,
+                &layer.bg.rope,
+                ((self.head_dim / 2) * self.num_heads) as usize,
+            );
+
+            if self.qk_norm {
+                kernels.dispatch_prebaked(
+                    encoder,
+                    "Decode QK-Norm Forward",
+                    &kernels.qk_norm_forward_pipeline,
+                    &layer.bg.qk_norm,
+                    (1, heads, 1),
+                );
+            }
+
+            kernels.dispatch_prebaked_1d(
+                encoder,
+                "Decode KV Append",
+                &kernels.kv_append_pipeline,
+                &layer.bg.append,
+                vec4,
+            );
+
+            kernels.dispatch_prebaked(
+                encoder,
+                "Decode Causal Attention Forward",
+                kernels.attn_decode_pipeline_for(self.head_dim),
+                &layer.bg.attn,
+                (heads.div_ceil(64), 1, 1),
+            );
+
+            kernels.dispatch_gemm_forward(encoder, "Decode Attn Out Forward", &layer.bg.out, 1, d, d);
+
+            kernels.dispatch_prebaked_1d(
+                encoder,
+                "Decode Residual 1 Forward",
+                &kernels.add_tensors_pipeline,
+                &layer.bg.residual1,
+                vec4,
+            );
+
+            kernels.dispatch_prebaked(
+                encoder,
+                "Decode RMSNorm 2 Forward",
+                &kernels.rmsnorm_forward_pipeline,
+                &layer.bg.norm2,
+                (1, 1, 1),
+            );
+
+            kernels.dispatch_gemm_forward(encoder, "Decode Gate-Up Forward", &layer.bg.gate_up, 1, d, 2 * inter);
+
+            kernels.dispatch_prebaked_1d(
+                encoder,
+                "Decode SwiGLU Forward",
+                &kernels.swiglu_forward_pipeline,
+                &layer.bg.swiglu,
+                (self.intermediate_dim / 4) as usize,
+            );
+
+            kernels.dispatch_gemm_forward(encoder, "Decode Down Forward", &layer.bg.down, 1, inter, d);
+
+            kernels.dispatch_prebaked_1d(
+                encoder,
+                "Decode Residual 2 Forward",
+                &kernels.add_tensors_pipeline,
+                &layer.bg.residual2,
+                vec4,
+            );
+        }
+
+        kernels.dispatch_prebaked(
+            encoder,
+            "Decode Final RMSNorm Forward",
+            &kernels.rmsnorm_forward_pipeline,
+            &self.final_norm_bg,
+            (1, 1, 1),
+        );
+
+        kernels.dispatch_gemm_forward(encoder, "Decode LM Head Forward", &self.lm_head_bg, 1, d, vocab);
+
+        self.kv.advance(pos);
+    }
+
+    /// Forget every cached position and start again at 0.
+    pub fn reset(&mut self) {
+        self.kv.clear();
+    }
+}
+
+/// `C[1 x n] = A[1 x k] * B[k x n]`, the uniform every decode GEMM shares with the batched path.
+fn gemm_uniform(k: usize, n: usize) -> GemmUniforms {
+    GemmUniforms {
+        m: 1,
+        k: k as u32,
+        n: n as u32,
+        _pad: 0,
+    }
+}
+
+/// `dst += src` on one row of the residual stream.
+fn residual_bg(
+    device: &wgpu::Device,
+    kernels: &KernelRegistry,
+    node: &str,
+    src: &GpuBuffer,
+    dst: &GpuBuffer,
+    count_vec4: u32,
+) -> BindGroup {
+    let u = make_uniform_buf(
+        device,
+        &format!("u_{node}"),
+        &AddTensorsUniforms {
+            count_vec4,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        },
+    );
+    make_bind_group(
+        device,
+        &kernels.add_tensors_pipeline.get_bind_group_layout(0),
+        &format!("{node}_bg"),
+        &[&u, &src.buffer, &dst.buffer],
+    )
+}

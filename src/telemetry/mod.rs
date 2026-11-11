@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 /// (`experiments/report.py`, and `ab_report.py` which forwards to it) look rows up by key, so a
 /// renamed key turns into a silently missing metric rather than an error. Version 2 appended
 /// `loss_delta`, `grad_norm` and `tokens_seen`.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// One row of the metrics JSONL file, exactly one per logged optimizer step.
 ///
@@ -62,11 +62,39 @@ pub struct StepMetrics {
     pub vram_mb: f64,
     pub step_duration_ms: f64,
     pub elapsed_seconds: f64,
+    /// Answer accuracy on the frozen training probe, percent. Null until an evaluation ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acc_train: Option<f32>,
+    /// Answer accuracy on the held-out split, percent
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acc_answer: Option<f32>,
+    /// Answer accuracy on the anti-shortcut split, percent
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acc_anti: Option<f32>,
+    /// acc_answer - acc_anti: how much of the score the easy solution explains
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acc_gap: Option<f32>,
     /// Wall-clock totals for the logged period, so `paused_ms + busy_ms` is exactly the window
     /// `tokens_per_second` and `tflops` were measured over. Pausing is decided by --gpu-duty
     /// pacing, not by the GPU, and the difference is what tells a throttled run from a slow one.
     pub paused_ms: f64,
     pub busy_ms: f64,
+}
+
+/// The three numbers that separate a model that learned the task from one that learned the
+/// shortcut: accuracy on a training slice, on the held-out split, and on the split the cheap
+/// solution cannot serve. All three in percent, all three answer-span only.
+#[derive(Debug, Clone, Copy)]
+pub struct Accuracies {
+    pub train: f32,
+    pub answer: f32,
+    pub anti: f32,
+}
+
+impl Accuracies {
+    pub fn gap(&self) -> f32 {
+        self.answer - self.anti
+    }
 }
 
 pub struct TelemetryLogger {
@@ -81,6 +109,9 @@ pub struct TelemetryLogger {
     /// Micro-batches one optimizer step consumes, so a row's token and FLOP counts cover the
     /// whole accumulated group instead of a single micro-batch
     micro_batches: usize,
+    /// Answer accuracies of the most recent evaluation, carried into every row until the next
+    /// one. `None` on a run that does not evaluate accuracy at all.
+    accuracies: Option<Accuracies>,
     /// Console mode the operator asked for; `effective_progress` downgrades it for a pipe
     progress: ProgressStyle,
     /// Whether stdout is a terminal. A redirected stdout must never receive carriage returns:
@@ -120,6 +151,7 @@ impl TelemetryLogger {
             batch_size,
             seq_len,
             micro_batches: 1,
+            accuracies: None,
             progress: ProgressStyle::Milestones,
             stdout_is_terminal: std::io::stdout().is_terminal(),
             line_open: false,
@@ -205,6 +237,12 @@ impl TelemetryLogger {
     ///
     /// `grad_norm` is the pre-clip global gradient norm and `tokens_seen` the cumulative token
     /// count of the run; both are read back by the trainer on logged steps only.
+    /// Records the accuracies of the evaluation that just ran; every following row repeats them
+    /// until the next one, so a row always describes the model of that step.
+    pub fn set_accuracies(&mut self, accuracies: Accuracies) {
+        self.accuracies = Some(accuracies);
+    }
+
     pub fn log_step(
         &mut self,
         step: usize,
@@ -280,6 +318,10 @@ impl TelemetryLogger {
             elapsed_seconds: elapsed.as_secs_f64(),
             paused_ms: period_paused.as_secs_f64() * 1000.0,
             busy_ms: period_busy.as_secs_f64() * 1000.0,
+            acc_train: self.accuracies.map(|a| a.train),
+            acc_answer: self.accuracies.map(|a| a.answer),
+            acc_anti: self.accuracies.map(|a| a.anti),
+            acc_gap: self.accuracies.map(|a| a.gap()),
         };
 
         // Live Console Print with ANSI-safe width padding

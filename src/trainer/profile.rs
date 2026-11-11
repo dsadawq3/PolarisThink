@@ -3,23 +3,45 @@ use std::time::Instant;
 use wgpu::CommandEncoderDescriptor;
 
 impl<'a> Trainer<'a> {
-    pub(crate) fn print_profile(&self, step: usize) {
+    /// Prints the per-pass GPU table and answers with `(pass sum in ms, pass count)`, so the
+    /// wall-clock budget can be printed against the very step this table measured.
+    ///
+    /// The dispatch graph of one optimizer step is ~215 passes, one row per distinct label; the
+    /// count line at the bottom is the total the budget divides the inter-pass time by.
+    pub(crate) fn print_profile(&self, step: usize) -> (f64, usize) {
         let rows = self.kernels.read_profiler(self.engine);
         let total: f64 = rows.iter().map(|r| r.1).sum();
+        let passes: usize = rows.iter().map(|r| r.2).sum();
         // The profiler is enabled for the whole step, so with --accum the timestamps cover every
         // micro-batch of the group. Label the sum, otherwise the totals of an accumulated step
         // read as a single forward+backward that suddenly got slower.
         let accum = self.args.accum.max(1);
         println!();
         if accum > 1 {
-            println!("  ┌─── GPU PROFILE, step {step} (sum of pass times: {total:.2} ms over {accum} micro-batches) ───");
+            println!("  ┌─── GPU PROFILE, step {step} (sum of pass times: {total:.2} ms over {passes} passes, {accum} micro-batches) ───");
         } else {
-            println!("  ┌─── GPU PROFILE, step {step} (sum of pass times: {total:.2} ms) ───");
+            println!("  ┌─── GPU PROFILE, step {step} (sum of pass times: {total:.2} ms over {passes} passes) ───");
         }
-        for (label, ms, count) in rows.iter().take(25) {
+        for (label, ms, count) in rows.iter() {
             println!("  │ {label:<34} {ms:>8.2} ms  {:>5.1}%  x{count}", ms / total * 100.0);
         }
-        println!("  └──────────────────────────────────────────────");
+        // Every label of the step belongs to one of three stages, and a pass costs its own
+        // boundary whatever it computes: the split says how much of the graph is optimizer
+        // bookkeeping and how many boundaries the step's 79 ms is spread over.
+        let (mut forward, mut backward, mut optimizer) = (0usize, 0usize, 0usize);
+        for (label, _, count) in rows.iter() {
+            if label.ends_with("Pass") {
+                optimizer += count;
+            } else if label.ends_with("Forward") {
+                forward += count;
+            } else {
+                backward += count;
+            }
+        }
+        println!(
+            "  └─── {passes} passes: {forward} forward, {backward} backward, {optimizer} optimizer ───"
+        );
+        (total, passes)
     }
 
     /// Step-0 hardware diagnostic: PCIe, forward, GEMM-only, attention-only, full

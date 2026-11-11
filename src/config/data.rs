@@ -12,6 +12,8 @@ pub struct DataSpec {
     pub train_file: Option<PathBuf>,
     /// `--eval-file`: held-out corpus, drawn once so every run evaluates on the same batches
     pub eval_file: Option<PathBuf>,
+    /// Task document; when set it replaces the corpus, the tokenizer and the evaluation sets
+    pub task: Option<PathBuf>,
     /// `--bpe-assets`: the vocabulary the corpus was tokenized with
     pub bpe_assets: Option<PathBuf>,
     pub batch_size: usize,
@@ -26,6 +28,7 @@ impl Default for DataSpec {
         Self {
             train_file: None,
             eval_file: None,
+            task: None,
             bpe_assets: None,
             batch_size: 64,
             eval_batches: 4,

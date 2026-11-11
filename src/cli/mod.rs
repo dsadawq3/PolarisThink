@@ -5,6 +5,7 @@
 //! field names the config key and the default, so `--help` is enough to write a config file.
 //! The other subcommands are self-contained and keep their clap defaults.
 
+use crate::cmd::task::TaskArgs;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
@@ -33,6 +34,9 @@ pub enum Commands {
 
     /// Display physical AMD Radeon RX 580 Vulkan Hardware Architecture & Limits
     Info,
+
+    /// Write a shortcut-measurement corpus: three disjoint splits, no GPU
+    Task(TaskArgs),
 
     /// Show a checkpoint's size, float count, optimizer state and sidecar metadata (no GPU)
     Inspect(InspectArgs),
@@ -219,6 +223,11 @@ pub struct TrainArgs {
     /// Pre-tokenized corpus used only for held-out evaluation (`[data] eval_file`)
     #[arg(long)]
     pub eval_file: Option<PathBuf>,
+
+    /// Task document written by `task`: it decides the tokenizer, the sequence length and the
+    /// three splits, and turns on answer-accuracy reporting (`[data] task`)
+    #[arg(long, value_name = "TASK_JSON")]
+    pub task: Option<PathBuf>,
 
     /// Muon learning rate for the hidden matrices, 0 = plain AdamW for everything
     /// (`[optim] muon_lr`, default 0)
@@ -436,6 +445,15 @@ pub struct GenerateArgs {
     /// Seed for sampling; equal seeds reproduce the same text
     #[arg(long)]
     pub seed: Option<u64>,
+
+    /// Serve generation from a per-layer KV cache: one token per step instead of a forward over
+    /// the whole context. On by default; `--no-cache` takes the full-context path
+    #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, overrides_with = "no_cache")]
+    pub cache: bool,
+
+    /// Force the full-context forward (one pass per generated token, no cache), for comparison
+    #[arg(long = "no-cache", overrides_with = "cache")]
+    pub no_cache: bool,
 }
 
 #[derive(Parser, Debug)]

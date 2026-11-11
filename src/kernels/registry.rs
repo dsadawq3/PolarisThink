@@ -3,7 +3,7 @@
 //!
 //! # Pipeline families
 //!
-//! The registry holds 34 compute pipelines in six groups, each compiled by one private
+//! The registry holds 38 compute pipelines in six groups, each compiled by one private
 //! helper in `KernelRegistry::new`:
 //!
 //! | group | count | what it computes |
@@ -11,9 +11,9 @@
 //! | `GemmPipelines` | 6 | `C = A * B` forward, `dA = dC * B^T` and `dB = A^T * dC`, in two tile variants |
 //! | `EmbedPipelines` | 2 | token lookup into the embedding table, and its scatter-add gradient |
 //! | `NormPipelines` | 5 | RMSNorm forward/backward, QK-Norm forward/backward, dgamma column sum |
-//! | `AttnPipelines` | 8 | causal flash-attention forward plus the dQ, dK and dV passes, at two head widths |
+//! | `AttnPipelines` | 10 | causal flash-attention forward plus the dQ, dK and dV passes and the cached single-row decode pass, at two head widths |
 //! | `OptimPipelines` | 5 | AdamW, the three Muon passes, and the Newton-Schulz `axpby` term |
-//! | `ElementwisePipelines` | 8 | RoPE, SwiGLU forward/backward, cross-entropy, residual add, grad-sq-norm, depth-mix axpby and dot |
+//! | `ElementwisePipelines` | 10 | RoPE (batched and at an explicit position), the KV-cache append, SwiGLU forward/backward, cross-entropy, residual add, grad-sq-norm, depth-mix axpby and dot |
 //!
 //! Compilation order inside `new` is the order of these calls; the pipelines do not depend on
 //! each other, so the order only affects which shader the driver reports first in a log.
@@ -75,7 +75,8 @@
 
 use super::attention::{
     ATTN_HD4_MARKER, CAUSAL_ATTN_BACKWARD_DK_WGSL, CAUSAL_ATTN_BACKWARD_DQ_WGSL,
-    CAUSAL_ATTN_BACKWARD_DV_WGSL, CAUSAL_ATTN_FORWARD_WGSL,
+    CAUSAL_ATTN_BACKWARD_DV_WGSL, CAUSAL_ATTN_DECODE_WGSL, CAUSAL_ATTN_FORWARD_WGSL,
+    KV_APPEND_WGSL, ROPE_AT_WGSL,
 };
 use super::common::dispatch_1d_safe;
 use super::embed::{EMBEDDING_BACKWARD_WGSL, EMBEDDING_FORWARD_WGSL};
@@ -121,6 +122,9 @@ pub struct KernelRegistry {
     /// above hold the widest variant. Reach both through the `*_pipeline_for(head_dim)`
     /// accessors, never directly.
     attn_narrow: AttnPipelines,
+    /// The cached one-row attention kernel for the widest head width; `attn_narrow` holds the
+    /// narrow one. `attn_decode_pipeline_for(head_dim)` picks.
+    pub attn_decode_pipeline: ComputePipeline,
     pub qk_norm_forward_pipeline: ComputePipeline,
     pub qk_norm_backward_pipeline: ComputePipeline,
     pub grad_sqnorm_pipeline: ComputePipeline,
@@ -131,6 +135,10 @@ pub struct KernelRegistry {
     pub mix_axpby_pipeline: ComputePipeline,
     pub mix_dot_pipeline: ComputePipeline,
     pub muon_update_pipeline: ComputePipeline,
+    /// Incremental decoding, one token per dispatch: position encoding at an explicit `pos`,
+    /// the KV-cache append, and the cached attention (which has its own per-width variants).
+    pub rope_at_pipeline: ComputePipeline,
+    pub kv_append_pipeline: ComputePipeline,
     profiler: RefCell<Option<GpuProfiler>>,
 }
 
@@ -194,6 +202,14 @@ impl KernelRegistry {
         match Self::attn_variant(head_dim) {
             0 => &self.attn_narrow.backward_dv,
             _ => &self.attn_backward_dv_pipeline,
+        }
+    }
+
+    /// The cached single-row attention kernel for a model with `head_dim`.
+    pub fn attn_decode_pipeline_for(&self, head_dim: usize) -> &ComputePipeline {
+        match Self::attn_variant(head_dim) {
+            0 => &self.attn_narrow.decode,
+            _ => &self.attn_decode_pipeline,
         }
     }
 }
@@ -348,14 +364,16 @@ struct AttnPipelines {
     backward_dq: ComputePipeline,
     backward_dk: ComputePipeline,
     backward_dv: ComputePipeline,
+    decode: ComputePipeline,
 }
 
-/// The three bind group layouts the attention shaders declare, wrapped in pipeline layouts so a
+/// The bind group layouts the attention shaders declare, wrapped in pipeline layouts so a
 /// variant compiled later can be created against the very same objects.
 struct AttnLayouts {
     forward: PipelineLayout,
     backward_qk: PipelineLayout,
     backward_v: PipelineLayout,
+    decode: PipelineLayout,
 }
 
 /// Fills one head width into an attention shader template. `HD4` sizes the register rows and the
@@ -411,6 +429,8 @@ struct OptimPipelines {
 /// add, the gradient sq-norm reduction and the two depth-mixing passes.
 struct ElementwisePipelines {
     rope: ComputePipeline,
+    rope_at: ComputePipeline,
+    kv_append: ComputePipeline,
     swiglu_forward: ComputePipeline,
     swiglu_backward: ComputePipeline,
     cross_entropy: ComputePipeline,
@@ -458,20 +478,23 @@ impl KernelRegistry {
         let forward = attn_pipeline(device, "Attn Forward", CAUSAL_ATTN_FORWARD_WGSL, ATTN_HD4_WIDEST, None);
         let backward_dq = attn_pipeline(device, "Attn Backward dQ", CAUSAL_ATTN_BACKWARD_DQ_WGSL, ATTN_HD4_WIDEST, None);
         let backward_dv = attn_pipeline(device, "Attn Backward dV", CAUSAL_ATTN_BACKWARD_DV_WGSL, ATTN_HD4_WIDEST, None);
+        let decode = attn_pipeline(device, "Attn Decode", CAUSAL_ATTN_DECODE_WGSL, ATTN_HD4_WIDEST, None);
         let layouts = AttnLayouts {
             forward: attn_layout(device, "Attn Forward Layout", &forward.get_bind_group_layout(0)),
             // dQ and dK declare the same six bindings, so they share one layout as well.
             backward_qk: attn_layout(device, "Attn Backward QK Layout", &backward_dq.get_bind_group_layout(0)),
             backward_v: attn_layout(device, "Attn Backward V Layout", &backward_dv.get_bind_group_layout(0)),
+            decode: attn_layout(device, "Attn Decode Layout", &decode.get_bind_group_layout(0)),
         };
         let backward_dk = attn_pipeline(device, "Attn Backward dK", CAUSAL_ATTN_BACKWARD_DK_WGSL, ATTN_HD4_WIDEST, Some(&layouts.backward_qk));
-        let widest = AttnPipelines { forward, backward_dq, backward_dk, backward_dv };
+        let widest = AttnPipelines { forward, backward_dq, backward_dk, backward_dv, decode };
 
         let narrow = AttnPipelines {
             forward: attn_pipeline(device, "Attn Forward", CAUSAL_ATTN_FORWARD_WGSL, ATTN_HD4_VARIANTS[0], Some(&layouts.forward)),
             backward_dq: attn_pipeline(device, "Attn Backward dQ", CAUSAL_ATTN_BACKWARD_DQ_WGSL, ATTN_HD4_VARIANTS[0], Some(&layouts.backward_qk)),
             backward_dk: attn_pipeline(device, "Attn Backward dK", CAUSAL_ATTN_BACKWARD_DK_WGSL, ATTN_HD4_VARIANTS[0], Some(&layouts.backward_qk)),
             backward_dv: attn_pipeline(device, "Attn Backward dV", CAUSAL_ATTN_BACKWARD_DV_WGSL, ATTN_HD4_VARIANTS[0], Some(&layouts.backward_v)),
+            decode: attn_pipeline(device, "Attn Decode", CAUSAL_ATTN_DECODE_WGSL, ATTN_HD4_VARIANTS[0], Some(&layouts.decode)),
         };
 
         (narrow, widest)
@@ -490,6 +513,8 @@ impl KernelRegistry {
     fn elementwise_pipelines(engine: &VulkanEngine) -> Result<ElementwisePipelines> {
         Ok(ElementwisePipelines {
             rope: engine.create_compute_pipeline("RoPE", ROPE_WGSL, "main")?,
+            rope_at: engine.create_compute_pipeline("RoPE At Position", ROPE_AT_WGSL, "main")?,
+            kv_append: engine.create_compute_pipeline("KV Cache Append", KV_APPEND_WGSL, "main")?,
             swiglu_forward: engine.create_compute_pipeline("SwiGLU Forward", SWIGLU_FORWARD_WGSL, "main")?,
             swiglu_backward: engine.create_compute_pipeline("SwiGLU Backward", SWIGLU_BACKWARD_WGSL, "main")?,
             cross_entropy: engine.create_compute_pipeline("CrossEntropy", CROSS_ENTROPY_WGSL, "main")?,
@@ -534,6 +559,7 @@ impl KernelRegistry {
             attn_backward_dq_pipeline: attn.backward_dq,
             attn_backward_dk_pipeline: attn.backward_dk,
             attn_backward_dv_pipeline: attn.backward_dv,
+            attn_decode_pipeline: attn.decode,
             attn_narrow,
             qk_norm_forward_pipeline: norm.qk_forward,
             qk_norm_backward_pipeline: norm.qk_backward,
@@ -545,6 +571,8 @@ impl KernelRegistry {
             mix_axpby_pipeline: elementwise.mix_axpby,
             mix_dot_pipeline: elementwise.mix_dot,
             muon_update_pipeline: optim.muon_update,
+            rope_at_pipeline: elementwise.rope_at,
+            kv_append_pipeline: elementwise.kv_append,
             profiler: RefCell::new(None),
         })
     }
@@ -711,6 +739,14 @@ mod tests {
             assert!(!narrow.contains("i < 16u"), "{name}: an inner loop still runs the widest width");
             assert!(specialise_attn(template, ATTN_HD4_WIDEST).contains("const HD4: u32 = 16u;"), "{name}: the widest width did not substitute");
         }
+
+        // The decode kernel keeps its query and accumulator rows in HD4-sized register arrays too,
+        // but has no LDS tile: one lane owns a whole head and streams the cache from VRAM.
+        let decode = specialise_attn(CAUSAL_ATTN_DECODE_WGSL, ATTN_HD4_VARIANTS[0]);
+        assert!(!decode.contains(ATTN_HD4_MARKER), "decode: marker left in the specialised source");
+        assert!(decode.contains("const HD4: u32 = 8u;"), "decode: the width did not reach the constant");
+        assert!(decode.contains("array<vec4<f32>, HD4>;"), "decode: no register row is sized by HD4");
+        assert!(decode.contains("i < HD4"), "decode: no inner loop is bounded by HD4");
     }
 
     fn cpu_gemm(m: usize, k: usize, n: usize, a: &[f32], b: &[f32]) -> Vec<f64> {

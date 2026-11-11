@@ -67,49 +67,139 @@ pub async fn run_training(
     resolved: ResolvedTrain,
 ) -> Result<()> {
     let ResolvedTrain {
-        model: model_spec,
+        model: mut model_spec,
         optim,
         data,
         run,
         runtime,
     } = resolved;
 
-    // The asset has to be the one the corpus was tokenized with: the 1024 vocabulary under a
-    // 2048 corpus leaves half the logits row unreachable, and the reverse makes most target
-    // ids out of range (validate_tokens below refuses to start in that case).
-    let bpe_path = data.bpe_assets.clone().or_else(|| {
-        let mentioned = data
-            .train_file
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let names: [&str; 2] = if mentioned.contains("1024") {
-            ["bpe_assets_1024.json", "bpe_assets_2048.json"]
-        } else {
-            ["bpe_assets_2048.json", "bpe_assets_1024.json"]
-        };
-        names
-            .iter()
-            .find_map(|name| resolve_default_asset(name, data.train_file.as_deref()))
+    // A task directory owns its corpus end to end: byte tokens, its own sequence length, three
+    // disjoint splits. Loading it before the tokenizer decision is what keeps a stray
+    // bpe_assets.json in the working directory from hijacking a corpus of byte ids.
+    let task_corpus = match data.task.as_deref() {
+        Some(path) => Some(crate::cmd::task::load_corpus(
+            path,
+            data.batch_size,
+            data.eval_batches,
+        )?),
+        None => None,
+    };
+
+    // A `.bin` corpus is a u32 stream, and reading it as text does not fail: ids of ASCII text
+    // sit around 0x0061_0000, so the bytes decode as valid UTF-8 with three NULs per id and the
+    // run trains on four NUL tokens for every real one. The extension picks the reader, before
+    // any tokenizer is considered.
+    let binary_corpus = data.train_file.as_deref().filter(|path| {
+        path.extension()
+            .map_or(false, |ext| ext.eq_ignore_ascii_case("bin"))
     });
 
-    let (tokenizer, mut dataloader, corpus_label) = if let Some(ref bp) = bpe_path {
-        println!("  🔤 Activating Polaris Subword BPE Engine from: {}", bp.display());
-        let bpe = BpeTokenizer::from_assets_file(bp)
-            .with_context(|| format!("loading BPE assets {}", bp.display()))?;
-        let (loader, label) = if let Some(ref path) = data.train_file {
-            if path.extension().map_or(false, |ext| ext == "bin") {
-                println!("  ⚡ Pre-tokenized binary dataset detected: {}", path.display());
-                let dl = DataLoader::from_binary_file(path, data.batch_size, model_spec.seq_len)
-                    .with_context(|| format!("loading corpus {}", path.display()))?;
-                (dl, path.display().to_string())
+    // An explicit --bpe-assets is a statement about the corpus and always wins. Auto-discovery
+    // is for text: an asset file that happens to sit in the working directory must not be
+    // forced onto a .bin written with the byte vocabulary, which leaves the logits rows past
+    // 256 unreachable for the whole run.
+    let bpe_path = match data.bpe_assets.clone() {
+        Some(explicit) => Some(explicit),
+        None if binary_corpus.is_some() => None,
+        None => {
+            // The asset has to be the one the corpus was tokenized with: the 1024 vocabulary
+            // under a 2048 corpus leaves half the logits row unreachable, and the reverse
+            // makes most target ids out of range (validate_tokens below refuses to start).
+            let mentioned = data
+                .train_file
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let names: [&str; 2] = if mentioned.contains("1024") {
+                ["bpe_assets_1024.json", "bpe_assets_2048.json"]
             } else {
-                println!("  Loading text dataset and encoding via BPE: {}", path.display());
-                let dl = DataLoader::from_file_bpe(path, &bpe, data.batch_size, model_spec.seq_len)
-                    .with_context(|| format!("encoding corpus {}", path.display()))?;
-                (dl, path.display().to_string())
+                ["bpe_assets_2048.json", "bpe_assets_1024.json"]
+            };
+            names
+                .iter()
+                .find_map(|name| resolve_default_asset(name, data.train_file.as_deref()))
+        }
+    };
+
+    // Shadowing: a task corpus is pre-tokenized with byte ids, so the discovery above must not
+    // apply even if it found something.
+    let bpe_path = if task_corpus.is_some() { None } else { bpe_path };
+
+    let (tokenizer, vocabulary_note) = match bpe_path.as_deref() {
+        Some(bp) => {
+            let note = if data.bpe_assets.is_some() {
+                format!("explicit --bpe-assets {}", bp.display())
+            } else {
+                format!("auto-discovered {} for a text corpus", bp.display())
+            };
+            let bpe = BpeTokenizer::from_assets_file(bp)
+                .with_context(|| format!("loading BPE assets {}", bp.display()))?;
+            (Tokenizer::Bpe(bpe), note)
+        }
+        None => {
+            let note = if binary_corpus.is_some() {
+                "pre-tokenized .bin without --bpe-assets, so the ids are byte ids".to_string()
+            } else {
+                "no --bpe-assets for a text corpus".to_string()
+            };
+            (Tokenizer::Byte(ByteTokenizer::new()), note)
+        }
+    };
+    let vocab_size = tokenizer.vocab_size();
+    println!(
+        "  🔤 Tokenizer: {} | vocabulary {} ({})",
+        match &tokenizer {
+            Tokenizer::Bpe(_) => "BPE",
+            Tokenizer::Byte(_) => "byte",
+        },
+        vocab_size,
+        vocabulary_note
+    );
+
+    // A task hands over a loader that is already aligned to its own record layout, so it is the
+    // first arm of the chain and the file-based discovery below never runs for it.
+    type Splits = (
+        Vec<(Vec<u32>, Vec<u32>)>,
+        Vec<(Vec<u32>, Vec<u32>)>,
+        Vec<(Vec<u32>, Vec<u32>)>,
+        (usize, usize),
+    );
+    let mut task_splits: Option<Splits> = None;
+    let task_loader = if let Some(mut tc) = task_corpus {
+        model_spec.seq_len = tc.seq_len;
+        task_splits = Some((
+            std::mem::take(&mut tc.eval_data),
+            std::mem::take(&mut tc.anti_data),
+            std::mem::take(&mut tc.probe_data),
+            tc.answer_span,
+        ));
+        Some((tc.loader, tc.label))
+    } else {
+        None
+    };
+
+    let (mut dataloader, corpus_label) = if let Some((loader, label)) = task_loader {
+        (loader, label)
+    } else if let Some(path) = binary_corpus {
+        println!("  ⚡ Pre-tokenized binary dataset: {}", path.display());
+        let dl = DataLoader::from_binary_file(path, data.batch_size, model_spec.seq_len)
+            .with_context(|| format!("loading corpus {}", path.display()))?;
+        (dl, path.display().to_string())
+    } else if let Some(path) = data.train_file.as_deref() {
+        println!("  Loading text dataset and encoding it: {}", path.display());
+        let dl = match &tokenizer {
+            Tokenizer::Bpe(bpe) => {
+                DataLoader::from_file_bpe(path, bpe, data.batch_size, model_spec.seq_len)
             }
-        } else if let Some(default_bin) = resolve_default_asset("data_bpe_1024.bin", None) {
+            Tokenizer::Byte(byte) => {
+                DataLoader::from_file(path, byte, data.batch_size, model_spec.seq_len)
+            }
+        }
+        .with_context(|| format!("encoding corpus {}", path.display()))?;
+        (dl, path.display().to_string())
+    } else if bpe_path.is_some() {
+        if let Some(default_bin) = resolve_default_asset("data_bpe_1024.bin", None) {
             println!("  ⚡ Loading default pre-tokenized binary dataset: {}", default_bin.display());
             let dl = DataLoader::from_binary_file(&default_bin, data.batch_size, model_spec.seq_len)
                 .with_context(|| format!("loading corpus {}", default_bin.display()))?;
@@ -121,25 +211,14 @@ pub async fn run_training(
                 DataLoader::synthetic_corpus(&ByteTokenizer::new(), 100_000, data.batch_size, model_spec.seq_len),
                 "<synthetic corpus>".to_string(),
             )
-        };
-        (Tokenizer::Bpe(bpe), loader, label)
+        }
     } else {
-        let tokenizer = ByteTokenizer::new();
-        let (loader, label) = if let Some(ref path) = data.train_file {
-            println!("  Loading dataset from file: {}", path.display());
-            let dl = DataLoader::from_file(path, &tokenizer, data.batch_size, model_spec.seq_len)
-                .with_context(|| format!("encoding corpus {}", path.display()))?;
-            (dl, path.display().to_string())
-        } else {
-            println!("  ⚠️  No dataset given and no BPE assets found: training on the synthetic corpus");
-            (
-                DataLoader::synthetic_corpus(&tokenizer, 100_000, data.batch_size, model_spec.seq_len),
-                "<synthetic corpus>".to_string(),
-            )
-        };
-        (Tokenizer::Byte(tokenizer), loader, label)
+        println!("  ⚠️  No dataset given and no BPE assets found: training on the synthetic corpus");
+        (
+            DataLoader::synthetic_corpus(&ByteTokenizer::new(), 100_000, data.batch_size, model_spec.seq_len),
+            "<synthetic corpus>".to_string(),
+        )
     };
-    let vocab_size = tokenizer.vocab_size();
 
     // One id above the vocabulary is enough to make the cross-entropy kernel read past the
     // logits row on every step that samples that window, so this stops the run up front.
@@ -172,7 +251,7 @@ pub async fn run_training(
     // Held-out batches are drawn once from a separate corpus file, so every run of an
     // ablation evaluates on exactly the same data (paired comparison across runs).
     let mut eval_data: Vec<(Vec<u32>, Vec<u32>)> = Vec::new();
-    if data.eval_batches > 0 {
+    if data.eval_batches > 0 && task_splits.is_none() {
         let eval_path = data
             .eval_file
             .clone()
@@ -199,6 +278,25 @@ pub async fn run_training(
             Some(eval_path) => println!("  ⚠️  Eval file not found: {}", eval_path.display()),
             None => println!("  ⚠️  No --eval-file given and data_val_2048.bin not found"),
         }
+    }
+
+    // A task carries its own three splits, so the file-based discovery above is a no-op for it.
+    let mut eval_anti_data: Vec<(Vec<u32>, Vec<u32>)> = Vec::new();
+    let mut train_probe_data: Vec<(Vec<u32>, Vec<u32>)> = Vec::new();
+    let mut accuracy_span: Option<(usize, usize)> = None;
+    if let Some((eval, anti, probe, span)) = task_splits {
+        eval_data = eval;
+        eval_anti_data = anti;
+        train_probe_data = probe;
+        accuracy_span = Some(span);
+        println!(
+            "  🎯 Accuracy: {} held-out and {} anti-shortcut batches, answer span {}..{}, plus a {} batch training probe",
+            eval_data.len(),
+            eval_anti_data.len(),
+            span.0,
+            span.1,
+            train_probe_data.len()
+        );
     }
 
     // The GEMM selector reads POLARIS_GEMM lazily on the first dispatch, so the override
@@ -254,6 +352,9 @@ pub async fn run_training(
         probe_every: run.probe_every,
         eval_every: data.eval_every,
         eval_data,
+        eval_anti_data,
+        train_probe_data,
+        accuracy_span,
         accum: runtime.accum.max(1),
         gpu_duty: runtime.gpu_duty,
         step_delay_ms: runtime.step_delay_ms,

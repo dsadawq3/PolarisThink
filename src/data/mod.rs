@@ -1,7 +1,23 @@
+//! Tokenizers and the training corpus.
+//!
+//! Two things live here: the byte and BPE tokenizers a checkpoint names, and the `DataLoader`
+//! that turns a corpus into batches. A pre-tokenized `.bin` corpus is never loaded into memory:
+//! the loader keeps the file open and reads one `seq_len + 1` window per sample, so the whole
+//! loader is O(batch * seq_len) — the two vectors the batch returns plus one reused window
+//! buffer, nothing that grows with the corpus. The corpus is bounded by the file system, not
+//! by RAM: a 4 GB file is a billion ids at four bytes each and the footprint does not change.
+//! The steady-state cost is one seek and one `(seq_len + 1) * 4`-byte read per sample, which
+//! at the reference configuration (batch 16, seq_len 256) is 16 seeks and ~16 KB per optimizer
+//! step — half of the 32 KB the finished batch then uploads to the GPU as inputs and targets.
+//!
+//! Text corpora (`from_file`, `from_file_bpe`) still encode into a `Vec<u32>`: the BPE encoder
+//! needs the whole text in memory anyway, and those paths exist for small corpora and quick
+//! experiments, not for a billion-token pre-tokenized stream.
+
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, Read};
-use std::path::Path;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 
 #[derive(Clone)]
 pub struct BpeTokenizer {
@@ -222,14 +238,130 @@ impl ByteTokenizer {
     }
 }
 
-pub struct DataLoader {
-    tokens: Vec<u32>,
-    current_pos: usize,
+/// How `next_batch` picks where a sample starts.
+#[derive(Clone, Copy)]
+enum Order {
+    /// Anywhere in the corpus: the pretraining sampler, one `next_below(max_start)` per sample.
+    Windows,
+    /// Whole `seq_len` windows of an aligned corpus, drawn with `next_below(windows)`.
+    Aligned,
+    /// The same windows walked in file order. Draws nothing from the RNG, so an evaluation
+    /// pass cannot shift the batch order of the run it evaluates.
+    AlignedSequential { next: usize },
+}
+
+/// Where the ids come from.
+enum Corpus {
+    /// Text and synthetic corpora, decoded once at construction. Those paths are for corpora
+    /// that fit in RAM; the BPE encoder needs the whole text in memory anyway.
+    Memory(Vec<u32>),
+    /// A pre-tokenized `.bin`: the file stays open for the run and every sample seeks to its
+    /// own offset.
+    File {
+        file: File,
+        path: PathBuf,
+        tokens: usize,
+        /// `(seq_len + 1) * 4` bytes, reused by every sample of every batch.
+        window: Vec<u8>,
+    },
+}
+
+/// The largest slice the vocabulary scan holds at once: 1 MiB, a quarter of a million ids.
+const SCAN_BYTES: usize = 1 << 20;
+
+/// One seek plus one exact read, from a file the caller only has `&File` for. `File`
+/// implements `Read` and `Seek` for `&File`, so the sampler, the vocabulary scan and the
+/// chunked iterator share one reader without any of them taking `&mut`.
+fn read_at(file: &File, byte_offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+    let mut cursor = file;
+    cursor.seek(SeekFrom::Start(byte_offset))?;
+    cursor.read_exact(bytes)
+}
+
+/// The error text for an id the model has no logits row for.
+fn outside_vocabulary(token: u32, index: usize, vocab: usize) -> String {
+    format!(
+        "token id {} at corpus index {} is outside the vocabulary of {} tokens; \
+         the corpus was encoded with a different tokenizer than the one loaded",
+        token, index, vocab
+    )
+}
+
+/// Open a `.bin` corpus and return the file, its token count and its path. The checks are the
+/// ones that used to run on the whole in-memory copy: an empty file, a length that is not a
+/// multiple of four and a zero batch or window make every later batch meaningless, so none of
+/// them is worth reading a single byte for.
+fn open_binary<P: AsRef<Path>>(
+    path: P,
     batch_size: usize,
     seq_len: usize,
+) -> io::Result<(File, usize, PathBuf)> {
+    let path = path.as_ref();
+    let file = File::open(path)?;
+    let bytes = file.metadata()?.len();
+    if bytes == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("corpus file is empty: {}", path.display()),
+        ));
+    }
+    if bytes % 4 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "corpus file {} is {} bytes, not a multiple of 4 (u32 tokens); \
+                 the file is truncated or was not written by the tokenizer prep step",
+                path.display(),
+                bytes
+            ),
+        ));
+    }
+    if batch_size == 0 || seq_len == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("batch_size ({batch_size}) and seq_len ({seq_len}) must be non-zero"),
+        ));
+    }
+    Ok((file, (bytes / 4) as usize, path.to_path_buf()))
+}
+
+pub struct DataLoader {
+    corpus: Corpus,
+    batch_size: usize,
+    seq_len: usize,
+    order: Order,
+}
+
+impl Corpus {
+    fn len(&self) -> usize {
+        match self {
+            Self::Memory(tokens) => tokens.len(),
+            Self::File { tokens, .. } => *tokens,
+        }
+    }
+
+    /// `count` ids starting at `start`, as a fresh vector. This is what the chunked iterator
+    /// uses; `next_batch` reads into the loader's reused window instead.
+    fn read_range(&self, start: usize, count: usize) -> io::Result<Vec<u32>> {
+        match self {
+            Self::Memory(tokens) => Ok(tokens[start..start + count].to_vec()),
+            Self::File { file, .. } => {
+                let mut bytes = vec![0u8; count * 4];
+                read_at(file, (start as u64) * 4, &mut bytes)?;
+                Ok(bytes
+                    .chunks_exact(4)
+                    .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                    .collect())
+            }
+        }
+    }
 }
 
 impl DataLoader {
+    /// Text corpus under the byte tokenizer. Kept in memory: this path is for small text
+    /// corpora, and a pre-tokenized `.bin` has to go through `from_binary_file` — reading a
+    /// u32 stream as text succeeds (ids of ASCII text are mostly 0x00 bytes) and silently
+    /// turns every id into four NUL tokens.
     pub fn from_file<P: AsRef<Path>>(
         path: P,
         tokenizer: &ByteTokenizer,
@@ -239,16 +371,15 @@ impl DataLoader {
         let mut file = File::open(path)?;
         let mut content = String::new();
         file.read_to_string(&mut content)?;
-        let tokens = tokenizer.encode(&content);
-
         Ok(Self {
-            tokens,
-            current_pos: 0,
+            corpus: Corpus::Memory(tokenizer.encode(&content)),
             batch_size,
             seq_len,
+            order: Order::Windows,
         })
     }
 
+    /// Text corpus under the BPE tokenizer. Same in-memory caveat as `from_file`.
     pub fn from_file_bpe<P: AsRef<Path>>(
         path: P,
         bpe: &BpeTokenizer,
@@ -258,65 +389,34 @@ impl DataLoader {
         let mut file = File::open(path)?;
         let mut content = String::new();
         file.read_to_string(&mut content)?;
-        let tokens = bpe.encode(&content);
-
         Ok(Self {
-            tokens,
-            current_pos: 0,
+            corpus: Corpus::Memory(bpe.encode(&content)),
             batch_size,
             seq_len,
+            order: Order::Windows,
         })
     }
 
-    /// Pre-tokenized corpus: little-endian u32 ids, four bytes each. A misaligned file used
-    /// to be truncated at the last partial word without a word of warning, and a corpus
-    /// shorter than one window used to yield all-zero batches that train the model on
-    /// padding; both are rejected here instead.
+    /// Pre-tokenized corpus: little-endian u32 ids, four bytes each, read through a window.
+    /// A misaligned file used to be truncated at the last partial word without a word of
+    /// warning, and a corpus shorter than one window used to yield all-zero batches that train
+    /// the model on padding; both are rejected here instead.
     pub fn from_binary_file<P: AsRef<Path>>(
         path: P,
         batch_size: usize,
         seq_len: usize,
     ) -> io::Result<Self> {
-        let path = path.as_ref();
-        let bytes = std::fs::read(path)?;
-        if bytes.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("corpus file is empty: {}", path.display()),
-            ));
-        }
-        if bytes.len() % 4 != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "corpus file {} is {} bytes, not a multiple of 4 (u32 tokens); \
-                     the file is truncated or was not written by the tokenizer prep step",
-                    path.display(),
-                    bytes.len()
-                ),
-            ));
-        }
-        if batch_size == 0 || seq_len == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("batch_size ({batch_size}) and seq_len ({seq_len}) must be non-zero"),
-            ));
-        }
-
-        let tokens: Vec<u32> = bytes
-            .chunks_exact(4)
-            .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-            .collect();
+        let (file, tokens, path) = open_binary(path, batch_size, seq_len)?;
 
         // next_batch samples a start position in [0, len - seq_len - 1] and reads
         // tokens[start + seq_len] as the last target, so anything shorter has no window.
-        if tokens.len() < seq_len + 2 {
+        if tokens < seq_len + 2 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
                     "corpus {} holds {} tokens, need at least {} for one window of {} plus targets",
                     path.display(),
-                    tokens.len(),
+                    tokens,
                     seq_len + 2,
                     seq_len
                 ),
@@ -324,10 +424,89 @@ impl DataLoader {
         }
 
         Ok(Self {
-            tokens,
-            current_pos: 0,
+            corpus: Corpus::File {
+                file,
+                path,
+                tokens,
+                window: vec![0u8; (seq_len + 1) * 4],
+            },
             batch_size,
             seq_len,
+            order: Order::Windows,
+        })
+    }
+
+    /// An aligned corpus: one anchor token, then whole `seq_len` windows of a fixed record
+    /// layout (see `cmd::task`). Every sample starts at a multiple of `seq_len`, so a consumer
+    /// that scores fixed offsets inside a window sees the same offsets in every sample, which
+    /// an arbitrary start offset cannot give.
+    pub fn from_binary_file_aligned<P: AsRef<Path>>(
+        path: P,
+        batch_size: usize,
+        seq_len: usize,
+    ) -> io::Result<Self> {
+        Self::aligned(path, batch_size, seq_len, Order::Aligned)
+    }
+
+    /// The same corpus and the same windows, walked in file order and without touching the RNG.
+    /// An evaluation pass uses this: the batches are identical at every step, and consuming
+    /// them cannot shift the training stream that makes two runs with one seed paired.
+    pub fn from_binary_file_aligned_sequential<P: AsRef<Path>>(
+        path: P,
+        batch_size: usize,
+        seq_len: usize,
+    ) -> io::Result<Self> {
+        Self::aligned(path, batch_size, seq_len, Order::AlignedSequential { next: 0 })
+    }
+
+    fn aligned<P: AsRef<Path>>(
+        path: P,
+        batch_size: usize,
+        seq_len: usize,
+        order: Order,
+    ) -> io::Result<Self> {
+        let (file, tokens, path) = open_binary(path, batch_size, seq_len)?;
+
+        // One anchor token, then whole windows. A trailing partial window means the file was
+        // cut, and the last sample would put the scored offsets somewhere else than the rest.
+        let windows = tokens.saturating_sub(1) / seq_len;
+        if windows == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "corpus {} holds {} tokens, not even one window of {} after the anchor token",
+                    path.display(),
+                    tokens,
+                    seq_len
+                ),
+            ));
+        }
+        let expected = 1 + windows * seq_len;
+        if tokens != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "corpus {} holds {} tokens, but {} whole windows of {} after the anchor \
+                     token need {}; the file was cut inside its last window",
+                    path.display(),
+                    tokens,
+                    windows,
+                    seq_len,
+                    expected
+                ),
+            ));
+        }
+
+        Ok(Self {
+            corpus: Corpus::File {
+                file,
+                path,
+                tokens,
+                window: vec![0u8; (seq_len + 1) * 4],
+            },
+            batch_size,
+            seq_len,
+            order,
         })
     }
 
@@ -365,10 +544,10 @@ impl ComputeBlock {
         }
 
         Self {
-            tokens,
-            current_pos: 0,
+            corpus: Corpus::Memory(tokens),
             batch_size,
             seq_len,
+            order: Order::Windows,
         }
     }
 
@@ -376,47 +555,147 @@ impl ComputeBlock {
     /// kernel reads `logits[target * vocab ..]` without a bounds check, so a single
     /// out-of-range id silently corrupts every step that samples it. Reports the first
     /// offender and where it sits; one bad id is enough to stop the run.
+    /// A file-backed corpus is scanned in 1 MiB blocks, so validating a billion ids costs one
+    /// block of memory, not the corpus.
     pub fn validate_tokens(&self, vocab: usize) -> Result<(), String> {
-        for (index, &token) in self.tokens.iter().enumerate() {
-            if token as usize >= vocab {
-                return Err(format!(
-                    "token id {} at corpus index {} is outside the vocabulary of {} tokens; \
-                     the corpus was encoded with a different tokenizer than the one loaded",
-                    token, index, vocab
-                ));
+        match &self.corpus {
+            Corpus::Memory(tokens) => {
+                for (index, &token) in tokens.iter().enumerate() {
+                    if token as usize >= vocab {
+                        return Err(outside_vocabulary(token, index, vocab));
+                    }
+                }
+                Ok(())
+            }
+            Corpus::File { file, path, tokens, .. } => {
+                let mut block = vec![0u8; SCAN_BYTES.min(tokens * 4).max(4)];
+                let mut index = 0usize;
+                let mut remaining = tokens * 4;
+                while remaining > 0 {
+                    let take = SCAN_BYTES.min(remaining);
+                    read_at(file, (index as u64) * 4, &mut block[..take]).map_err(|error| {
+                        format!(
+                            "reading corpus {} at token {index} failed: {error}",
+                            path.display()
+                        )
+                    })?;
+                    for chunk in block[..take].chunks_exact(4) {
+                        let token = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        if token as usize >= vocab {
+                            return Err(outside_vocabulary(token, index, vocab));
+                        }
+                        index += 1;
+                    }
+                    remaining -= take;
+                }
+                Ok(())
             }
         }
-        Ok(())
     }
 
     /// Number of tokens in the corpus, not the number of pending batches.
     pub fn len(&self) -> usize {
-        self.tokens.len()
+        self.corpus.len()
     }
 
-    /// Next training batch: (inputs: [B * S], targets: [B * S])
+    /// Walk the corpus in `size`-id blocks, for callers that need to see all of it once (the
+    /// `dataset` report). A file-backed loader reads one block per item, so the walk costs one
+    /// block of ids instead of a second copy of the corpus. A block that cannot be read ends
+    /// the iteration: a caller that sums the block lengths and compares them with `len()` can
+    /// tell a complete walk from one the file refused to finish.
+    pub fn chunks(&self, size: usize) -> impl Iterator<Item = Vec<u32>> + '_ {
+        let size = size.max(1);
+        let total = self.corpus.len();
+        let mut next = 0usize;
+        std::iter::from_fn(move || {
+            if next >= total {
+                return None;
+            }
+            let count = size.min(total - next);
+            let block = self.corpus.read_range(next, count).ok()?;
+            next += count;
+            Some(block)
+        })
+    }
+
+    /// Windows in an aligned corpus. Construction proved `1 + windows * seq_len == len` with
+    /// `windows >= 1`, so this is never zero for an aligned loader.
+    fn aligned_windows(&self) -> usize {
+        self.corpus.len().saturating_sub(1) / self.seq_len
+    }
+
+    /// Append one sample starting at `start`: the window holds `seq_len + 1` ids, the first
+    /// `seq_len` are the inputs and every id from the second on is the target it predicts.
+    fn push_sample(&mut self, start: usize, inputs: &mut Vec<u32>, targets: &mut Vec<u32>) {
+        match &mut self.corpus {
+            Corpus::Memory(tokens) => {
+                let window = &tokens[start..start + self.seq_len + 1];
+                inputs.extend_from_slice(&window[..self.seq_len]);
+                targets.extend_from_slice(&window[1..]);
+            }
+            Corpus::File { file, path, window, .. } => {
+                // The length was validated at open, so a failed read here means the file was
+                // truncated or the disk failed under a running pass. Filling the sample with
+                // padding would train on garbage without a word, so this stops loudly.
+                if let Err(error) = read_at(file, (start as u64) * 4, window) {
+                    panic!(
+                        "reading corpus {} at token {start} failed: {error}; \
+                         the file changed under the open run",
+                        path.display()
+                    );
+                }
+                for (position, chunk) in window.chunks_exact(4).enumerate() {
+                    let id = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    if position < self.seq_len {
+                        inputs.push(id);
+                    }
+                    if position > 0 {
+                        targets.push(id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Next training batch: (inputs: [B * S], targets: [B * S]).
+    ///
+    /// The draw is the one the in-memory loader made: exactly one `next_below` per sample and
+    /// nothing else consumed from the shared stream, so two runs with the same `--seed` still
+    /// see the same batch order.
     pub fn next_batch(&mut self) -> (Vec<u32>, Vec<u32>) {
         let tokens_per_batch = self.batch_size * self.seq_len;
         let mut inputs = Vec::with_capacity(tokens_per_batch);
         let mut targets = Vec::with_capacity(tokens_per_batch);
 
-        let max_start = self.tokens.len().saturating_sub(self.seq_len + 2);
-        if max_start == 0 {
-            // Fallback: fill with dummy tokens
+        let max_start = self.corpus.len().saturating_sub(self.seq_len + 2);
+        if matches!(self.order, Order::Windows) && max_start == 0 {
+            // Fallback: construction refuses a corpus this short, but a zeroed step beats a
+            // panic if one ever reaches here.
             inputs.resize(tokens_per_batch, 0);
             targets.resize(tokens_per_batch, 0);
             return (inputs, targets);
         }
 
+        let windows = self.aligned_windows();
+        let mut next = match self.order {
+            Order::AlignedSequential { next } => next,
+            _ => 0,
+        };
         for _ in 0..self.batch_size {
-            let start = if max_start > 0 { crate::rng::next_below(max_start) } else { 0 };
-            for s in 0..self.seq_len {
-                inputs.push(self.tokens[start + s]);
-                targets.push(self.tokens[start + s + 1]);
-            }
+            let start = match self.order {
+                Order::Windows => crate::rng::next_below(max_start),
+                Order::Aligned => crate::rng::next_below(windows) * self.seq_len,
+                Order::AlignedSequential { .. } => {
+                    let start = next * self.seq_len;
+                    next = (next + 1) % windows;
+                    start
+                }
+            };
+            self.push_sample(start, &mut inputs, &mut targets);
         }
-
-        self.current_pos = (self.current_pos + tokens_per_batch) % max_start;
+        if let Order::AlignedSequential { .. } = self.order {
+            self.order = Order::AlignedSequential { next };
+        }
 
         (inputs, targets)
     }

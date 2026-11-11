@@ -71,6 +71,15 @@ pub struct TrainingArgs {
     /// Evaluate the held-out batches every N steps (0 disables)
     pub eval_every: usize,
     pub eval_data: Vec<(Vec<u32>, Vec<u32>)>,
+    /// The anti-shortcut split: the region the cheap solution cannot serve. Empty unless a
+    /// task declared one.
+    pub eval_anti_data: Vec<(Vec<u32>, Vec<u32>)>,
+    /// A frozen slice of the training split, so training accuracy can be compared with held-out
+    /// accuracy on the same scale. Empty unless a task asked for accuracy reporting.
+    pub train_probe_data: Vec<(Vec<u32>, Vec<u32>)>,
+    /// Positions of the answer inside a sequence, from the task document. None means no
+    /// accuracy evaluation is configured.
+    pub accuracy_span: Option<(usize, usize)>,
     /// Micro-batches accumulated per optimizer step
     pub accum: usize,
     /// Target GPU duty cycle in percent (100 = no pacing)

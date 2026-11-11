@@ -93,6 +93,9 @@ pub struct DataSection {
     pub train_file: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eval_file: Option<PathBuf>,
+    /// Task document: three splits, byte tokenizer, its own sequence length
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bpe_assets: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -232,6 +235,7 @@ pub fn to_toml_string(resolved: &ResolvedTrain) -> Result<String> {
         data: Some(DataSection {
             train_file: resolved.data.train_file.clone(),
             eval_file: resolved.data.eval_file.clone(),
+            task: resolved.data.task.clone(),
             bpe_assets: resolved.data.bpe_assets.clone(),
             batch_size: Some(resolved.data.batch_size),
             eval_batches: Some(resolved.data.eval_batches),

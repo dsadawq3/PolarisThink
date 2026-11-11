@@ -57,8 +57,10 @@ names the flag to change when it fails.
 
 ### `cmd/`
 
-- `cmd/train.rs` — chooses the tokenizer (BPE assets if present, byte tokenizer otherwise),
-  builds the `DataLoader`, seeds `rng` before anything is drawn, draws the frozen held-out
+- `cmd/train.rs` — picks the reader from the corpus (`.bin` goes through the binary loader, a
+  text file through the tokenizer), then the tokenizer (an explicit `--bpe-assets` wins,
+  auto-discovery applies to text only, byte otherwise), builds the `DataLoader`, seeds `rng`
+  before anything is drawn, draws the frozen held-out
   batches from `--eval-file`, builds `ModelConfig`, applies the `--gemm` / `--max-vram-mb`
   overrides, constructs the model and the `Trainer`, then calls `train_loop`.
 - `cmd/generate.rs` — loads a checkpoint into a fresh model and runs the sampler with the
@@ -121,6 +123,18 @@ The shaders assume a wave of 64 and a head row of at most 16 `vec4`. Anything th
 - `muon.rs` — Nesterov momentum plus a quintic Newton-Schulz iteration composed from the GEMM
   kernels.
 - `checkpoint.rs` — loads the raw little-endian f32 stream into VRAM.
+- `kv.rs` — `KvCache`: one K and one V buffer per block, `[num_heads][capacity][head_dim]`,
+  appended one position at a time and read by the decode attention.
+- `decode.rs` — `Decoder`, the single-token graph `generate --cache` runs. Its bind groups are
+  baked for `m = 1` / `rows = 1` against the model's own weight buffers, because the training
+  graph is baked for `batch_size * seq_len` rows and feeding it one row recomputes everything.
+  Three shaders are its own: RoPE at an explicit position (the batched one takes the position
+  from the row index, always 0 for one row), the KV-cache append, and a cached causal attention
+  that keeps the batched kernel's key order, so a cached token equals the full-context one and
+  `--cache` / `--no-cache` produce the same text. A step is `O(1)` in the context length instead
+  of `O(seq_len)`, but it costs about as many dispatches as one whole-context forward, so it pays
+  off as the context or the model widens, not on a 256-token six-layer model; prefill is one
+  token per step until a batched-prefill graph exists.
 - `tests.rs` — finite-difference gradient check over the whole model. The per-kernel reference
   tests live next to their kernels: `kernels/attention.rs` (CPU match + `attention_bench`),
   `kernels/registry.rs` (both GEMM variants, forward and backward), `nn/muon.rs`
@@ -147,7 +161,19 @@ Owns everything about running, not computing.
 ### Rest
 
 - `data/mod.rs` — `ByteTokenizer`, `BpeTokenizer`, the `Tokenizer` enum and `DataLoader`
-  (`from_file`, `from_file_bpe`, `from_binary_file`, `synthetic_corpus`, `next_batch`).
+  (`from_file`, `from_file_bpe`, `from_binary_file`, `synthetic_corpus`, `next_batch`,
+  `chunks`), plus the aligned pair `from_binary_file_aligned` /
+  `from_binary_file_aligned_sequential` for a corpus of one anchor token and whole windows.
+  Only the text paths keep a token vector: `from_binary_file` keeps the file open and reads
+  one `seq_len + 1` window per sample, so the loader holds O(batch × seq_len) — the returned
+  batch plus one reused window buffer — and the corpus is bounded by the file system, not by
+  RAM. `validate_tokens` scans the same file in 1 MiB blocks and `chunks` walks it a block at
+  a time for `dataset`. The price is one seek and one ~1 KB read per sample: 16 seeks and
+  ~16 KB per optimizer step at batch 16 / seq_len 256, against the 32 KB of inputs and
+  targets the batch then uploads. The aligned constructors put every sample at a multiple of
+  `seq_len` after the anchor token, and the sequential one walks those windows without
+  drawing from `rng`, so an evaluation pass neither shifts nor is shifted by the training
+  stream.
 - `text/` — `BookLexicon` and the sampling functions with the repetition and n-gram rules.
 - `telemetry/mod.rs` — `StepMetrics` and `TelemetryLogger`: console row plus one JSONL line per
   logged step, flushed on every write. The row now also carries `grad_norm` (global L2 norm

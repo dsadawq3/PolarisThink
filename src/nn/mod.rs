@@ -6,7 +6,9 @@ mod tests;
 mod builder;
 mod checkpoint;
 mod config;
+mod decode;
 mod forward;
+mod kv;
 mod model;
 mod muon;
 mod optim;
@@ -14,6 +16,8 @@ mod param;
 mod uniforms;
 
 pub use config::ModelConfig;
+pub use decode::Decoder;
+pub use kv::KvCache;
 pub use model::{OptimConfig, PolarisTransformer};
 pub use param::Parameter;
 pub(crate) use uniforms::{make_bind_group, make_uniform_buf};

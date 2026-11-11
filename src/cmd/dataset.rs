@@ -78,21 +78,40 @@ pub fn run_dataset(args: &DatasetArgs) -> Result<()> {
         bail!("corpus {} does not fit the tokenizer: {problem}", args.file.display());
     }
 
-    let bytes = std::fs::read(&args.file)
-        .with_context(|| format!("reading corpus {}", args.file.display()))?;
-    let tokens: Vec<u32> = bytes
-        .chunks_exact(4)
-        .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-        .collect();
+    let size = std::fs::metadata(&args.file)
+        .with_context(|| format!("reading the size of {}", args.file.display()))?
+        .len() as usize;
 
+    // The corpus is walked in 1 MiB blocks through the loader's own reader: the report needs
+    // the whole file once, and a second in-memory copy of it is exactly what the loader was
+    // changed to avoid.
+    const BLOCK_TOKENS: usize = 1 << 18;
     let mut counts: HashMap<u32, usize> = HashMap::with_capacity(vocab.min(total));
-    for &token in &tokens {
-        *counts.entry(token).or_insert(0) += 1;
+    let mut max_id = 0u32;
+    let mut walked = 0usize;
+    for block in loader.chunks(BLOCK_TOKENS) {
+        walked += block.len();
+        if let Some(highest) = block.iter().copied().max() {
+            max_id = max_id.max(highest);
+        }
+        for &token in &block {
+            *counts.entry(token).or_insert(0) += 1;
+        }
     }
+    // A block that could not be read ends the walk instead of failing the iterator, so a short
+    // total is how a file that changed under the scan shows up here rather than as a report
+    // computed over half a corpus.
+    if walked != total {
+        bail!(
+            "corpus {} changed while it was being read: {} of {} tokens",
+            args.file.display(),
+            walked,
+            total
+        );
+    }
+
     let mut ranking: Vec<(u32, usize)> = counts.into_iter().collect();
     ranking.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-
-    let max_id = tokens.iter().copied().max().unwrap_or(0);
     let used = ranking.len();
     let bpe_note = if args.bpe_assets.is_some() {
         ""
@@ -107,8 +126,8 @@ pub fn run_dataset(args: &DatasetArgs) -> Result<()> {
     println!(
         "  {:<16} {} bytes ({:.2} MiB)",
         "Size".dimmed(),
-        thousands(bytes.len()),
-        bytes.len() as f64 / (1024.0 * 1024.0)
+        thousands(size),
+        size as f64 / (1024.0 * 1024.0)
     );
     println!("  {:<16} {}", "Tokens".dimmed(), thousands(total));
     println!(

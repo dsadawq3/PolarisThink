@@ -1,5 +1,6 @@
 pub mod bench;
 pub mod dataset;
+pub mod task;
 pub mod explain;
 pub mod generate;
 pub mod inspect;

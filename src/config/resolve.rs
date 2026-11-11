@@ -113,6 +113,7 @@ pub fn resolve(raw: &TrainArgs, file: &FileConfig) -> Result<ResolvedTrain> {
             raw.eval_file.clone(),
             data_file.and_then(|s| s.eval_file.clone()),
         ),
+        task: pick_optional(raw.task.clone(), data_file.and_then(|s| s.task.clone())),
         bpe_assets: pick_optional(
             raw.bpe_assets.clone(),
             data_file.and_then(|s| s.bpe_assets.clone()),
