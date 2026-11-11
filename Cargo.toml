@@ -14,3 +14,6 @@ rand = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 chrono = "0.4"
+# declarative run configs (polaris.toml) and Ctrl-C checkpointing
+toml = "0.8"
+ctrlc = "3.4"
