@@ -124,8 +124,9 @@ pub struct TrainArgs {
     pub accum: usize,
 
     /// Keep the GPU busy for this percentage of wall-clock time (100 = no pacing).
-    /// 70-85 keeps an RX 580 cool, quiet and below the thermal throttle point.
-    #[arg(long, default_value_t = 100.0)]
+    /// The default leaves one step in six idle, which is the difference between an RX 580
+    /// at 80 C and one at 68 C at the same loss; pass 100 for raw throughput.
+    #[arg(long, default_value_t = 85.0)]
     pub gpu_duty: f32,
 
     /// Extra fixed sleep after every step, in milliseconds
