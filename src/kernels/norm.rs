@@ -1,0 +1,291 @@
+/// RMSNorm Forward
+pub(crate) const RMSNORM_FORWARD_WGSL: &str = r#"
+struct Uniforms {
+    rows: u32,
+    dim: u32,
+    eps: f32,
+    _pad: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> gamma: array<f32>;
+@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+@group(0) @binding(4) var<storage, read_write> rsqrt_var: array<f32>;
+
+var<workgroup> lds_sum: array<f32, 64>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(local_invocation_id) local_id: vec3<u32>,
+    @builtin(workgroup_id) group_id: vec3<u32>
+) {
+    let row = group_id.x;
+    if (row >= u.rows) {
+        return;
+    }
+
+    let lane = local_id.x;
+    var partial_sum: f32 = 0.0;
+
+    for (var i = lane; i < u.dim; i = i + 64u) {
+        let val = x[row * u.dim + i];
+        partial_sum = partial_sum + val * val;
+    }
+
+    lds_sum[lane] = partial_sum;
+    workgroupBarrier();
+
+    if (lane < 8u) {
+        let base = lane * 8u;
+        var s: f32 = 0.0;
+        for (var j = 0u; j < 8u; j = j + 1u) {
+            s = s + lds_sum[base + j];
+        }
+        lds_sum[lane] = s;
+    }
+    workgroupBarrier();
+
+    let mean_sq = (lds_sum[0] + lds_sum[1] + lds_sum[2] + lds_sum[3] + lds_sum[4] + lds_sum[5] + lds_sum[6] + lds_sum[7]) / f32(u.dim);
+    let inv_rms = 1.0 / sqrt(mean_sq + u.eps);
+
+    if (lane == 0u) {
+        rsqrt_var[row] = inv_rms;
+    }
+
+    for (var i = lane; i < u.dim; i = i + 64u) {
+        let val = x[row * u.dim + i];
+        y[row * u.dim + i] = val * inv_rms * gamma[i];
+    }
+}
+"#;
+
+/// Rows handled by one RMSNorm-backward workgroup (its dgamma partial covers these rows)
+pub const RMSNORM_BWD_ROWS: usize = 32;
+
+/// Number of workgroups each GRAD_SQNORM_WGSL dispatch uses (grid-stride over the tensor)
+pub const SQNORM_GROUPS: u32 = 32;
+
+/// RMSNorm Backward. One workgroup handles RMSNORM_BWD_ROWS rows and writes its dgamma
+/// contribution to dgamma_partial[group]; COLUMN_SUM_WGSL then adds the partials up.
+/// (Accumulating dgamma with float CAS atomics from every row serialized thousands of
+/// retries on the same addresses once gradients were non-zero.) Supports dim <= 1024.
+pub(crate) const RMSNORM_BACKWARD_WGSL: &str = r#"
+struct Uniforms {
+    rows: u32,
+    dim: u32,
+    eps: f32,
+    rows_per_group: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> dy: array<f32>;
+@group(0) @binding(2) var<storage, read> x: array<f32>;
+@group(0) @binding(3) var<storage, read> gamma: array<f32>;
+@group(0) @binding(4) var<storage, read> rsqrt_var: array<f32>;
+@group(0) @binding(5) var<storage, read_write> dx: array<f32>;
+@group(0) @binding(6) var<storage, read_write> dgamma_partial: array<f32>;
+
+var<workgroup> lds: array<f32, 64>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(local_invocation_id) local_id: vec3<u32>,
+    @builtin(workgroup_id) group_id: vec3<u32>
+) {
+    let lane = local_id.x;
+    let row0 = group_id.x * u.rows_per_group;
+    let row_end = min(row0 + u.rows_per_group, u.rows);
+
+    var dg: array<f32, 16>;
+    for (var k = 0u; k < 16u; k = k + 1u) {
+        dg[k] = 0.0;
+    }
+
+    for (var row = row0; row < row_end; row = row + 1u) {
+        let inv_rms = rsqrt_var[row];
+        var s: f32 = 0.0;
+        for (var k = 0u; k < 16u; k = k + 1u) {
+            let i = lane + k * 64u;
+            if (i < u.dim) {
+                let idx = row * u.dim + i;
+                let gv = dy[idx] * x[idx];
+                s = s + gv * gamma[i];
+                dg[k] = dg[k] + gv * inv_rms;
+            }
+        }
+
+        lds[lane] = s;
+        workgroupBarrier();
+        for (var stride = 32u; stride > 0u; stride = stride / 2u) {
+            if (lane < stride) {
+                lds[lane] = lds[lane] + lds[lane + stride];
+            }
+            workgroupBarrier();
+        }
+        let mean_dy_x_gamma = lds[0] / f32(u.dim);
+        workgroupBarrier();
+
+        for (var k = 0u; k < 16u; k = k + 1u) {
+            let i = lane + k * 64u;
+            if (i < u.dim) {
+                let idx = row * u.dim + i;
+                dx[idx] = inv_rms * (dy[idx] * gamma[i] - x[idx] * (inv_rms * inv_rms) * mean_dy_x_gamma);
+            }
+        }
+    }
+
+    for (var k = 0u; k < 16u; k = k + 1u) {
+        let i = lane + k * 64u;
+        if (i < u.dim) {
+            dgamma_partial[group_id.x * u.dim + i] = dg[k];
+        }
+    }
+}
+"#;
+
+/// out[c] = sum over r of input[r, c] (adds up per-workgroup partials, deterministic)
+pub(crate) const COLUMN_SUM_WGSL: &str = r#"
+struct Uniforms {
+    rows: u32,
+    cols: u32,
+    _pad0: u32,
+    _pad1: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> input: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out: array<f32>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let c = gid.x;
+    if (c >= u.cols) {
+        return;
+    }
+    var s: f32 = 0.0;
+    for (var r = 0u; r < u.rows; r = r + 1u) {
+        s = s + input[r * u.cols + c];
+    }
+    out[c] = s;
+}
+"#;
+
+/// QK-Norm forward: RMS-normalizes every Q and K head vector in place inside the fused QKV
+/// buffer (no learnable gain). Runs after RoPE: a rotation keeps the vector norm, so this
+/// equals normalizing before RoPE, and the backward can reuse the normalized values in QKV.
+/// One workgroup per (token, head); requires head_dim <= 64.
+pub(crate) const QK_NORM_FORWARD_WGSL: &str = r#"
+struct Uniforms {
+    batch_seq: u32,
+    num_heads: u32,
+    head_dim: u32,
+    eps: f32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read_write> QKV: array<f32>;
+@group(0) @binding(2) var<storage, read_write> rsqrt_qk: array<f32>;
+
+var<workgroup> lds_q: array<f32, 64>;
+var<workgroup> lds_k: array<f32, 64>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(workgroup_id) group_id: vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>
+) {
+    let lane = local_id.x;
+    let token = group_id.x;
+    let head = group_id.y;
+    let hidden_dim = u.num_heads * u.head_dim;
+    let q_idx = token * 3u * hidden_dim + head * u.head_dim + lane;
+    let k_idx = q_idx + hidden_dim;
+    let in_bounds = lane < u.head_dim;
+
+    let q = select(0.0, QKV[q_idx], in_bounds);
+    let k = select(0.0, QKV[k_idx], in_bounds);
+    lds_q[lane] = q * q;
+    lds_k[lane] = k * k;
+    workgroupBarrier();
+
+    for (var stride = 32u; stride > 0u; stride = stride / 2u) {
+        if (lane < stride) {
+            lds_q[lane] = lds_q[lane] + lds_q[lane + stride];
+            lds_k[lane] = lds_k[lane] + lds_k[lane + stride];
+        }
+        workgroupBarrier();
+    }
+
+    let r_q = 1.0 / sqrt(lds_q[0] / f32(u.head_dim) + u.eps);
+    let r_k = 1.0 / sqrt(lds_k[0] / f32(u.head_dim) + u.eps);
+
+    if (in_bounds) {
+        QKV[q_idx] = q * r_q;
+        QKV[k_idx] = k * r_k;
+    }
+    if (lane == 0u) {
+        let r_base = (token * u.num_heads + head) * 2u;
+        rsqrt_qk[r_base] = r_q;
+        rsqrt_qk[r_base + 1u] = r_k;
+    }
+}
+"#;
+
+/// QK-Norm backward, in place on dQKV: dx = r * (dy - y * mean(dy * y)),
+/// where y is the normalized value still stored in QKV.
+pub(crate) const QK_NORM_BACKWARD_WGSL: &str = r#"
+struct Uniforms {
+    batch_seq: u32,
+    num_heads: u32,
+    head_dim: u32,
+    eps: f32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> QKV: array<f32>;
+@group(0) @binding(2) var<storage, read> rsqrt_qk: array<f32>;
+@group(0) @binding(3) var<storage, read_write> dQKV: array<f32>;
+
+var<workgroup> lds_q: array<f32, 64>;
+var<workgroup> lds_k: array<f32, 64>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(workgroup_id) group_id: vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>
+) {
+    let lane = local_id.x;
+    let token = group_id.x;
+    let head = group_id.y;
+    let hidden_dim = u.num_heads * u.head_dim;
+    let q_idx = token * 3u * hidden_dim + head * u.head_dim + lane;
+    let k_idx = q_idx + hidden_dim;
+    let in_bounds = lane < u.head_dim;
+
+    let yq = select(0.0, QKV[q_idx], in_bounds);
+    let yk = select(0.0, QKV[k_idx], in_bounds);
+    let dyq = select(0.0, dQKV[q_idx], in_bounds);
+    let dyk = select(0.0, dQKV[k_idx], in_bounds);
+    lds_q[lane] = dyq * yq;
+    lds_k[lane] = dyk * yk;
+    workgroupBarrier();
+
+    for (var stride = 32u; stride > 0u; stride = stride / 2u) {
+        if (lane < stride) {
+            lds_q[lane] = lds_q[lane] + lds_q[lane + stride];
+            lds_k[lane] = lds_k[lane] + lds_k[lane + stride];
+        }
+        workgroupBarrier();
+    }
+
+    let mean_q = lds_q[0] / f32(u.head_dim);
+    let mean_k = lds_k[0] / f32(u.head_dim);
+    let r_base = (token * u.num_heads + head) * 2u;
+
+    if (in_bounds) {
+        dQKV[q_idx] = rsqrt_qk[r_base] * (dyq - yq * mean_q);
+        dQKV[k_idx] = rsqrt_qk[r_base + 1u] * (dyk - yk * mean_k);
+    }
+}
+"#;

@@ -1,0 +1,156 @@
+/// Cross-Entropy Loss & Fused Softmax Gradient
+pub(crate) const CROSS_ENTROPY_WGSL: &str = r#"
+struct Uniforms {
+    batch_seq: u32,
+    vocab_size: u32,
+    _pad0: u32,
+    _pad1: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> logits: array<f32>;
+@group(0) @binding(2) var<storage, read> targets: array<u32>;
+@group(0) @binding(3) var<storage, read_write> d_logits: array<f32>;
+@group(0) @binding(4) var<storage, read_write> loss_out: array<atomic<u32>>;
+
+var<workgroup> lds_val: array<f32, 64>;
+
+fn atomic_add_float(val: f32) {
+    var old_u = atomicLoad(&loss_out[0]);
+    loop {
+        let old_f = bitcast<f32>(old_u);
+        let new_f = old_f + val;
+        let new_u = bitcast<u32>(new_f);
+        let res = atomicCompareExchangeWeak(&loss_out[0], old_u, new_u);
+        if (res.exchanged) {
+            break;
+        }
+        old_u = res.old_value;
+    }
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(local_invocation_id) local_id: vec3<u32>,
+    @builtin(workgroup_id) group_id: vec3<u32>
+) {
+    let row = group_id.x;
+    if (row >= u.batch_seq) {
+        return;
+    }
+
+    let lane = local_id.x;
+    let target_idx = targets[row];
+
+    var local_max: f32 = -1e30;
+    for (var i = lane; i < u.vocab_size; i = i + 64u) {
+        local_max = max(local_max, logits[row * u.vocab_size + i]);
+    }
+    lds_val[lane] = local_max;
+    workgroupBarrier();
+
+    if (lane < 8u) {
+        let base = lane * 8u;
+        var m: f32 = -1e30;
+        for (var j = 0u; j < 8u; j = j + 1u) {
+            m = max(m, lds_val[base + j]);
+        }
+        lds_val[lane] = m;
+    }
+    workgroupBarrier();
+
+    let max_val = max(max(max(lds_val[0], lds_val[1]), max(lds_val[2], lds_val[3])), max(max(lds_val[4], lds_val[5]), max(lds_val[6], lds_val[7])));
+
+    var local_sum_exp: f32 = 0.0;
+    for (var i = lane; i < u.vocab_size; i = i + 64u) {
+        local_sum_exp = local_sum_exp + exp(logits[row * u.vocab_size + i] - max_val);
+    }
+    lds_val[lane] = local_sum_exp;
+    workgroupBarrier();
+
+    if (lane < 8u) {
+        let base = lane * 8u;
+        var s: f32 = 0.0;
+        for (var j = 0u; j < 8u; j = j + 1u) {
+            s = s + lds_val[base + j];
+        }
+        lds_val[lane] = s;
+    }
+    workgroupBarrier();
+
+    let sum_exp = lds_val[0] + lds_val[1] + lds_val[2] + lds_val[3] + lds_val[4] + lds_val[5] + lds_val[6] + lds_val[7];
+    let inv_sum_exp = 1.0 / sum_exp;
+
+    if (lane == 0u) {
+        let target_logit = logits[row * u.vocab_size + target_idx];
+        let loss = (log(sum_exp) + max_val) - target_logit;
+        let norm_loss = loss / f32(u.batch_seq);
+        atomic_add_float(norm_loss);
+    }
+
+    let norm_factor = 1.0 / f32(u.batch_seq);
+    for (var i = lane; i < u.vocab_size; i = i + 64u) {
+        let prob = exp(logits[row * u.vocab_size + i] - max_val) * inv_sum_exp;
+        let is_target = select(0.0, 1.0, i == target_idx);
+        d_logits[row * u.vocab_size + i] = (prob - is_target) * norm_factor;
+    }
+}
+"#;
+
+/// Sum of squares of a gradient tensor, accumulated into a single global scalar
+/// (all parameters add into the same scalar, giving the global grad norm squared).
+pub(crate) const GRAD_SQNORM_WGSL: &str = r#"
+struct Uniforms {
+    count_vec4: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> grad: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> sq_sum: array<atomic<u32>>;
+
+var<workgroup> lds: array<f32, 64>;
+
+fn atomic_add_float(val: f32) {
+    var old_u = atomicLoad(&sq_sum[0]);
+    loop {
+        let new_u = bitcast<u32>(bitcast<f32>(old_u) + val);
+        let res = atomicCompareExchangeWeak(&sq_sum[0], old_u, new_u);
+        if (res.exchanged) {
+            break;
+        }
+        old_u = res.old_value;
+    }
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(workgroup_id) group_id: vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>,
+    @builtin(num_workgroups) num_groups: vec3<u32>
+) {
+    // Grid-stride over the tensor with a fixed, small number of workgroups, so only
+    // SQNORM_GROUPS CAS updates per tensor contend on the shared scalar
+    let lane = local_id.x;
+    var s: f32 = 0.0;
+    for (var tid = group_id.x * 64u + lane; tid < u.count_vec4; tid = tid + num_groups.x * 64u) {
+        let g = grad[tid];
+        s = s + dot(g, g);
+    }
+    lds[lane] = s;
+    workgroupBarrier();
+
+    for (var stride = 32u; stride > 0u; stride = stride / 2u) {
+        if (lane < stride) {
+            lds[lane] = lds[lane] + lds[lane + stride];
+        }
+        workgroupBarrier();
+    }
+
+    if (lane == 0u) {
+        atomic_add_float(lds[0]);
+    }
+}
+"#;
