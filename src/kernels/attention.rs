@@ -4,8 +4,30 @@
 //! per query and saves only its log-sum-exp; the backward passes recompute the
 //! probabilities from it. Every kernel uses 64 threads = 64 query (or key) rows,
 //! streams the other side through LDS in tiles of 32 rows, and keeps its own row
-//! vectors in registers as 16 x vec4 (so head_dim must be <= 64 and divisible by 4).
+//! vectors in registers as HD4 x vec4 (so head_dim must be <= 64 and divisible by 4).
 //! Each thread owns its output rows, so there are no atomics and results are deterministic.
+//!
+//! # HD4
+//!
+//! `HD4` is the head width in vec4 units, `head_dim / 4`, and it sizes every register row and
+//! every LDS tile, so it must be a constant of the module. Each shader says
+//! `const HD4: u32 = HD4_LANES;` and `HD4_LANES` is a placeholder: `registry::specialise_attn`
+//! replaces it with the width of the pipeline being compiled. That is not the nicer
+//! `override HD4: u32 = 16u` with a pipeline constant because naga 22 evaluates an array length
+//! as a const-expression only (`front/wgsl/lower/mod.rs`, `array_size`) and its constant
+//! evaluator rejects `Expression::Override` in that position, so an override could bound the
+//! loops but not the arrays, which is exactly the padding this specialisation removes.
+//!
+//! A model whose `head_dim / 4` is below the compiled width simply leaves the tail lanes at
+//! zero, as every kernel did when the width was fixed at 16: the removed terms are
+//! `fma(0, 0, acc)` and add nothing, so the accumulation order of the live lanes does not change
+//! and the result is the same sum it was before (an exact zero is the only value whose sign the
+//! removed `+ 0.0` could have touched, and it never enters a lane that is written out).
+
+/// Placeholder for the compiled head width in the shader templates below. Every attention shader
+/// is passed through `kernels::registry::specialise_attn` before it reaches the device, which
+/// replaces this token with the width of the variant being compiled.
+pub const ATTN_HD4_MARKER: &str = "HD4_LANES";
 
 /// Forward: Out = softmax(Q K^T * scale + causal mask) V, LSE = log-sum-exp per query row
 pub const CAUSAL_ATTN_FORWARD_WGSL: &str = r#"
@@ -25,9 +47,12 @@ struct AttnUniforms {
 @group(0) @binding(2) var<storage, read_write> Out: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> LSE: array<f32>;
 
+// Filled in by `registry::specialise_attn`: the head width in vec4 units (see the module docs).
+const HD4: u32 = HD4_LANES;
+
 const TILE: u32 = 32u;
-var<workgroup> k_tile: array<array<vec4<f32>, 16>, 32>;
-var<workgroup> v_tile: array<array<vec4<f32>, 16>, 32>;
+var<workgroup> k_tile: array<array<vec4<f32>, HD4>, TILE>;
+var<workgroup> v_tile: array<array<vec4<f32>, HD4>, TILE>;
 
 @compute @workgroup_size(64, 1, 1)
 fn main(
@@ -47,9 +72,9 @@ fn main(
     let q_pos = block_start + lane;
     let q_valid = q_pos < u.seq_len;
 
-    var q: array<vec4<f32>, 16>;
-    var acc: array<vec4<f32>, 16>;
-    for (var i = 0u; i < 16u; i = i + 1u) {
+    var q: array<vec4<f32>, HD4>;
+    var acc: array<vec4<f32>, HD4>;
+    for (var i = 0u; i < HD4; i = i + 1u) {
         acc[i] = vec4<f32>(0.0);
         q[i] = vec4<f32>(0.0);
         if (q_valid && i < hd4) {
@@ -63,10 +88,11 @@ fn main(
 
     for (var t0 = 0u; t0 < block_end; t0 = t0 + TILE) {
         workgroupBarrier();
-        for (var r = 0u; r < 8u; r = r + 1u) {
+        // 32 staged rows x HD4 lanes, covered by 64 lanes in HD4 / 2 rounds.
+        for (var r = 0u; r < (TILE * HD4) / 64u; r = r + 1u) {
             let idx = lane + r * 64u;
-            let kk = idx / 16u;
-            let c = idx % 16u;
+            let kk = idx / HD4;
+            let c = idx % HD4;
             let key = t0 + kk;
             var kv = vec4<f32>(0.0);
             var vv = vec4<f32>(0.0);
@@ -87,21 +113,21 @@ fn main(
         }
         for (var jj = 0u; jj < n; jj = jj + 1u) {
             var sv = vec4<f32>(0.0);
-            for (var i = 0u; i < 16u; i = i + 1u) {
+            for (var i = 0u; i < HD4; i = i + 1u) {
                 sv = fma(q[i], k_tile[jj][i], sv);
             }
             let s = sv.x + sv.y + sv.z + sv.w;
             if (s > m) {
                 let corr = exp(m - s);
                 l = l * corr;
-                for (var i = 0u; i < 16u; i = i + 1u) {
+                for (var i = 0u; i < HD4; i = i + 1u) {
                     acc[i] = acc[i] * corr;
                 }
                 m = s;
             }
             let p = exp(s - m);
             l = l + p;
-            for (var i = 0u; i < 16u; i = i + 1u) {
+            for (var i = 0u; i < HD4; i = i + 1u) {
                 acc[i] = fma(vec4<f32>(p), v_tile[jj][i], acc[i]);
             }
         }
@@ -110,7 +136,7 @@ fn main(
     if (q_valid) {
         let inv_l = 1.0 / l;
         let out_base = (row_base + q_pos) * hidden4 + head_idx * hd4;
-        for (var i = 0u; i < 16u; i = i + 1u) {
+        for (var i = 0u; i < HD4; i = i + 1u) {
             if (i < hd4) {
                 Out[out_base + i] = acc[i] * inv_l;
             }
@@ -141,9 +167,12 @@ struct AttnUniforms {
 @group(0) @binding(4) var<storage, read> LSE: array<f32>;
 @group(0) @binding(5) var<storage, read_write> dQKV: array<vec4<f32>>;
 
+// Filled in by `registry::specialise_attn`: the head width in vec4 units (see the module docs).
+const HD4: u32 = HD4_LANES;
+
 const TILE: u32 = 32u;
-var<workgroup> k_tile: array<array<vec4<f32>, 16>, 32>;
-var<workgroup> v_tile: array<array<vec4<f32>, 16>, 32>;
+var<workgroup> k_tile: array<array<vec4<f32>, HD4>, TILE>;
+var<workgroup> v_tile: array<array<vec4<f32>, HD4>, TILE>;
 
 @compute @workgroup_size(64, 1, 1)
 fn main(
@@ -163,11 +192,11 @@ fn main(
     let q_pos = block_start + lane;
     let q_valid = q_pos < u.seq_len;
 
-    var q: array<vec4<f32>, 16>;
-    var dout: array<vec4<f32>, 16>;
-    var dq: array<vec4<f32>, 16>;
+    var q: array<vec4<f32>, HD4>;
+    var dout: array<vec4<f32>, HD4>;
+    var dq: array<vec4<f32>, HD4>;
     var d_acc = vec4<f32>(0.0);
-    for (var i = 0u; i < 16u; i = i + 1u) {
+    for (var i = 0u; i < HD4; i = i + 1u) {
         q[i] = vec4<f32>(0.0);
         dout[i] = vec4<f32>(0.0);
         dq[i] = vec4<f32>(0.0);
@@ -187,10 +216,11 @@ fn main(
     let block_end = min(block_start + 64u, u.seq_len);
     for (var t0 = 0u; t0 < block_end; t0 = t0 + TILE) {
         workgroupBarrier();
-        for (var r = 0u; r < 8u; r = r + 1u) {
+        // 32 staged rows x HD4 lanes, covered by 64 lanes in HD4 / 2 rounds.
+        for (var r = 0u; r < (TILE * HD4) / 64u; r = r + 1u) {
             let idx = lane + r * 64u;
-            let kk = idx / 16u;
-            let c = idx % 16u;
+            let kk = idx / HD4;
+            let c = idx % HD4;
             let key = t0 + kk;
             var kv = vec4<f32>(0.0);
             var vv = vec4<f32>(0.0);
@@ -211,13 +241,13 @@ fn main(
         for (var jj = 0u; jj < n; jj = jj + 1u) {
             var sv = vec4<f32>(0.0);
             var dpv = vec4<f32>(0.0);
-            for (var i = 0u; i < 16u; i = i + 1u) {
+            for (var i = 0u; i < HD4; i = i + 1u) {
                 sv = fma(q[i], k_tile[jj][i], sv);
                 dpv = fma(dout[i], v_tile[jj][i], dpv);
             }
             let p = exp(sv.x + sv.y + sv.z + sv.w - lse);
             let ds = p * (dpv.x + dpv.y + dpv.z + dpv.w - d_row);
-            for (var i = 0u; i < 16u; i = i + 1u) {
+            for (var i = 0u; i < HD4; i = i + 1u) {
                 dq[i] = fma(vec4<f32>(ds), k_tile[jj][i], dq[i]);
             }
         }
@@ -225,7 +255,7 @@ fn main(
 
     if (q_valid) {
         let q_base = (row_base + q_pos) * stride4 + head_idx * hd4;
-        for (var i = 0u; i < 16u; i = i + 1u) {
+        for (var i = 0u; i < HD4; i = i + 1u) {
             if (i < hd4) {
                 dQKV[q_base + i] = dq[i] * u.scale;
             }
@@ -254,9 +284,12 @@ struct AttnUniforms {
 @group(0) @binding(4) var<storage, read> LSE: array<f32>;
 @group(0) @binding(5) var<storage, read_write> dQKV: array<vec4<f32>>;
 
+// Filled in by `registry::specialise_attn`: the head width in vec4 units (see the module docs).
+const HD4: u32 = HD4_LANES;
+
 const TILE: u32 = 32u;
-var<workgroup> q_tile: array<array<vec4<f32>, 16>, 32>;
-var<workgroup> do_tile: array<array<vec4<f32>, 16>, 32>;
+var<workgroup> q_tile: array<array<vec4<f32>, HD4>, TILE>;
+var<workgroup> do_tile: array<array<vec4<f32>, HD4>, TILE>;
 var<workgroup> lse_tile: array<f32, 32>;
 var<workgroup> d_tile: array<f32, 32>;
 
@@ -278,10 +311,10 @@ fn main(
     let k_pos = block_start + lane;
     let k_valid = k_pos < u.seq_len;
 
-    var k: array<vec4<f32>, 16>;
-    var v: array<vec4<f32>, 16>;
-    var dk: array<vec4<f32>, 16>;
-    for (var i = 0u; i < 16u; i = i + 1u) {
+    var k: array<vec4<f32>, HD4>;
+    var v: array<vec4<f32>, HD4>;
+    var dk: array<vec4<f32>, HD4>;
+    for (var i = 0u; i < HD4; i = i + 1u) {
         k[i] = vec4<f32>(0.0);
         v[i] = vec4<f32>(0.0);
         dk[i] = vec4<f32>(0.0);
@@ -295,10 +328,11 @@ fn main(
     // Only queries at or after the first key of this block can see it
     for (var t0 = block_start; t0 < u.seq_len; t0 = t0 + TILE) {
         workgroupBarrier();
-        for (var r = 0u; r < 8u; r = r + 1u) {
+        // 32 staged rows x HD4 lanes, covered by 64 lanes in HD4 / 2 rounds.
+        for (var r = 0u; r < (TILE * HD4) / 64u; r = r + 1u) {
             let idx = lane + r * 64u;
-            let qq = idx / 16u;
-            let c = idx % 16u;
+            let qq = idx / HD4;
+            let c = idx % HD4;
             let query = t0 + qq;
             var qv = vec4<f32>(0.0);
             var dov = vec4<f32>(0.0);
@@ -316,8 +350,10 @@ fn main(
             if (query < u.seq_len) {
                 lse = LSE[head_batch * u.seq_len + query];
                 let o_base = (row_base + query) * hidden4 + head_idx * hd4;
-                for (var i = 0u; i < hd4; i = i + 1u) {
-                    d_acc = fma(dOut[o_base + i], Out[o_base + i], d_acc);
+                for (var i = 0u; i < HD4; i = i + 1u) {
+                    if (i < hd4) {
+                        d_acc = fma(dOut[o_base + i], Out[o_base + i], d_acc);
+                    }
                 }
             }
             lse_tile[lane] = lse;
@@ -334,14 +370,14 @@ fn main(
             for (var ii = start; ii < end; ii = ii + 1u) {
                 var sv = vec4<f32>(0.0);
                 var dpv = vec4<f32>(0.0);
-                for (var i = 0u; i < 16u; i = i + 1u) {
+                for (var i = 0u; i < HD4; i = i + 1u) {
                     sv = fma(q_tile[ii][i], k[i], sv);
                     dpv = fma(do_tile[ii][i], v[i], dpv);
                 }
                 let p = exp(sv.x + sv.y + sv.z + sv.w - lse_tile[ii]);
                 let ds = p * (dpv.x + dpv.y + dpv.z + dpv.w - d_tile[ii]);
                 // q_tile is pre-scaled, so this already includes the softmax scale
-                for (var i = 0u; i < 16u; i = i + 1u) {
+                for (var i = 0u; i < HD4; i = i + 1u) {
                     dk[i] = fma(vec4<f32>(ds), q_tile[ii][i], dk[i]);
                 }
             }
@@ -350,7 +386,7 @@ fn main(
 
     if (k_valid) {
         let k_base = (row_base + k_pos) * stride4 + hidden4 + head_idx * hd4;
-        for (var i = 0u; i < 16u; i = i + 1u) {
+        for (var i = 0u; i < HD4; i = i + 1u) {
             if (i < hd4) {
                 dQKV[k_base + i] = dk[i];
             }
@@ -360,7 +396,8 @@ fn main(
 "#;
 
 /// Backward dV (one thread per key row): dV = sum over queries q >= k of P[q, k] dO[q].
-/// Separate from dK to stay within the register budget (k, v and dk already use 192 VGPRs).
+/// Separate from dK to stay within the register budget (k, v and dk would be three HD4-deep
+/// vec4 arrays, 192 VGPRs at the widest head).
 pub const CAUSAL_ATTN_BACKWARD_DV_WGSL: &str = r#"
 struct AttnUniforms {
     batch_size: u32,
@@ -379,9 +416,12 @@ struct AttnUniforms {
 @group(0) @binding(3) var<storage, read> LSE: array<f32>;
 @group(0) @binding(4) var<storage, read_write> dQKV: array<vec4<f32>>;
 
+// Filled in by `registry::specialise_attn`: the head width in vec4 units (see the module docs).
+const HD4: u32 = HD4_LANES;
+
 const TILE: u32 = 32u;
-var<workgroup> q_tile: array<array<vec4<f32>, 16>, 32>;
-var<workgroup> do_tile: array<array<vec4<f32>, 16>, 32>;
+var<workgroup> q_tile: array<array<vec4<f32>, HD4>, TILE>;
+var<workgroup> do_tile: array<array<vec4<f32>, HD4>, TILE>;
 var<workgroup> lse_tile: array<f32, 32>;
 
 @compute @workgroup_size(64, 1, 1)
@@ -402,9 +442,9 @@ fn main(
     let k_pos = block_start + lane;
     let k_valid = k_pos < u.seq_len;
 
-    var k: array<vec4<f32>, 16>;
-    var dv: array<vec4<f32>, 16>;
-    for (var i = 0u; i < 16u; i = i + 1u) {
+    var k: array<vec4<f32>, HD4>;
+    var dv: array<vec4<f32>, HD4>;
+    for (var i = 0u; i < HD4; i = i + 1u) {
         k[i] = vec4<f32>(0.0);
         dv[i] = vec4<f32>(0.0);
         if (k_valid && i < hd4) {
@@ -414,10 +454,11 @@ fn main(
 
     for (var t0 = block_start; t0 < u.seq_len; t0 = t0 + TILE) {
         workgroupBarrier();
-        for (var r = 0u; r < 8u; r = r + 1u) {
+        // 32 staged rows x HD4 lanes, covered by 64 lanes in HD4 / 2 rounds.
+        for (var r = 0u; r < (TILE * HD4) / 64u; r = r + 1u) {
             let idx = lane + r * 64u;
-            let qq = idx / 16u;
-            let c = idx % 16u;
+            let qq = idx / HD4;
+            let c = idx % HD4;
             let query = t0 + qq;
             var qv = vec4<f32>(0.0);
             var dov = vec4<f32>(0.0);
@@ -446,11 +487,11 @@ fn main(
             let end = min(TILE, u.seq_len - t0);
             for (var ii = start; ii < end; ii = ii + 1u) {
                 var sv = vec4<f32>(0.0);
-                for (var i = 0u; i < 16u; i = i + 1u) {
+                for (var i = 0u; i < HD4; i = i + 1u) {
                     sv = fma(q_tile[ii][i], k[i], sv);
                 }
                 let p = exp(sv.x + sv.y + sv.z + sv.w - lse_tile[ii]);
-                for (var i = 0u; i < 16u; i = i + 1u) {
+                for (var i = 0u; i < HD4; i = i + 1u) {
                     dv[i] = fma(vec4<f32>(p), do_tile[ii][i], dv[i]);
                 }
             }
@@ -459,7 +500,7 @@ fn main(
 
     if (k_valid) {
         let v_base = (row_base + k_pos) * stride4 + 2u * hidden4 + head_idx * hd4;
-        for (var i = 0u; i < 16u; i = i + 1u) {
+        for (var i = 0u; i < HD4; i = i + 1u) {
             if (i < hd4) {
                 dQKV[v_base + i] = dv[i];
             }
@@ -560,9 +601,11 @@ mod tests {
         ctx: GpuBuffer,
         dqkv: GpuBuffer,
         grid: (u32, u32, u32),
+        /// The head width the bind groups were baked for, i.e. the kernel variant to dispatch.
+        hd: usize,
     }
 
-    fn setup(engine: &VulkanEngine, kernels: &KernelRegistry, sh: Shape, qkv: &[f32], dout: &[f32]) -> GpuAttention {
+    fn setup(engine: &VulkanEngine, kernels: &KernelRegistry, sh: Shape, qkv: &[f32], dout: &[f32], layout_from: usize) -> GpuAttention {
         let u = AttnUniforms {
             batch_size: sh.b as u32,
             seq_len: sh.s as u32,
@@ -586,24 +629,28 @@ mod tests {
         let dqkv = engine.create_buffer_init("dqkv", &vec![f32::NAN; sh.b * sh.s * 3 * sh.d()]);
 
         GpuAttention {
-            fwd: bind(engine, &kernels.attn_forward_pipeline, &u_buf, &[&qkv_b, &ctx, &lse]),
-            bwd_q: bind(engine, &kernels.attn_backward_dq_pipeline, &u_buf, &[&dout_b, &qkv_b, &ctx, &lse, &dqkv]),
-            bwd_k: bind(engine, &kernels.attn_backward_dk_pipeline, &u_buf, &[&dout_b, &qkv_b, &ctx, &lse, &dqkv]),
-            bwd_v: bind(engine, &kernels.attn_backward_dv_pipeline, &u_buf, &[&dout_b, &qkv_b, &lse, &dqkv]),
+            // Every variant of a kernel shares one bind group layout object, so a group baked
+            // from another head width's pipeline binds here too; the pipeline, not the group,
+            // is what follows the model's head_dim.
+            fwd: bind(engine, kernels.attn_forward_pipeline_for(layout_from), &u_buf, &[&qkv_b, &ctx, &lse]),
+            bwd_q: bind(engine, kernels.attn_backward_dq_pipeline_for(layout_from), &u_buf, &[&dout_b, &qkv_b, &ctx, &lse, &dqkv]),
+            bwd_k: bind(engine, kernels.attn_backward_dk_pipeline_for(layout_from), &u_buf, &[&dout_b, &qkv_b, &ctx, &lse, &dqkv]),
+            bwd_v: bind(engine, kernels.attn_backward_dv_pipeline_for(layout_from), &u_buf, &[&dout_b, &qkv_b, &lse, &dqkv]),
             ctx,
             dqkv,
             grid: ((sh.s as u32).div_ceil(64), (sh.b * sh.h) as u32, 1),
+            hd: sh.hd,
         }
     }
 
     fn record_forward(kernels: &KernelRegistry, a: &GpuAttention, e: &mut CommandEncoder) {
-        kernels.dispatch_prebaked(e, "attn fwd", &kernels.attn_forward_pipeline, &a.fwd, a.grid);
+        kernels.dispatch_prebaked(e, "attn fwd", kernels.attn_forward_pipeline_for(a.hd), &a.fwd, a.grid);
     }
 
     fn record_backward(kernels: &KernelRegistry, a: &GpuAttention, e: &mut CommandEncoder) {
-        kernels.dispatch_prebaked(e, "attn dq", &kernels.attn_backward_dq_pipeline, &a.bwd_q, a.grid);
-        kernels.dispatch_prebaked(e, "attn dk", &kernels.attn_backward_dk_pipeline, &a.bwd_k, a.grid);
-        kernels.dispatch_prebaked(e, "attn dv", &kernels.attn_backward_dv_pipeline, &a.bwd_v, a.grid);
+        kernels.dispatch_prebaked(e, "attn dq", kernels.attn_backward_dq_pipeline_for(a.hd), &a.bwd_q, a.grid);
+        kernels.dispatch_prebaked(e, "attn dk", kernels.attn_backward_dk_pipeline_for(a.hd), &a.bwd_k, a.grid);
+        kernels.dispatch_prebaked(e, "attn dv", kernels.attn_backward_dv_pipeline_for(a.hd), &a.bwd_v, a.grid);
     }
 
     fn run(engine: &VulkanEngine, kernels: &KernelRegistry, a: &GpuAttention) -> (Vec<f32>, Vec<f32>) {
@@ -631,14 +678,21 @@ mod tests {
         let kernels = KernelRegistry::new(&engine).unwrap();
         let mut rng = rand::thread_rng();
 
-        // odd lengths cover partial tiles; 150 spans three query/key blocks; hd 16 and 64 cover
-        // the padded and full register vectors
-        for sh in [Shape { b: 2, h: 3, s: 37, hd: 16 }, Shape { b: 1, h: 2, s: 150, hd: 64 }] {
+        // Odd lengths cover partial tiles and 150 spans three query/key blocks. The head widths
+        // are both variants and the padding between them: 64 is the widest (HD4 = 16), 32 is the
+        // reference model (HD4 = 8, no padding), 16 and 20 (HD4 = 4 and 5) run on the HD4 = 8
+        // kernel with its tail lanes at zero, 20 also not being a power of two.
+        for sh in [
+            Shape { b: 2, h: 3, s: 37, hd: 16 },
+            Shape { b: 1, h: 2, s: 150, hd: 64 },
+            Shape { b: 2, h: 4, s: 150, hd: 32 },
+            Shape { b: 1, h: 3, s: 37, hd: 20 },
+        ] {
             let qkv: Vec<f32> = (0..sh.b * sh.s * 3 * sh.d()).map(|_| rng.gen_range(-1.0..1.0)).collect();
             let dout: Vec<f32> = (0..sh.b * sh.s * sh.d()).map(|_| rng.gen_range(-1.0..1.0)).collect();
 
             let (ctx_ref, dqkv_ref) = cpu_attention(sh, &qkv, &dout);
-            let a = setup(&engine, &kernels, sh, &qkv, &dout);
+            let a = setup(&engine, &kernels, sh, &qkv, &dout, sh.hd);
             let (ctx, dqkv) = run(&engine, &kernels, &a);
 
             let ctx_err = max_err(&ctx_ref, &ctx);
@@ -650,6 +704,14 @@ mod tests {
                 let (_, again) = run(&engine, &kernels, &a);
                 assert!(again.iter().zip(&dqkv).all(|(x, y)| x.to_bits() == y.to_bits()), "attention backward is not deterministic");
             }
+
+            // The same shape whose bind groups were baked from the other head width's pipeline:
+            // one layout per kernel means this must bind and produce the identical bytes.
+            let other = if sh.hd == 64 { 32 } else { 64 };
+            let b = setup(&engine, &kernels, sh, &qkv, &dout, other);
+            let (ctx_b, dqkv_b) = run(&engine, &kernels, &b);
+            assert!(ctx_b.iter().zip(&ctx).all(|(x, y)| x.to_bits() == y.to_bits()), "S={} hd={}: a bind group of the hd={other} layout changed the forward", sh.s, sh.hd);
+            assert!(dqkv_b.iter().zip(&dqkv).all(|(x, y)| x.to_bits() == y.to_bits()), "S={} hd={}: a bind group of the hd={other} layout changed the backward", sh.s, sh.hd);
         }
     }
 
@@ -663,7 +725,7 @@ mod tests {
         let sh = Shape { b: 32, h: 4, s: 128, hd: 64 };
         let qkv: Vec<f32> = (0..sh.b * sh.s * 3 * sh.d()).map(|_| rng.gen_range(-1.0..1.0)).collect();
         let dout: Vec<f32> = (0..sh.b * sh.s * sh.d()).map(|_| rng.gen_range(-1.0..1.0)).collect();
-        let a = setup(&engine, &kernels, sh, &qkv, &dout);
+        let a = setup(&engine, &kernels, sh, &qkv, &dout, sh.hd);
 
         let time = |f: &dyn Fn(&mut CommandEncoder)| {
             let go = |n: usize| {
@@ -681,9 +743,9 @@ mod tests {
         };
         let f_ms = time(&|e| record_forward(&kernels, &a, e));
         let b_ms = time(&|e| record_backward(&kernels, &a, e));
-        let dq_ms = time(&|e| kernels.dispatch_prebaked(e, "dq", &kernels.attn_backward_dq_pipeline, &a.bwd_q, a.grid));
-        let dk_ms = time(&|e| kernels.dispatch_prebaked(e, "dk", &kernels.attn_backward_dk_pipeline, &a.bwd_k, a.grid));
-        let dv_ms = time(&|e| kernels.dispatch_prebaked(e, "dv", &kernels.attn_backward_dv_pipeline, &a.bwd_v, a.grid));
+        let dq_ms = time(&|e| kernels.dispatch_prebaked(e, "dq", kernels.attn_backward_dq_pipeline_for(a.hd), &a.bwd_q, a.grid));
+        let dk_ms = time(&|e| kernels.dispatch_prebaked(e, "dk", kernels.attn_backward_dk_pipeline_for(a.hd), &a.bwd_k, a.grid));
+        let dv_ms = time(&|e| kernels.dispatch_prebaked(e, "dv", kernels.attn_backward_dv_pipeline_for(a.hd), &a.bwd_v, a.grid));
         println!("ATTN BENCH per layer: forward {f_ms:.2} ms, backward {b_ms:.2} ms (dQ {dq_ms:.2}, dK {dk_ms:.2}, dV {dv_ms:.2})");
     }
 }

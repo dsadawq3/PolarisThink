@@ -42,6 +42,10 @@ pub enum Commands {
 
     /// Report a pre-tokenized corpus: token count, vocabulary fit, most frequent tokens (no GPU)
     Dataset(DatasetArgs),
+
+    /// Explain one training step: its stages in dispatch order, the kernel behind each, and
+    /// the buffers it reads and writes (no GPU)
+    Explain(ExplainArgs),
 }
 
 /// Which GEMM tile the run forces, or the measured per-shape pick.
@@ -68,6 +72,58 @@ impl GemmChoice {
             Self::Auto => None,
             Self::V1 => Some("v1"),
             Self::V3 => Some("v3"),
+        }
+    }
+}
+
+/// What the run prints while it trains.
+///
+/// Only the console is affected: the JSONL metrics file gets one row per logged step whatever
+/// this says, so an experiment can run with the display off and still be compared.
+/// Whether the run checks its own arithmetic before the first optimizer step.
+#[derive(ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PreflightMode {
+    /// Run the six checks and refuse to train if any of them fails
+    #[default]
+    On,
+    /// Skip the checks; for a deliberate fine-tune on a corpus that intentionally looks broken
+    Off,
+}
+
+/// What happens when the per-step guard sees a non-finite or exploding step.
+#[derive(ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DivergenceAction {
+    /// Save an interrupted checkpoint and end the run with an error
+    #[default]
+    Stop,
+    /// Roll back to the last checkpoint older than the failing step and continue at a lower LR
+    Retry,
+    /// Print the warning and keep training
+    Warn,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProgressStyle {
+    /// No per-step console line at all
+    Off,
+    /// One line rewritten in place on every step; falls back to `milestones` when stdout is
+    /// redirected, so a log file never fills with carriage returns
+    Steps,
+    /// One table row per `--log-every` steps, which is the table every earlier run printed
+    #[default]
+    Milestones,
+}
+
+impl ProgressStyle {
+    /// How a redirected `steps` run presents itself. `telemetry` applies the same rule at
+    /// runtime; this is the spelling used in messages.
+    pub fn fallback(self) -> Self {
+        match self {
+            Self::Steps => Self::Milestones,
+            style => style,
         }
     }
 }
@@ -223,6 +279,51 @@ pub struct TrainArgs {
     /// Log telemetry to console every N steps (`[run] log_every`, default 5)
     #[arg(long)]
     pub log_every: Option<usize>,
+
+    /// Console progress: steps rewrites one line per step, milestones prints a row per
+    /// --log-every, off prints none. Falls back to milestones when stdout is redirected
+    /// (`[run] progress`, default milestones)
+    #[arg(long, value_enum, ignore_case = true)]
+    pub progress: Option<ProgressStyle>,
+
+    /// Print one TARGET REACHED milestone when the logged loss drops below this value, then
+    /// keep training (`[run] target_loss`, default: none)
+    #[arg(long, value_name = "LOSS")]
+    pub target_loss: Option<f32>,
+
+    /// Refuse to start when the numerical preflight finds broken weights, loss or data
+    /// (`[run] preflight`, default on)
+    #[arg(long, value_enum, ignore_case = true)]
+    pub preflight: Option<PreflightMode>,
+
+    /// What a diverged step does: stop the run, roll back to the last good checkpoint, or
+    /// only warn (`[run] on_divergence`, default stop)
+    #[arg(long, value_enum, ignore_case = true)]
+    pub on_divergence: Option<DivergenceAction>,
+
+    /// Rollbacks allowed after a divergence; each one restarts from the last good checkpoint
+    /// with the LR scaled by --retry-lr-scale (`[run] retry`, default 0)
+    #[arg(long, value_name = "N")]
+    pub retry: Option<usize>,
+
+    /// LR multiplier applied after each rollback (`[run] retry_lr_scale`, default 0.5)
+    #[arg(long, value_name = "FACTOR")]
+    pub retry_lr_scale: Option<f32>,
+
+    /// Gradient-norm ceiling that counts as a violation, 0 disables it
+    /// (`[run] grad_norm_limit`, default 0)
+    #[arg(long, value_name = "NORM")]
+    pub grad_norm_limit: Option<f32>,
+
+    /// A loss above this multiple of its running average counts as a spike
+    /// (`[run] spike_factor`, default 4)
+    #[arg(long, value_name = "FACTOR")]
+    pub spike_factor: Option<f32>,
+
+    /// Consecutive violations before a step is treated as diverged
+    /// (`[run] patience`, default 3)
+    #[arg(long, value_name = "N")]
+    pub patience: Option<usize>,
 
     /// Save model checkpoint every N steps (`[run] save_every`, default 25)
     #[arg(long)]
@@ -430,4 +531,31 @@ pub struct DatasetArgs {
     /// Number of most frequent tokens to decode
     #[arg(long, value_name = "N", default_value_t = 20)]
     pub top: usize,
+}
+
+#[derive(Parser, Debug)]
+pub struct ExplainArgs {
+    /// Which part of the step to print (default: all)
+    #[arg(long, value_enum, ignore_case = true)]
+    pub stage: Option<ExplainStage>,
+
+    /// Print one kernel family only: gemm, attention, norm, rope, swiglu, embed, mix, loss, optim
+    #[arg(long, value_name = "FAMILY")]
+    pub kernel: Option<String>,
+
+    /// Print the last measured per-kernel split from PERF.md next to the stages
+    #[arg(long)]
+    pub cost: bool,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExplainStage {
+    /// Embedding, attention, MLP and the cross-entropy: everything before the backward
+    Forward,
+    /// The same graph in reverse plus the gradient reduction
+    Backward,
+    /// Global gradient norm, AdamW and the Muon update
+    Optimizer,
+    /// Forward, backward and optimizer in dispatch order
+    All,
 }

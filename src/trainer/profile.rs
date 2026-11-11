@@ -67,7 +67,7 @@ impl<'a> Trainer<'a> {
             let seq = self.model.config.seq_len as u32;
             for l in 0..self.model.config.num_layers {
                 let bg = &self.model.layer_bind_groups[l];
-                self.kernels.dispatch_prebaked(&mut enc_attn, "Attn", &self.kernels.attn_forward_pipeline, &bg.attn_fwd, (seq.div_ceil(64), (self.model.batch_size * self.model.config.num_heads) as u32, 1));
+                self.kernels.dispatch_prebaked(&mut enc_attn, "Attn", self.kernels.attn_forward_pipeline_for(self.model.config.head_dim), &bg.attn_fwd, (seq.div_ceil(64), (self.model.batch_size * self.model.config.num_heads) as u32, 1));
             }
             self.engine.queue.submit(std::iter::once(enc_attn.finish()));
             self.engine.device.poll(wgpu::Maintain::Wait);

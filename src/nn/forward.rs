@@ -93,6 +93,7 @@ impl PolarisTransformer {
         let vocab = self.config.vocab_size as u32;
         let seq = self.config.seq_len as u32;
         let heads = self.config.num_heads as u32;
+        let head_d = self.config.head_dim;
 
         // The optimizer-step prologue: gradients and every accumulator that sums across the
         // micro-batches of this group go to zero once, before the first of them runs.
@@ -192,9 +193,9 @@ impl PolarisTransformer {
 
             // Flash attention backward: dQ per query row, dK and dV per key row
             let attn_grid = (seq.div_ceil(64), (self.batch_size * self.config.num_heads) as u32, 1);
-            kernels.dispatch_prebaked(encoder, "Attention Backward dQ", &kernels.attn_backward_dq_pipeline, &bg.attn_bwd_q, attn_grid);
-            kernels.dispatch_prebaked(encoder, "Attention Backward dK", &kernels.attn_backward_dk_pipeline, &bg.attn_bwd_k, attn_grid);
-            kernels.dispatch_prebaked(encoder, "Attention Backward dV", &kernels.attn_backward_dv_pipeline, &bg.attn_bwd_v, attn_grid);
+            kernels.dispatch_prebaked(encoder, "Attention Backward dQ", kernels.attn_backward_dq_pipeline_for(head_d), &bg.attn_bwd_q, attn_grid);
+            kernels.dispatch_prebaked(encoder, "Attention Backward dK", kernels.attn_backward_dk_pipeline_for(head_d), &bg.attn_bwd_k, attn_grid);
+            kernels.dispatch_prebaked(encoder, "Attention Backward dV", kernels.attn_backward_dv_pipeline_for(head_d), &bg.attn_bwd_v, attn_grid);
 
             // QK-Norm backward in-place on d_qkv (undo the norm before undoing RoPE)
             if self.config.qk_norm {
@@ -387,7 +388,7 @@ impl PolarisTransformer {
             kernels.dispatch_prebaked(
                 encoder,
                 "Causal Attention Forward",
-                &kernels.attn_forward_pipeline,
+                kernels.attn_forward_pipeline_for(self.config.head_dim),
                 &bg.attn_fwd,
                 (seq.div_ceil(64), (self.batch_size * self.config.num_heads) as u32, 1),
             );

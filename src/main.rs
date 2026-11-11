@@ -8,6 +8,7 @@ mod kernels;
 mod nn;
 mod rng;
 mod runtime;
+mod supervisor;
 mod telemetry;
 mod text;
 mod trainer;
@@ -17,8 +18,8 @@ use anyhow::Result;
 use clap::Parser;
 use cli::{Commands, PolarisCli};
 use cmd::{
-    prepare_training, run_benchmark, run_dataset, run_generation, run_inspect, run_tokenize,
-    run_training,
+    prepare_training, run_benchmark, run_dataset, run_explain, run_generation, run_inspect,
+    run_tokenize, run_training,
 };
 use kernels::KernelRegistry;
 use telemetry::TelemetryLogger;
@@ -49,6 +50,12 @@ async fn async_main() -> Result<()> {
             println!("  • Workgroup Invocations  : 1024 max per block");
             println!("  • Wavefront Lockstep     : 64 threads (AMD GCN4)");
             println!("  • Local Data Share (LDS) : 64 KB per Compute Unit (Total: {} KB)", engine.info.compute_units * 64);
+            // The dtype question is decided here, not in the kernels: a device that does not
+            // expose SHADER_F16 cannot run an f16 arithmetic pipeline at all, and bf16 is not a
+            // wgpu feature in this version.
+            let features = engine.adapter.features();
+            println!("  • Shader f16 (fp16 ALU)  : {}", if features.contains(wgpu::Features::SHADER_F16) { "yes" } else { "no" });
+            println!("  • Timestamp queries      : {}", if features.contains(wgpu::Features::TIMESTAMP_QUERY) { "yes" } else { "no" });
             println!();
         }
 
@@ -77,6 +84,10 @@ async fn async_main() -> Result<()> {
         Commands::Tokenize(tokenize_args) => run_tokenize(&tokenize_args)?,
 
         Commands::Dataset(dataset_args) => run_dataset(&dataset_args)?,
+
+        // Reads nothing but its own table and PERF.md: a machine without a Vulkan driver must
+        // be able to ask what a step is made of.
+        Commands::Explain(explain_args) => run_explain(&explain_args)?,
     }
 
     Ok(())

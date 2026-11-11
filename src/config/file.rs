@@ -9,6 +9,7 @@
 //! `--print-config` shows exactly what the flags added up to.
 
 use crate::cli::GemmChoice;
+use crate::cli::{DivergenceAction, PreflightMode, ProgressStyle};
 use crate::config::resolve::ResolvedTrain;
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
@@ -126,6 +127,27 @@ pub struct RunSection {
     /// Checkpoint file, or a directory whose newest step wins
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume: Option<PathBuf>,
+    /// off | steps | milestones
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ProgressStyle>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_loss: Option<f32>,
+    /// on | off
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preflight: Option<PreflightMode>,
+    /// stop | retry | warn
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_divergence: Option<DivergenceAction>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_lr_scale: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grad_norm_limit: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spike_factor: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub patience: Option<usize>,
 }
 
 #[derive(Debug, Default, Clone, serde::Deserialize, serde::Serialize)]
@@ -226,6 +248,15 @@ pub fn to_toml_string(resolved: &ResolvedTrain) -> Result<String> {
             metrics_file: Some(resolved.run.metrics_file.clone()),
             checkpoint_dir: Some(resolved.run.checkpoint_dir.clone()),
             resume: resolved.run.resume.clone(),
+            progress: Some(resolved.run.progress),
+            target_loss: resolved.run.target_loss,
+            preflight: Some(resolved.run.preflight),
+            on_divergence: Some(resolved.run.on_divergence),
+            retry: Some(resolved.run.retry),
+            retry_lr_scale: Some(resolved.run.retry_lr_scale),
+            grad_norm_limit: Some(resolved.run.grad_norm_limit),
+            spike_factor: Some(resolved.run.spike_factor),
+            patience: Some(resolved.run.patience),
         }),
         runtime: Some(RuntimeSection {
             gpu_duty: Some(resolved.runtime.gpu_duty),

@@ -11,7 +11,8 @@ and which invariants will bite if ignored.
 main.rs            clap parse, lazy device + kernel registry per command, dispatch to cmd::*
   cli/mod.rs       every flag (all optional where a config file may supply it)
   config/          typed specs, polaris.toml file and the CLI > file > default resolver
-  cmd/             one function per subcommand: train, generate, bench, inspect, tokenize, dataset
+  cmd/             one function per subcommand: train, generate, bench, inspect, tokenize,
+                   dataset, explain
     train.rs       resolve config, data + tokenizer + eval batches + model build -> Trainer
   trainer/         the loop around the model (schedule, eval, checkpoints, resume, pacing)
   nn/              the model: buffers, bind groups, dispatch graph, backward, optimizers
@@ -29,11 +30,15 @@ main.rs            clap parse, lazy device + kernel registry per command, dispat
 ### `cli/mod.rs`
 
 The clap structs: `TrainArgs`, `GenerateArgs`, `BenchArgs`, `InspectArgs`, `TokenizeArgs`,
-`DatasetArgs` and the `Commands` enum. Every `TrainArgs` field that a config file may supply is
-`Option<T>`: the value is resolved in `config/resolve.rs`, not by clap, so the same knob can come
-from a flag, a `polaris.toml` file or the built-in default. A new training knob is added here
-first, then to the matching `config` spec, then threaded through `cmd/train.rs` into
+`DatasetArgs`, `ExplainArgs` and the `Commands` enum. Every `TrainArgs` field that a config file
+may supply is `Option<T>`: the value is resolved in `config/resolve.rs`, not by clap, so the same
+knob can come from a flag, a `polaris.toml` file or the built-in default. A new training knob is
+added here first, then to the matching `config` spec, then threaded through `cmd/train.rs` into
 `TrainingArgs`.
+
+Presentation knobs live in `[run]` with the rest of the bookkeeping: `--progress`
+(`off|steps|milestones`, `ProgressStyle`) chooses what the console shows and `--target-loss`
+prints one milestone when a logged loss drops below it, without stopping the run.
 
 ### `config/`
 
@@ -65,9 +70,13 @@ names the flag to change when it fails.
   statistics, optimizer-state health, and `--diff` against another checkpoint. Runs without a GPU.
 - `cmd/tokenize.rs` — text to a pre-tokenized `.bin`, with the same tokenizer the trainer uses.
 - `cmd/dataset.rs` — what a `.bin` corpus contains and whether the vocabulary can index it.
+- `cmd/explain.rs` — one training step as an ordered list of passes: the profiler label, the
+  shader, the buffers read and written, one sentence of math per pass, and optionally the last
+  measured per-kernel split parsed out of `PERF.md`. `--stage` and `--kernel` filter it. The
+  table mirrors `nn/forward.rs` and `nn/optim.rs`; `explain --cost` never invents a number.
 
-The last three never open a device: `main.rs` builds the engine inside each command arm that
-needs one.
+`cmd/inspect.rs`, `cmd/tokenize.rs`, `cmd/dataset.rs` and `cmd/explain.rs` never open a device:
+`main.rs` builds the engine inside each command arm that needs one.
 
 ### `kernels/`
 
@@ -141,7 +150,11 @@ Owns everything about running, not computing.
   (`from_file`, `from_file_bpe`, `from_binary_file`, `synthetic_corpus`, `next_batch`).
 - `text/` — `BookLexicon` and the sampling functions with the repetition and n-gram rules.
 - `telemetry/mod.rs` — `StepMetrics` and `TelemetryLogger`: console row plus one JSONL line per
-  logged step, flushed on every write.
+  logged step, flushed on every write. The row now also carries `grad_norm` (global L2 norm
+  **before** clipping), `tokens_seen` (cumulative, resume-aware) and `loss_delta` (against the
+  previous row); `schema` is 2. The logger also owns the `--progress` display: `milestones`
+  prints the table, `steps` rewrites one line per step and falls back to `milestones` when
+  stdout is not a terminal, `off` prints nothing per step.
 - `vulkan/` — `VulkanEngine`: instance, adapter, device, queue, buffer allocation with VRAM
   accounting, upload, blocking readback, and `PolarisDeviceInfo`.
 - `runtime.rs` — `Throttle` (duty cycle, fixed delay, periodic cooldown, slow-step watchdog),
@@ -166,8 +179,10 @@ Owns everything about running, not computing.
 6. Optimizer: gradient squared norm over every parameter in one pass, then AdamW (and Muon for
    the hidden matrices) in one pass.
 7. `queue.submit`, `device.poll(Wait)` every `SINK_EVERY_STEPS` (8) steps to bound host commit,
-   telemetry readback only on logged steps, held-out eval every `--eval-every`, and
-   `throttle.pace(step)` at the end when pacing is on.
+   telemetry readback only on logged steps (the loss scalar and the four-byte `grad_sq`, which
+   is the pre-clip global gradient norm), held-out eval every `--eval-every`, and
+   `throttle.pace(step)` at the end when pacing is on. The `--progress` line is printed after
+   that sleep, so its duty column is what the step actually cost in wall clock.
 
 ## Checkpoints
 
@@ -205,7 +220,10 @@ checkpoint byte layout is frozen: only append a new tensor at the tail, after `a
 its absence on load mean "identity/default".
 
 **A telemetry field.** `StepMetrics` and `log_step` in `telemetry/mod.rs`. Append only: never
-rename or remove a field, `experiments/report.py` and `ab_report.py` parse the same file.
+rename or remove a field, `experiments/report.py` and `ab_report.py` parse the same file, and a
+new key bumps `SCHEMA_VERSION`. A field that needs a device read is read on logged steps only —
+`grad_norm` comes from the `grad_sq` scalar the optimizer already reduced, so it costs one
+four-byte copy every `--log-every` steps and nothing in between.
 
 **A new experiment.** `experiments/<name>.sh` sets `PRESET`, `EXTRA_FLAGS`, optionally
 `PRESET_STEPS` / `PRESET_EVAL_EVERY`, and sources `experiments/run.sh`. Everything it turns on
@@ -241,4 +259,5 @@ verdict.
 3. `trainer/train_loop.rs` — the step, in order.
 4. `nn/forward.rs` — the graph the step dispatches.
 5. `nn/builder.rs` — where every buffer and binding in that graph comes from.
-6. `experiments/run.sh` + `README.md` — how to compare two ideas without fooling yourself.
+6. `docs/KERNELS.md` — what each shader computes, the layout it assumes, and how to read a run.
+7. `experiments/run.sh` + `README.md` — how to compare two ideas without fooling yourself.

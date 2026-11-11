@@ -340,7 +340,7 @@ fn prebake_layer(
     });
     let attn_fwd = make_bind_group(
         dev,
-        &kernels.attn_forward_pipeline.get_bind_group_layout(0),
+        &kernels.attn_forward_pipeline_for(head_d).get_bind_group_layout(0),
         "attn_fwd_bg",
         &[&u_attn_fwd, &acts.qkv.buffer, &acts.attn_context.buffer, &acts.attn_lse.buffer],
     );
@@ -509,19 +509,19 @@ fn prebake_layer(
     });
     let attn_bwd_q = make_bind_group(
         dev,
-        &kernels.attn_backward_dq_pipeline.get_bind_group_layout(0),
+        &kernels.attn_backward_dq_pipeline_for(head_d).get_bind_group_layout(0),
         "attn_bwd_q_bg",
         &[&u_attn_bwd, &acts.d_attn_context.buffer, &acts.qkv.buffer, &acts.attn_context.buffer, &acts.attn_lse.buffer, &acts.d_qkv.buffer],
     );
     let attn_bwd_k = make_bind_group(
         dev,
-        &kernels.attn_backward_dk_pipeline.get_bind_group_layout(0),
+        &kernels.attn_backward_dk_pipeline_for(head_d).get_bind_group_layout(0),
         "attn_bwd_k_bg",
         &[&u_attn_bwd, &acts.d_attn_context.buffer, &acts.qkv.buffer, &acts.attn_context.buffer, &acts.attn_lse.buffer, &acts.d_qkv.buffer],
     );
     let attn_bwd_v = make_bind_group(
         dev,
-        &kernels.attn_backward_dv_pipeline.get_bind_group_layout(0),
+        &kernels.attn_backward_dv_pipeline_for(head_d).get_bind_group_layout(0),
         "attn_bwd_v_bg",
         &[&u_attn_bwd, &acts.d_attn_context.buffer, &acts.qkv.buffer, &acts.attn_lse.buffer, &acts.d_qkv.buffer],
     );

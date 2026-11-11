@@ -7,62 +7,46 @@ Read this before your first edit.
 
 A single-binary Rust trainer for small LLMs on an AMD RX 580 through Vulkan compute
 (`wgpu`). Forward, backward, AdamW, Muon and checkpoints all run on the GPU. Commands:
-`train`, `generate`, `bench`, `info`. The monoliths were already split into modules; do not
-merge them back.
+`train`, `generate`, `bench`, `info`, `inspect`, `tokenize`, `dataset`. The monoliths were
+split into modules; do not merge them back.
 
 ## Hard rules
 
-1. **Only edit files inside your write domain.** Two other agents are editing right now.
-2. **`cargo check --message-format short` is the only verification you run.** No `cargo test`,
-   no training runs, no benchmarks, no A/B experiments — the operator owns the GPU and has
-   asked for code work only. Errors whose path is outside your domain are expected: ignore
-   them, do not fix them.
+1. **Only edit files inside your write domain.** Another agent is editing right now.
+2. **`cargo check --message-format short` is your verification.** No `cargo test`, no training
+   runs, no A/B experiments, no benchmarks, except the single exception written in your task
+   (agent M only). Errors in files outside your domain are expected: ignore them.
 3. **No placeholders.** No `TODO`, `unimplemented!()`, dead branches, commented-out code.
 4. **Match the code.** Comments explain *why*, in the same voice and density. No emoji in code
-   or comments, no AI attribution, no first-person pronouns.
-5. **Do not change**: model arithmetic, the checkpoint weights layout (listed below), the
-   JSONL metrics keys, or the meaning of an existing CLI flag. Everything else is fair game.
-6. Do not touch `Cargo.toml` (dependencies are already in place: `toml`, `ctrlc`, `serde`,
-   `serde_json`, `anyhow`, `clap`), `.rhamz/`, or `experiments/`.
+   or comments, no AI attribution.
+5. **Do not change** model arithmetic, the checkpoint byte layout, existing JSONL metric keys, or
+   the meaning of an existing CLI flag.
+6. Do not touch `Cargo.toml`, `.rhamz/`, `experiments/`, or `polaris.toml.example`.
 
-## Wave-2 interfaces (agreed up front, do not rename)
+## Interfaces (current, do not rename)
 
 ```rust
-// src/config/** (agent G)
-struct FileConfig { model: Option<ModelSection>, optim: Option<OptimSection>,
-                    data: Option<DataSection>, run: Option<RunSection>,
-                    runtime: Option<RuntimeSection> }          // all serde, deny_unknown_fields
-struct ResolvedTrain { model: ModelSpec, optim: OptimSpec, data: DataSpec,
-                       run: RunSpec, runtime: RuntimeSpec }
-fn resolve(raw: &cli::TrainArgs, file: &FileConfig) -> anyhow::Result<ResolvedTrain>  // CLI > file > default
-// train --config <path>   --print-config   --emit-config <path>
-// new commands: inspect <checkpoint>, tokenize --input <text> --output <bin> [--bpe-assets <j>],
-//               dataset --file <bin> [--bpe-assets <j>]      (all three work without a GPU)
+// config: polaris.toml, precedence flag > file > default
+struct ResolvedTrain { model: ModelSpec, optim: OptimSpec, data: DataSpec, run: RunSpec, runtime: RuntimeSpec }
+// train --config <path> --print-config --emit-config <path> --resume <path>
+// inspect <ckpt> [--diff <ckpt>] [--fast] [--config <toml>] [--json] [--top N]
+// tokenize --input <text> --output <bin> [--bpe-assets <j>] [--byte]
+// dataset --file <bin> [--bpe-assets <j>] [--top N]
 
-// checkpoint (agent H)
-//   weights:  polaris_model_step_<N>.bin          byte layout unchanged
-//   moments:  polaris_model_step_<N>.opt.bin      raw f32 arrays, order = save order below
-//   metadata: polaris_model_step_<N>.json         format_version: 2, has_optimizer_state, tokens_seen
-// TrainingArgs gains: resume: Option<PathBuf>      (file or directory: newest step wins)
-// Trainer starts at manifest.step + 1 when resuming and restores AdamW m/v and Muon momentum.
+// checkpoint v2: polaris_model_step_<N>.{bin,opt.bin,json}; weights layout frozen;
+// trainer/checkpoint_format.rs owns the stream order (WeightLayout, TensorSlot).
 
-// runtime (agent H)
-fn install_interrupt_handler() -> Arc<AtomicBool>   // Ctrl-C sets it, the loop checkpoints and exits cleanly
+// trainer: TrainingArgs { ..., resume: Option<PathBuf> }, Trainer { engine, kernels, model,
+// dataloader, telemetry, args, critic, tokenizer, throttle, last_loss, interrupt, tokens_seen }
+// telemetry: StepMetrics (append-only) + TelemetryLogger::log_step(step, total, loss, lr, vram, paused)
 ```
-
-Checkpoint weights order (frozen): `embed`, then per layer
-`attn_norm, w_qkv, w_o, mlp_norm, w_gate_up, w_down`, then `final_norm`, `lm_head`, `alpha`.
-
-`KernelRegistry` public fields are used directly by `src/nn`, so registry internals may be
-refactored but the fields and the `dispatch_*` helpers stay as they are.
 
 ## Write domains
 
 | Agent | Files |
 |---|---|
-| G — CLI, config, commands | `src/cli/**`, `src/config/**` (new), `src/cmd/**`, `src/main.rs` |
-| H — checkpoints, resume, Ctrl-C | `src/trainer/**` (all files), `src/nn/checkpoint.rs`, `src/nn/param.rs`, `src/nn/muon.rs`, `src/runtime.rs` |
-| K — readability of the core | `src/kernels/registry.rs`, `src/kernels/{gemm,norm,loss,optim,mix,embed,rope,swiglu}.rs` (docs only), `src/nn/{builder,forward,uniforms,config}.rs`, `src/telemetry/mod.rs` |
+| L — observability, explain, docs | `src/telemetry/mod.rs`, `src/trainer/train_loop.rs`, `src/trainer/mod.rs`, `src/cli/mod.rs`, `src/cmd/explain.rs` (new), `src/cmd/mod.rs`, `src/main.rs`, `docs/**` |
+| M — kernel subtypes | `src/kernels/attention.rs`, `src/kernels/registry.rs`, `src/nn/{builder,forward}.rs`, `src/trainer/profile.rs`, `PERF.md` |
 
 ## Report format
 

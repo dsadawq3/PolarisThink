@@ -4,7 +4,9 @@
 use anyhow::Result;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+use crate::cli::{DivergenceAction, PreflightMode, ProgressStyle};
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct RunSpec {
     pub steps: usize,
     pub log_every: usize,
@@ -17,6 +19,24 @@ pub struct RunSpec {
     pub checkpoint_dir: PathBuf,
     /// Resume from this checkpoint file, or from the newest one in this directory
     pub resume: Option<PathBuf>,
+    /// What the run prints while it trains; the metrics file is not affected
+    pub progress: ProgressStyle,
+    /// Stop-watch value: a logged loss below it prints one milestone and training continues
+    pub target_loss: Option<f32>,
+    /// Check the weights, the loss and the probe data before the first optimizer step
+    pub preflight: PreflightMode,
+    /// What a diverged step does
+    pub on_divergence: DivergenceAction,
+    /// Rollbacks allowed after a divergence
+    pub retry: usize,
+    /// LR multiplier applied after each rollback
+    pub retry_lr_scale: f32,
+    /// Gradient-norm ceiling that counts as a violation, 0 disables it
+    pub grad_norm_limit: f32,
+    /// Loss above this multiple of its running average counts as a spike
+    pub spike_factor: f32,
+    /// Consecutive violations before a step is treated as diverged
+    pub patience: usize,
 }
 
 impl Default for RunSpec {
@@ -31,6 +51,15 @@ impl Default for RunSpec {
             metrics_file: PathBuf::from("training_metrics.jsonl"),
             checkpoint_dir: PathBuf::from("checkpoints"),
             resume: None,
+            progress: ProgressStyle::Milestones,
+            target_loss: None,
+            preflight: PreflightMode::On,
+            on_divergence: DivergenceAction::Stop,
+            retry: 0,
+            retry_lr_scale: 0.5,
+            grad_norm_limit: 0.0,
+            spike_factor: 4.0,
+            patience: 3,
         }
     }
 }
@@ -56,6 +85,29 @@ impl RunSpec {
             "--probe-every must be at least 1 (got {}): it is used as a step modulo",
             self.probe_every
         );
+        // A cross-entropy below zero is impossible, so a target there would fire on the first
+        // logged step and say nothing.
+        anyhow::ensure!(
+            self.retry_lr_scale > 0.0 && self.retry_lr_scale <= 1.0,
+            "retry_lr_scale must be in (0, 1]: a rollback has to lower the learning rate, and 1.0 \
+             would repeat the step that just failed"
+        );
+        anyhow::ensure!(
+            self.spike_factor >= 1.0,
+            "spike_factor must be at least 1: a spike cannot be smaller than the running average"
+        );
+        anyhow::ensure!(
+            self.grad_norm_limit >= 0.0,
+            "grad_norm_limit cannot be negative (0 disables the check)"
+        );
+        anyhow::ensure!(self.patience >= 1, "patience must be at least 1 step");
+        if let Some(target) = self.target_loss {
+            anyhow::ensure!(
+                target > 0.0,
+                "--target-loss must be positive (got {}): cross-entropy is a positive number of nats",
+                target
+            );
+        }
         Ok(())
     }
 }

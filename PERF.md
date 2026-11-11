@@ -152,7 +152,7 @@ fixed by choosing a kernel; attention is the part that needs a different kernel.
 
 ### Attention (the 47.5%)
 
-`measured`: dK is the slowest kernel in the step at 3.585 ms per dispatch, dQ 2.640, dV 2.437,
+`measured`: dK was the slowest kernel in the step at 3.585 ms per dispatch, dQ 2.640, dV 2.437,
 forward 1.782. Per layer and head, one (query, key) pair below the diagonal does 3 x 16 vec4
 FMA in dK (score, dP, dK accumulation) with `head_dim = 32`, i.e. `head_dim / 4 = 8` useful vec4
 lanes out of the 16 the shader always runs.
@@ -164,13 +164,12 @@ spends roughly 18x its issue-bound time waiting: 64 threads per workgroup is one
 kernels hold three 16-deep `vec4` arrays (`q`, `dout`, `dq` = 192 VGPRs) before anything else,
 and with that register footprint there is at most one wave per SIMD to hide LDS latency and
 `exp`. The kernels are latency-bound, not ALU-bound, which is why the bank-conflict fix in
-section 5 changed nothing.
+section 6 changed nothing.
 
-The obvious 2x for attention is to compile the inner loops for the head width in use (8 instead
-of 16 at `head_dim = 32`), which halves both the FMA count and the register footprint. That
-needs a shader variant per `head_dim`, and therefore a pipeline chosen at model-build time:
-`nn/builder.rs` and `nn/forward.rs` bind `kernels.attn_*_pipeline` directly, so the selection
-point does not exist yet. Left alone here rather than guessed at.
+The 2x that structure promised, compiling the inner loops for the head width in use (8 instead
+of 16 at `head_dim = 32`), is section 5. It paid 2.3x to 4.4x per pass, not 2x, and the extra is
+the register half of the same change: halving the row also halves what a wave holds, which is the
+part the 18x waiting time above was made of.
 
 ### GEMMs (the 44%)
 
@@ -225,7 +224,63 @@ Per-dispatch, measured in both places, before -> after:
 Everything not listed is unchanged within the profiler's noise (attention forward moved
 10.69 -> 11.02 ms run to run and is not part of the change).
 
-## 5. Rejected experiment (measured, then deleted)
+## 5. Attention specialised on head width (measured)
+
+Every attention shader is now a template on `HD4`, the head width in vec4 units, and the registry
+compiles it twice at startup: `HD4 = 8` (`head_dim = 32`, the reference model) and `HD4 = 16`
+(`head_dim = 64`, the widest the register budget allows). `nn/forward.rs`, `nn/builder.rs` and
+`trainer/profile.rs` pick the variant from `config.head_dim` through
+`attn_*_pipeline_for(head_dim)`; the old plain `attn_*_pipeline` fields still exist and hold the
+`HD4 = 16` variant, so any caller that does not know the width keeps working.
+
+What the width controls: the `array<vec4<f32>, HD4>` register rows (two or three per kernel), the
+`array<array<vec4<f32>, HD4>, 32>` LDS tiles, the staging round count (`HD4 / 2` instead of 8) and
+every inner-loop trip count. Nothing else: `head_dim`, `num_heads` and the strides stay runtime
+uniforms, and the row loops still guard `i < hd4`, so a width narrower than the compiled one keeps
+its tail lanes at zero exactly as before.
+
+`measured`, same command, same seed, profile at step 40. `before` is the step-40 profile of
+section 1: the attention rows were not touched by the GEMM change of section 4.
+
+| pass | before ms | before ms/dispatch | after ms | after ms/dispatch | delta |
+|---|---:|---:|---:|---:|---:|
+| Causal Attention Forward | 10.69 | 1.782 | 2.40 | 0.400 | -77.6% |
+| Attention Backward dQ | 15.84 | 2.640 | 6.96 | 1.160 | -56.1% |
+| Attention Backward dK | 21.51 | 3.585 | 6.78 | 1.130 | -68.5% |
+| Attention Backward dV | 14.62 | 2.437 | 3.38 | 0.563 | -76.9% |
+| the four attention passes | 62.66 | — | 19.52 | — | -43.14 ms, -68.9% |
+| sum of all pass times | 122.85 | — | 79.37 | — | -43.48 ms, -35.4% |
+
+The step sum `before` is the 122.85 ms of section 4, i.e. this tree with the GEMM selection and
+the old attention kernels; the -43.48 ms measured matches the -43.14 ms of the four changed passes
+to within the 0.4 ms of run-to-run spread. End to end: 32270 -> 49632 tokens/s (+53.8%),
+`122.85 / 79.37 = 1.548` as predicted by the pass sum alone, and the loss at step 15 is 6.1626 in
+both runs, to the four decimals the log prints. That is the expected outcome and not a proof of
+it: the removed terms are `fma(0, 0, acc)`, which is `acc` itself, and the accumulation order of
+the live lanes is untouched, so the sums are the same sums. What the test compares, exactly, is in
+`attention_matches_cpu_and_is_deterministic` below.
+
+`inferred`: that the gain is 4.4x on the forward pass and 2.3x on dQ rather than the 2x the FMA
+count predicts is the register half of the same change. dK drops from three 16-lane `vec4` rows to
+three 8-lane ones (192 -> 96 VGPRs of row state) and the forward pass from 128 to 64 (the compiler
+may hold fewer, not more), so a SIMD that fits one wave of the old kernel now fits two and has
+something to switch to while a wave waits on LDS or `exp` — which is what the 18x waiting time of
+section 3 was made of. Not measured directly: this driver reports nothing about occupancy.
+
+Why not `override HD4: u32 = 16u` plus `PipelineCompilationOptions::constants`: wgpu 22 / naga 22
+lowers an array length through `array_size`, which evaluates a const-expression, and the constant
+evaluator rejects `Expression::Override`. A width that cannot size `array<vec4<f32>, HD4>` cannot
+shrink the register rows, so `registry::specialise_attn` substitutes the value into the template
+at startup instead; the reasoning is in the module docs of `src/kernels/attention.rs`.
+
+Both widths of one kernel share a single `BindGroupLayout`: the widest is compiled with a reflected
+layout and every other width against an explicit `PipelineLayout` built from that same object, so
+the bind groups `nn/builder.rs` bakes are valid for either. `attention_matches_cpu_and_is_deterministic`
+now covers `head_dim` 16, 20 (neither a variant nor a power of two, so the padding path), 32 and 64
+against the f64 CPU reference, checks the backward pass is bit-identical across repeats, and runs
+one shape with bind groups baked from the *other* width's layout to prove the sharing.
+
+## 6. Rejected experiment (measured, then deleted)
 
 Hypothesis: the v3 forward kernel's per-thread rows are eight apart (`r = local_id.y * 8`) while
 the A tile is padded to 17 floats, so `8 * 17 = 136 == 8 (mod 32)` and the sixteen rows a
@@ -245,12 +300,8 @@ Within 0.5% on every shape, i.e. no effect. The kernel is not shared-memory boun
 interleaved variant was deleted rather than left selectable: it is neither faster nor a
 different trade-off, only a maintenance cost. `POLARIS_GEMM=v4` does not parse any more.
 
-## 6. Not changed, and why
+## 7. Not changed, and why
 
-- Attention shaders. 47.5% of the step and by far the worst efficiency (11% of peak usefully),
-  but the fix is a `head_dim`-specialised pipeline, which needs the dispatch site in
-  `nn/forward.rs` / `nn/builder.rs`. Structural change without a measurement of the result is
-  exactly what this pass is not allowed to ship.
 - The v3 tile itself (128x64, 8 rows per thread, k-tile 16). Alternative tilings were not
   measured, so no claim is made about them.
 - Any arithmetic: no kernel computes a different sum, in a different order, or in a different

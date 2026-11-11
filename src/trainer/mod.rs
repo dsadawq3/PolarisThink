@@ -43,6 +43,24 @@ pub struct TrainingArgs {
     /// Print a per-kernel GPU time breakdown of this training step
     pub profile_step: Option<usize>,
     pub log_every: usize,
+    /// What the console shows while the run trains
+    pub progress: crate::cli::ProgressStyle,
+    /// Run the numerical preflight before the first optimizer step
+    pub preflight: bool,
+    /// What a diverged step does
+    pub on_divergence: crate::cli::DivergenceAction,
+    /// Rollbacks allowed after a divergence
+    pub retry: usize,
+    /// LR multiplier applied after each rollback
+    pub retry_lr_scale: f32,
+    /// Gradient-norm ceiling that counts as a violation, 0 disables it
+    pub grad_norm_limit: f32,
+    /// Loss above this multiple of its running average counts as a spike
+    pub spike_factor: f32,
+    /// Consecutive violations before a step is treated as diverged
+    pub patience: usize,
+    /// A logged loss below this prints one milestone and the run continues
+    pub target_loss: Option<f32>,
     pub save_every: usize,
     pub checkpoint_dir: PathBuf,
     /// Continue a previous run: a checkpoint file, or a directory whose newest

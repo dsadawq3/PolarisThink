@@ -1,5 +1,6 @@
 use super::checkpoint_format::weights_path;
 use super::{Trainer, SINK_EVERY_STEPS};
+use crate::cli::ProgressStyle;
 use anyhow::Result;
 use colored::*;
 use std::fs;
@@ -55,6 +56,29 @@ impl<'a> Trainer<'a> {
             println!("{}", line.yellow());
         }
 
+        // The arithmetic is checked before anything writes a weight: a run that starts on a
+        // broken initialisation, a mismatched vocabulary or a constant corpus spends an hour
+        // producing a checkpoint that looks valid. Three probe batches give the entropy and
+        // target-shift checks more than one sample; the trainer fetches its own first batch
+        // afterwards, so consuming these costs nothing but a few milliseconds.
+        if self.args.preflight {
+            let probe: Vec<(Vec<u32>, Vec<u32>)> =
+                (0..3).map(|_| self.dataloader.next_batch()).collect();
+            let report = crate::supervisor::preflight(
+                self.engine,
+                self.kernels,
+                &mut *self.model,
+                &probe,
+                self.tokenizer.vocab_size(),
+            )
+            .await?;
+            self.telemetry.break_progress_line();
+            print!("{}", report.render());
+            if let Some(why) = report.refusal() {
+                anyhow::bail!("numerical preflight refused the run: {why}");
+            }
+        }
+
         // Step 0 is a hardware diagnostic that runs a full forward, backward and optimizer
         // update on one batch. That update is real: after a resume it would perturb the weights
         // it just restored, before the first training step of the continued run.
@@ -71,6 +95,16 @@ impl<'a> Trainer<'a> {
         let log_every = self.args.log_every.max(1);
         let save_every = self.args.save_every.max(1);
         self.telemetry.set_micro_batches(accum);
+        self.telemetry.set_progress(self.args.progress);
+        // The one-line display rewrites the row with `\r`; a redirected stdout would collect
+        // one ever-growing line per run instead of the per-step rows, so say that it changed.
+        if self.args.progress == ProgressStyle::Steps && !self.telemetry.progress_is_terminal() {
+            println!(
+                "  ⚠️  --progress steps rewrites one line and needs a terminal; stdout is \
+                 redirected, so printing one table row per --log-every instead ({} mode)",
+                "milestones".bright_white()
+            );
+        }
         if accum > 1 {
             println!(
                 "  📦 Gradient accumulation: {} micro-batches per optimizer step (effective batch {})",
@@ -79,18 +113,37 @@ impl<'a> Trainer<'a> {
             );
         }
 
+        // The guard sees the loss and the pre-clip gradient norm; the retry controller owns the
+        // rollback policy and the record of why each one happened.
+        let mut guard = crate::supervisor::Guard::new(
+            0.9,
+            self.args.spike_factor,
+            self.args.grad_norm_limit,
+            self.args.patience,
+        );
+        let mut retry =
+            crate::supervisor::RetryController::new(self.args.retry, self.args.retry_lr_scale);
+        // Applied to the schedule, so a rollback really trains slower instead of repeating the
+        // step that just failed.
+        let mut lr_multiplier = 1.0f32;
+
         let run_start = Instant::now();
         // Steps submitted since the last device wait; the wait is the only point where a step's
         // GPU time is known to be finished.
         let mut steps_since_sink = 0usize;
         // Sleep accumulated since the last telemetry row, reported as the period's paused time.
         let mut paused_since_log = Duration::ZERO;
+        // --target-loss is a milestone, not a stop: printed once, then the budget still runs.
+        let mut target_hit = false;
 
         // `step` is the global optimizer step from here on: the schedule, the AdamW bias
         // correction and the checkpoint names all read it, so a resumed run continues on the
-        // learning-rate curve it left instead of restarting warmup.
-        for step in first_step..=self.args.max_steps {
-            let lr = self.get_lr(step);
+        // learning-rate curve it left instead of restarting warmup. It is a `while` rather than
+        // a `for` because a divergence rollback rewinds it to a checkpoint that is older than
+        // the step that failed.
+        let mut step = first_step;
+        while step <= self.args.max_steps {
+            let lr = self.get_lr(step) * lr_multiplier;
             let step_start = Instant::now();
 
             let profiling = self.args.profile_step == Some(step) && self.kernels.enable_profiler(self.engine);
@@ -172,6 +225,7 @@ impl<'a> Trainer<'a> {
                     // On this driver a step that suddenly costs several times the running average
                     // is a thermal downclock or a device loss, not a slow kernel: the run either
                     // crawls from here or dies, and both are worth a warning before the log stops.
+                    self.telemetry.break_progress_line();
                     println!(
                         "{}",
                         format!(
@@ -196,6 +250,7 @@ impl<'a> Trainer<'a> {
             paused_since_log += slept;
 
             if profiling {
+                self.telemetry.break_progress_line();
                 self.print_profile(step);
             }
 
@@ -204,21 +259,138 @@ impl<'a> Trainer<'a> {
                 || step == first_step
                 || step == self.args.max_steps
                 || interrupted;
-            if should_log {
+
+            // The guard reads the same four-byte scalars the logger does, so it only looks when
+            // the device is being waited on anyway (every SINK_EVERY_STEPS steps and on logged
+            // steps). Reading them every step would force a device wait per step and throw away
+            // the pipelining the sink window exists for; eight steps is under a second at this
+            // model size, which is as long as a watchdog should stay blind.
+            let guard_due = sink || should_log;
+            let mut measured_loss = None;
+            let mut measured_grad_norm = None;
+            if guard_due {
+                // The global squared gradient norm is a four-byte scalar the optimizer already
+                // reduced before clipping.
+                let grad_sq = self.engine.read_buffer(&self.model.grad_sq).await?;
+                let grad_norm = grad_sq.first().copied().unwrap_or(0.0).max(0.0).sqrt();
                 let loss_vec = self.engine.read_buffer(&self.model.loss_scalar).await?;
                 // SUM over the group, so the reported loss is the group's mean per micro-batch.
                 let loss = loss_vec.first().copied().unwrap_or(0.0) / accum as f32;
+                measured_loss = Some(loss);
+                measured_grad_norm = Some(grad_norm);
+
+                match guard.observe(step, loss, grad_norm) {
+                    crate::supervisor::Verdict::Continue => {}
+                    crate::supervisor::Verdict::Warn(msg) => {
+                        self.telemetry.break_progress_line();
+                        println!("{}", format!("  ⚠️  {msg}").yellow());
+                    }
+                    crate::supervisor::Verdict::Diverge(msg) => {
+                        self.telemetry.break_progress_line();
+                        match self.args.on_divergence {
+                            crate::cli::DivergenceAction::Warn => {
+                                println!(
+                                    "{}",
+                                    format!("  ⚠️  {msg}; --on-divergence warn keeps training").yellow()
+                                );
+                            }
+                            crate::cli::DivergenceAction::Stop => {
+                                self.save_interrupted(step).await?;
+                                anyhow::bail!("training diverged: {msg}");
+                            }
+                            crate::cli::DivergenceAction::Retry => {
+                                let Some(scale) = retry.next_attempt(&msg) else {
+                                    self.save_interrupted(step).await?;
+                                    anyhow::bail!(
+                                        "training diverged and {} rollbacks are used up: {msg}",
+                                        retry.attempts()
+                                    );
+                                };
+                                let Some(path) = super::checkpoint_format::newest_checkpoint_before(
+                                    &self.args.checkpoint_dir,
+                                    step,
+                                )?
+                                else {
+                                    self.save_interrupted(step).await?;
+                                    anyhow::bail!(
+                                        "cannot roll back from step {step}: there is no checkpoint \
+                                         older than it in {}; lower --save-every or raise --retry",
+                                        self.args.checkpoint_dir.display()
+                                    );
+                                };
+                                let healthy = self.reload_checkpoint(&path)?;
+                                // The EMA described the weights that just died with the rest.
+                                guard.reset();
+                                lr_multiplier = scale;
+                                println!(
+                                    "{}",
+                                    format!(
+                                        "  ↩️  step {step} diverged; rolled back to step {healthy} \
+                                         ({}) at lr x{scale:.3}: {msg}",
+                                        path.display()
+                                    )
+                                    .yellow()
+                                    .bold()
+                                );
+                                step = healthy + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            if should_log {
+                // The logger only runs on guard_due steps, where both values were just read.
+                let loss = measured_loss.unwrap_or(0.0);
                 let vram_mb = self.engine.allocated_vram_mb();
-                self.telemetry
-                    .log_step(step, self.args.max_steps, loss, lr, vram_mb, paused_since_log);
+                self.telemetry.log_step(
+                    step,
+                    self.args.max_steps,
+                    loss,
+                    lr,
+                    vram_mb,
+                    paused_since_log,
+                    measured_grad_norm.unwrap_or(0.0),
+                    // The trainer's own counter, restored by --resume: the JSONL row and the
+                    // checkpoint sidecar then agree on how much text the weights have seen.
+                    self.tokens_seen,
+                );
                 self.last_loss = loss;
                 paused_since_log = Duration::ZERO;
+
+                if let Some(target) = self.args.target_loss {
+                    if !target_hit && loss < target {
+                        self.telemetry.break_progress_line();
+                        println!(
+                            "{}",
+                            format!(
+                                "  🎯 TARGET REACHED step={step} loss={loss:.5} (below {target:.5}); training continues"
+                            )
+                            .green()
+                            .bold()
+                        );
+                        target_hit = true;
+                    }
+                }
             }
+
+            // One console line per step in `steps` mode; a no-op in `milestones` and `off`. The
+            // loss it shows is carried over from the last logged step unless this step read it,
+            // because a readback here would stall the queue once per step for four bytes.
+            self.telemetry.progress(
+                step,
+                self.args.max_steps,
+                lr,
+                self.tokens_seen,
+                measured_loss,
+                slept,
+            );
 
             if interrupted {
                 // Held-out evaluation and the critic probe both cost GPU time and one of them
                 // updates the weights, so neither has any business running on a model that is
                 // about to be written to disk.
+                self.telemetry.break_progress_line();
                 self.save_interrupted(step).await?;
                 return Ok(());
             }
@@ -230,23 +402,39 @@ impl<'a> Trainer<'a> {
                 && (step % self.args.eval_every == 0 || step == self.args.max_steps)
             {
                 let eval_loss = self.eval_heldout().await?;
+                self.telemetry.break_progress_line();
                 println!("  📏 EVAL step={} held_out_loss={:.5}", step, eval_loss);
             }
 
             // 3. Online Rollout Probing & Lexical Critic Error Feedback Loop
             if self.critic.is_some() && step % self.args.probe_every.max(1) == 0 {
+                self.telemetry.break_progress_line();
                 self.run_online_probe(step).await?;
             }
 
             // 4. Checkpointing & Benchmark Suite
             if step % save_every == 0 || step == self.args.max_steps {
+                self.telemetry.break_progress_line();
                 let ckpt_path = weights_path(&self.args.checkpoint_dir, step);
                 self.save_checkpoint(&ckpt_path).await?;
+                // A checkpoint is only written from a step that passed the guard, so surviving
+                // to one is what "recovered from the rollback" means. Restoring the full rate
+                // here keeps a single bad step from halving the LR for the rest of the run.
+                if lr_multiplier < 1.0 {
+                    println!(
+                        "{}",
+                        format!("  ↪️  recovered: learning rate back to full (x1.000) at step {step}")
+                            .cyan()
+                    );
+                    lr_multiplier = 1.0;
+                }
 
                 if self.critic.is_some() {
                     self.run_checkpoint_benchmark(step).await?;
                 }
             }
+
+            step += 1;
         }
 
         let wall = run_start.elapsed();
@@ -258,6 +446,7 @@ impl<'a> Trainer<'a> {
             busy.as_secs_f64() / wall.as_secs_f64() * 100.0
         };
 
+        self.telemetry.finish_progress();
         println!();
         // Tokens, not steps: with --accum and --batch-size changing between runs the step count
         // no longer says how much text the weights have seen, the token count does.
@@ -271,6 +460,12 @@ impl<'a> Trainer<'a> {
             self.throttle.slow_steps(),
             self.args.max_steps
         );
+        if !retry.history().is_empty() {
+            println!("  ↩️  Divergence history:");
+            for line in retry.history() {
+                println!("     - {line}");
+            }
+        }
         println!();
         println!("{}", "✨ Training Loop Successfully Completed!".green().bold());
         Ok(())

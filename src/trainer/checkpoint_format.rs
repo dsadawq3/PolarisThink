@@ -80,10 +80,12 @@ pub fn step_from_path(path: &Path) -> Option<usize> {
 /// Newest checkpoint in `dir` by the step in its name. A completed save beats the
 /// `_interrupted` file of the same step, since both exist only when Ctrl-C landed exactly on a
 /// step that also had a scheduled save.
-pub fn newest_checkpoint(dir: &Path) -> Result<PathBuf> {
-    let mut best: Option<(usize, bool, PathBuf)> = None;
+/// Every weights file in `dir`, as (step, interrupted, path). Ordering is decided by the
+/// callers: a plain save and its `_interrupted` twin share a step, and the plain one wins.
+fn weights_candidates(dir: &Path) -> Result<Vec<(usize, bool, PathBuf)>> {
     let entries = std::fs::read_dir(dir)
         .with_context(|| format!("reading checkpoint directory {}", dir.display()))?;
+    let mut out = Vec::new();
     for entry in entries {
         let path = entry?.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -102,24 +104,35 @@ pub fn newest_checkpoint(dir: &Path) -> Result<PathBuf> {
         let Some(step) = step_from_path(&path) else {
             continue;
         };
-        let interrupted = name.contains("_interrupted");
-        let better = match &best {
-            None => true,
-            Some((best_step, best_interrupted, _)) => {
-                step > *best_step || (step == *best_step && *best_interrupted && !interrupted)
-            }
-        };
-        if better {
-            best = Some((step, interrupted, path));
-        }
+        out.push((step, name.contains("_interrupted"), path));
     }
-    best.map(|(_, _, path)| path).ok_or_else(|| {
-        anyhow::anyhow!(
-            "no polaris_model_step_<N>.bin in {}: point --resume at a checkpoint file or at the \
-             directory a previous run saved into",
-            dir.display()
-        )
-    })
+    Ok(out)
+}
+
+/// Newest weights file in `dir`, preferring a plain save over the `_interrupted` file of the
+/// same step (an interrupted save is complete, but the deliberate one is the better choice).
+pub fn newest_checkpoint(dir: &Path) -> Result<PathBuf> {
+    weights_candidates(dir)?
+        .into_iter()
+        .max_by_key(|&(step, interrupted, _)| (step, !interrupted))
+        .map(|(_, _, path)| path)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "no polaris_model_step_<N>.bin in {}: point --resume at a checkpoint file or at                  the directory a previous run saved into",
+                dir.display()
+            )
+        })
+}
+
+/// Newest weights file strictly older than `before`. A divergence rollback has to go back to a
+/// checkpoint that predates the step that failed; `newest_checkpoint` would hand back the
+/// diverged weights themselves.
+pub fn newest_checkpoint_before(dir: &Path, before: usize) -> Result<Option<PathBuf>> {
+    Ok(weights_candidates(dir)?
+        .into_iter()
+        .filter(|&(step, _, _)| step < before)
+        .max_by_key(|&(step, interrupted, _)| (step, !interrupted))
+        .map(|(_, _, path)| path))
 }
 
 /// A file written to `<path>.tmp` and renamed over `path` on commit. A crash, a full disk or a

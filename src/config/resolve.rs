@@ -170,6 +170,42 @@ pub fn resolve(raw: &TrainArgs, file: &FileConfig) -> Result<ResolvedTrain> {
             run_default.checkpoint_dir,
         ),
         resume: pick_optional(raw.resume.clone(), run_file.and_then(|s| s.resume.clone())),
+        progress: pick(
+            raw.progress,
+            run_file.and_then(|s| s.progress),
+            run_default.progress,
+        ),
+        target_loss: pick_optional(
+            raw.target_loss,
+            run_file.and_then(|s| s.target_loss),
+        ),
+        preflight: pick(
+            raw.preflight,
+            run_file.and_then(|s| s.preflight),
+            run_default.preflight,
+        ),
+        on_divergence: pick(
+            raw.on_divergence,
+            run_file.and_then(|s| s.on_divergence),
+            run_default.on_divergence,
+        ),
+        retry: pick(raw.retry, run_file.and_then(|s| s.retry), run_default.retry),
+        retry_lr_scale: pick(
+            raw.retry_lr_scale,
+            run_file.and_then(|s| s.retry_lr_scale),
+            run_default.retry_lr_scale,
+        ),
+        grad_norm_limit: pick(
+            raw.grad_norm_limit,
+            run_file.and_then(|s| s.grad_norm_limit),
+            run_default.grad_norm_limit,
+        ),
+        spike_factor: pick(
+            raw.spike_factor,
+            run_file.and_then(|s| s.spike_factor),
+            run_default.spike_factor,
+        ),
+        patience: pick(raw.patience, run_file.and_then(|s| s.patience), run_default.patience),
     };
 
     let runtime_file = file.runtime.as_ref();

@@ -1,8 +1,9 @@
+use crate::cli::ProgressStyle;
 use crate::vulkan::PolarisDeviceInfo;
 use colored::*;
 use serde::Serialize;
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -10,8 +11,9 @@ use std::time::{Duration, Instant};
 ///
 /// Append a key and bump this; never rename or drop one. The readers
 /// (`experiments/report.py`, and `ab_report.py` which forwards to it) look rows up by key, so a
-/// renamed key turns into a silently missing metric rather than an error.
-pub const SCHEMA_VERSION: u32 = 1;
+/// renamed key turns into a silently missing metric rather than an error. Version 2 appended
+/// `loss_delta`, `grad_norm` and `tokens_seen`.
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// One row of the metrics JSONL file, exactly one per logged optimizer step.
 ///
@@ -27,8 +29,11 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// | `step` | 1-based index | optimizer step the row reports |
 /// | `total_steps` | steps | planned length of the run (`--max-steps`) |
 /// | `loss` | nats | mean cross-entropy over the micro-batches of this step |
+/// | `loss_delta` | nats | this row's `loss` minus the previous row's `loss`; `0.0` on the first row |
 /// | `perplexity` | - | `exp(loss)`; `inf` once `loss >= 20` instead of overflowing `f32` |
 /// | `learning_rate` | - | learning rate applied at this step |
+/// | `grad_norm` | - | L2 norm of every gradient summed over the whole group, **before** clipping |
+/// | `tokens_seen` | tokens | cumulative tokens the weights have consumed, resumed runs included |
 /// | `tokens_per_second` | tokens/s | tokens of the group divided by the wall time of the period |
 /// | `tflops` | TFLOP/s | `6 * parameters * tokens / period`, the usual fwd+bwd estimate |
 /// | `vram_mb` | MiB | resident device memory at the step |
@@ -39,15 +44,19 @@ pub const SCHEMA_VERSION: u32 = 1;
 ///
 /// `paused_ms` and `busy_ms` are per logged period (not running totals), and their sum is
 /// exactly the window `tokens_per_second` and `tflops` were measured over, which is what tells
-/// a duty-cycled run from a slow one.
+/// a duty-cycled run from a slow one. `grad_norm` is the pre-clip norm, so a run that relies on
+/// clipping shows it: the optimizer then scales every gradient by `max_grad_norm / grad_norm`.
 #[derive(Debug, Serialize, Clone)]
 pub struct StepMetrics {
     pub schema: u32,
     pub step: usize,
     pub total_steps: usize,
     pub loss: f32,
+    pub loss_delta: f32,
     pub perplexity: f32,
     pub learning_rate: f32,
+    pub grad_norm: f32,
+    pub tokens_seen: u64,
     pub tokens_per_second: f64,
     pub tflops: f64,
     pub vram_mb: f64,
@@ -72,6 +81,25 @@ pub struct TelemetryLogger {
     /// Micro-batches one optimizer step consumes, so a row's token and FLOP counts cover the
     /// whole accumulated group instead of a single micro-batch
     micro_batches: usize,
+    /// Console mode the operator asked for; `effective_progress` downgrades it for a pipe
+    progress: ProgressStyle,
+    /// Whether stdout is a terminal. A redirected stdout must never receive carriage returns:
+    /// the log file would carry one long broken line instead of one line per logged step.
+    stdout_is_terminal: bool,
+    /// A rewritten line is on screen and has not been terminated yet
+    line_open: bool,
+    /// Previous `progress` call's clock, token count and step count. Kept apart from the
+    /// `log_step` period so a per-step line does not shorten the window a row is averaged over.
+    progress_last_time: Instant,
+    progress_last_tokens: u64,
+    progress_steps: usize,
+    /// Realized duty cycle of the last steps, smoothed: measuring one step is too noisy for a
+    /// number the operator reads at a glance.
+    duty_ema: Option<f64>,
+    /// The last loss that was read back, and its change against the one before it. The console
+    /// reuses both between reads instead of stalling the queue for a fresher number.
+    last_logged_loss: Option<f32>,
+    last_loss_delta: f32,
 }
 
 impl TelemetryLogger {
@@ -92,6 +120,15 @@ impl TelemetryLogger {
             batch_size,
             seq_len,
             micro_batches: 1,
+            progress: ProgressStyle::Milestones,
+            stdout_is_terminal: std::io::stdout().is_terminal(),
+            line_open: false,
+            progress_last_time: now,
+            progress_last_tokens: 0,
+            progress_steps: 0,
+            duty_ema: None,
+            last_logged_loss: None,
+            last_loss_delta: 0.0,
         }
     }
 
@@ -99,6 +136,25 @@ impl TelemetryLogger {
     /// for the whole accumulated group, which is what its token rate and TFLOPs describe.
     pub fn set_micro_batches(&mut self, micro_batches: usize) {
         self.micro_batches = micro_batches.max(1);
+    }
+
+    pub fn set_progress(&mut self, style: ProgressStyle) {
+        self.progress = style;
+    }
+
+    /// `false` when the per-step line was asked for but stdout is not a terminal: the caller
+    /// says so once instead of letting the operator wonder why the display is missing.
+    pub fn progress_is_terminal(&self) -> bool {
+        self.stdout_is_terminal
+    }
+
+    /// `steps` needs a cursor to rewrite; everywhere else, and on a pipe, the historical table
+    /// is what the run prints.
+    fn effective_progress(&self) -> ProgressStyle {
+        match self.progress {
+            ProgressStyle::Steps if !self.stdout_is_terminal => ProgressStyle::Milestones,
+            style => style,
+        }
     }
 
     pub fn print_device_banner(&self, info: &PolarisDeviceInfo) {
@@ -122,22 +178,33 @@ impl TelemetryLogger {
     }
 
     pub fn print_table_header(&self) {
-        println!(
-            "{:<8} {:<10} {:<10} {:<12} {:<10} {:<11} {:<10} {:<10}",
-            "STEP".yellow().bold(),
-            "LOSS".bright_red().bold(),
-            "PPL".bright_cyan().bold(),
-            "TOKENS/S".bright_green().bold(),
-            "TFLOPS".bright_yellow().bold(),
-            "VRAM (MB)".magenta().bold(),
-            "ELAPSED".blue().bold(),
-            "ETA".white().bold()
-        );
-        println!("{}", "────────────────────────────────────────────────────────────────────────────────────────".bright_black());
+        match self.effective_progress() {
+            // A redirected `steps` run and a `milestones` run both print rows, so both want
+            // the header; the in-place line explains itself and needs none.
+            ProgressStyle::Steps => {}
+            ProgressStyle::Off => {}
+            ProgressStyle::Milestones => {
+                println!(
+                    "{:<8} {:<10} {:<10} {:<12} {:<10} {:<11} {:<10} {:<10}",
+                    "STEP".yellow().bold(),
+                    "LOSS".bright_red().bold(),
+                    "PPL".bright_cyan().bold(),
+                    "TOKENS/S".bright_green().bold(),
+                    "TFLOPS".bright_yellow().bold(),
+                    "VRAM (MB)".magenta().bold(),
+                    "ELAPSED".blue().bold(),
+                    "ETA".white().bold()
+                );
+                println!("{}", "────────────────────────────────────────────────────────────────────────────────────────".bright_black());
+            }
+        }
     }
 
     /// Times the period since the previous call, prints the console line and, when a log file
     /// is configured, appends one [`StepMetrics`] object as a JSONL line.
+    ///
+    /// `grad_norm` is the pre-clip global gradient norm and `tokens_seen` the cumulative token
+    /// count of the run; both are read back by the trainer on logged steps only.
     pub fn log_step(
         &mut self,
         step: usize,
@@ -146,6 +213,8 @@ impl TelemetryLogger {
         lr: f32,
         vram_mb: f64,
         paused: Duration,
+        grad_norm: f32,
+        tokens_seen: u64,
     ) -> StepMetrics {
         let now = Instant::now();
         let period_duration = now.duration_since(self.last_step_time);
@@ -180,6 +249,12 @@ impl TelemetryLogger {
         let perplexity = if loss < 20.0 { loss.exp() } else { f32::INFINITY };
         let elapsed = now.duration_since(self.start_time);
 
+        // Against the previous row, not the previous step: a row is one logged group, so the
+        // difference is the same window the two losses were averaged over.
+        let loss_delta = self.last_logged_loss.map_or(0.0, |prev| loss - prev);
+        self.last_logged_loss = Some(loss);
+        self.last_loss_delta = loss_delta;
+
         let remaining_steps = total_steps.saturating_sub(step);
         let eta_str = if let Some(avg_dur) = self.moving_avg_step_duration {
             let eta_dur = avg_dur * (remaining_steps as u32);
@@ -193,8 +268,11 @@ impl TelemetryLogger {
             step,
             total_steps,
             loss,
+            loss_delta,
             perplexity,
             learning_rate: lr,
+            grad_norm,
+            tokens_seen,
             tokens_per_second: tokens_per_sec,
             tflops,
             vram_mb,
@@ -205,17 +283,19 @@ impl TelemetryLogger {
         };
 
         // Live Console Print with ANSI-safe width padding
-        println!(
-            "{:<8} {} {} {} {} {} {} {}",
-            format!("{}/{}", step, total_steps).white().bold(),
-            format!("{:<10.4}", loss).bright_red(),
-            format!("{:<10.2}", perplexity).bright_cyan(),
-            format!("{:<12.1}", tokens_per_sec).bright_green(),
-            format!("{:<10.3}", tflops).bright_yellow(),
-            format!("{:<11.1}", vram_mb).magenta(),
-            format!("{:<10}", format_duration(elapsed)).blue(),
-            format!("{:<10}", eta_str).white()
-        );
+        if self.effective_progress() == ProgressStyle::Milestones {
+            println!(
+                "{:<8} {} {} {} {} {} {} {}",
+                format!("{}/{}", step, total_steps).white().bold(),
+                format!("{:<10.4}", loss).bright_red(),
+                format!("{:<10.2}", perplexity).bright_cyan(),
+                format!("{:<12.1}", tokens_per_sec).bright_green(),
+                format!("{:<10.3}", tflops).bright_yellow(),
+                format!("{:<11.1}", vram_mb).magenta(),
+                format!("{:<10}", format_duration(elapsed)).blue(),
+                format!("{:<10}", eta_str).white()
+            );
+        }
 
         // JSONL file write
         if let Some(ref path) = self.log_file_path {
@@ -227,6 +307,102 @@ impl TelemetryLogger {
         }
 
         metrics
+    }
+
+    /// One rewritten console line per optimizer step, for `--progress steps`.
+    ///
+    /// `measured_loss` is `Some` only on the steps the trainer actually read the loss scalar
+    /// back; on the others the last value is shown behind a `~`, because stalling the queue for
+    /// four bytes on every step would cost more than the line is worth.
+    pub fn progress(
+        &mut self,
+        step: usize,
+        total_steps: usize,
+        lr: f32,
+        tokens_seen: u64,
+        measured_loss: Option<f32>,
+        paused: Duration,
+    ) {
+        if self.effective_progress() != ProgressStyle::Steps {
+            return;
+        }
+        let now = Instant::now();
+        let period = now.duration_since(self.progress_last_time).as_secs_f64().max(1e-6);
+        self.progress_last_time = now;
+        self.progress_steps += 1;
+
+        // Realized duty of this step: the wall clock it occupied against the wall clock it
+        // would have occupied without the pacing sleep. A number under the requested duty is
+        // the honest sign that the host, not the GPU, is setting the pace.
+        let busy = (period - paused.as_secs_f64().min(period)).max(0.0);
+        let duty = busy / period * 100.0;
+        self.duty_ema = Some(match self.duty_ema {
+            None => duty,
+            Some(prev) => prev * 0.8 + duty * 0.2,
+        });
+
+        let tokens = tokens_seen.saturating_sub(self.progress_last_tokens);
+        self.progress_last_tokens = tokens_seen;
+        let tokens_per_sec = tokens as f64 / period;
+
+        let elapsed = now.duration_since(self.start_time);
+        let per_step = elapsed.as_secs_f64() / self.progress_steps as f64;
+        // Clamped before `Duration::from_secs_f64`, which panics outside its range: a wild ETA
+        // is not worth killing a run over.
+        let eta_secs = (per_step * total_steps.saturating_sub(step) as f64).clamp(0.0, 1.0e9);
+        let eta = Duration::from_secs_f64(eta_secs);
+
+        let percent = if total_steps == 0 {
+            0.0
+        } else {
+            step as f64 / total_steps as f64 * 100.0
+        };
+        // `~` marks a value carried over from the last logged step; the fresh read of a logged
+        // step drops it.
+        let loss_text = match measured_loss {
+            Some(value) => format!("{value:.4}"),
+            None => match self.last_logged_loss {
+                Some(previous) => format!("~{previous:.4}"),
+                None => "--".to_string(),
+            },
+        };
+
+        // Pad before colouring: ANSI escapes count as characters to `format!`, so padding a
+        // coloured string would shift every column after it.
+        let step_col = format!("{:<7}", format!("{step}/{total_steps}")).white().bold();
+        let loss_col = format!("{loss_text:<9}").bright_red();
+        let delta_col = format!("{:<9}", format!("{:.4}", self.last_loss_delta)).bright_cyan();
+        let line = format!(
+            "step {} {:>5.1}%  loss {} Δ{} lr {:<9.2e} {:>7.0} tok/s  duty {:>3.0}%  ETA {:<8}",
+            step_col,
+            percent,
+            loss_col,
+            delta_col,
+            lr,
+            tokens_per_sec.max(0.0),
+            self.duty_ema.unwrap_or(100.0),
+            format_duration(eta),
+        );
+
+        // `\r` returns the cursor, the erase sequence drops whatever the previous, longer line
+        // left behind. Both are safe here: this branch only runs on a terminal.
+        print!("\r{line}\x1b[K");
+        let _ = std::io::stdout().flush();
+        self.line_open = true;
+    }
+
+    /// Terminates the rewritten line so an ordinary `println!` can land on its own line.
+    /// Call it before every message the loop prints while a progress line is on screen.
+    pub fn break_progress_line(&mut self) {
+        if self.line_open {
+            println!();
+            self.line_open = false;
+        }
+    }
+
+    /// Same as [`Self::break_progress_line`], spelled for the end of the run.
+    pub fn finish_progress(&mut self) {
+        self.break_progress_line();
     }
 }
 

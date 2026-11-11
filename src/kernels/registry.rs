@@ -3,7 +3,7 @@
 //!
 //! # Pipeline families
 //!
-//! The registry holds 30 compute pipelines in six groups, each compiled by one private
+//! The registry holds 34 compute pipelines in six groups, each compiled by one private
 //! helper in `KernelRegistry::new`:
 //!
 //! | group | count | what it computes |
@@ -11,12 +11,33 @@
 //! | `GemmPipelines` | 6 | `C = A * B` forward, `dA = dC * B^T` and `dB = A^T * dC`, in two tile variants |
 //! | `EmbedPipelines` | 2 | token lookup into the embedding table, and its scatter-add gradient |
 //! | `NormPipelines` | 5 | RMSNorm forward/backward, QK-Norm forward/backward, dgamma column sum |
-//! | `AttnPipelines` | 4 | causal flash-attention forward plus the dQ, dK and dV passes |
+//! | `AttnPipelines` | 8 | causal flash-attention forward plus the dQ, dK and dV passes, at two head widths |
 //! | `OptimPipelines` | 5 | AdamW, the three Muon passes, and the Newton-Schulz `axpby` term |
 //! | `ElementwisePipelines` | 8 | RoPE, SwiGLU forward/backward, cross-entropy, residual add, grad-sq-norm, depth-mix axpby and dot |
 //!
 //! Compilation order inside `new` is the order of these calls; the pipelines do not depend on
 //! each other, so the order only affects which shader the driver reports first in a log.
+//!
+//! # Why attention is compiled per head width
+//!
+//! Every attention kernel keeps its row vectors and its LDS tiles as `HD4` vec4 lanes, where
+//! `HD4 = head_dim / 4`. Compiled at the worst case (16 lanes, `head_dim = 64`) a `head_dim = 32`
+//! model runs twice the FMA trip count and holds twice the registers, half of them zero. The
+//! shaders are therefore templated on `HD4` and compiled once per entry of
+//! [`ATTN_HD4_VARIANTS`]; `specialise_attn` fills the width in at startup.
+//!
+//! `override HD4: u32 = 16u` plus `PipelineCompilationOptions::constants` would be the tidier
+//! mechanism, and naga does carry pipeline constants through to SPIR-V specialization constants
+//! for loop bounds, but it evaluates an array length as a const-expression only: see
+//! `naga::front::wgsl::lower::Lowerer::array_size`, which lowers the length through
+//! `GlobalContext::as_const` and then `eval_expr_to_u32`, and the constant evaluator's
+//! `Expression::Override(_) => Err(ConstantEvaluatorError::Override)`. A width that cannot size
+//! `array<vec4<f32>, HD4>` cannot remove the padding, so the source is substituted instead.
+//!
+//! All variants of one kernel share a single `BindGroupLayout`: the widest width is compiled
+//! first with a reflected layout, and every other width is compiled against an explicit
+//! `PipelineLayout` built from that same object. A bind group baked for one width therefore binds
+//! to all of them, which is what lets `nn/builder.rs` keep one bind group per node.
 //!
 //! # Why the scalar and the float4 GEMM both exist
 //!
@@ -53,8 +74,8 @@
 //! helper selects.
 
 use super::attention::{
-    CAUSAL_ATTN_BACKWARD_DK_WGSL, CAUSAL_ATTN_BACKWARD_DQ_WGSL, CAUSAL_ATTN_BACKWARD_DV_WGSL,
-    CAUSAL_ATTN_FORWARD_WGSL,
+    ATTN_HD4_MARKER, CAUSAL_ATTN_BACKWARD_DK_WGSL, CAUSAL_ATTN_BACKWARD_DQ_WGSL,
+    CAUSAL_ATTN_BACKWARD_DV_WGSL, CAUSAL_ATTN_FORWARD_WGSL,
 };
 use super::common::dispatch_1d_safe;
 use super::embed::{EMBEDDING_BACKWARD_WGSL, EMBEDDING_FORWARD_WGSL};
@@ -96,6 +117,10 @@ pub struct KernelRegistry {
     pub attn_backward_dq_pipeline: ComputePipeline,
     pub attn_backward_dk_pipeline: ComputePipeline,
     pub attn_backward_dv_pipeline: ComputePipeline,
+    /// The same four attention kernels compiled for the narrow head width; the plain fields
+    /// above hold the widest variant. Reach both through the `*_pipeline_for(head_dim)`
+    /// accessors, never directly.
+    attn_narrow: AttnPipelines,
     pub qk_norm_forward_pipeline: ComputePipeline,
     pub qk_norm_backward_pipeline: ComputePipeline,
     pub grad_sqnorm_pipeline: ComputePipeline,
@@ -120,6 +145,59 @@ struct GpuProfiler {
 }
 
 const PROFILER_MAX_PASSES: u32 = 2048;
+
+/// The head widths, in vec4 units (`head_dim / 4`), that every attention kernel is compiled for,
+/// narrowest first. `head_dim = 32`, the reference model, is the narrow one; a model whose
+/// `head_dim / 4` falls between two entries runs on the next wider one and leaves its tail lanes
+/// at zero, which is the same arithmetic a fixed 16-lane kernel did, only with fewer of them.
+pub const ATTN_HD4_VARIANTS: [u32; 2] = [8, 16];
+
+/// The width the plain `attn_*_pipeline` fields hold: the widest, so every caller that does not
+/// know the model's head width keeps the kernel that works for any `head_dim` up to 64.
+const ATTN_HD4_WIDEST: u32 = ATTN_HD4_VARIANTS[ATTN_HD4_VARIANTS.len() - 1];
+
+impl KernelRegistry {
+    /// The entry of [`ATTN_HD4_VARIANTS`] a model with `head_dim` runs: the narrowest variant that
+    /// still holds one row. `ModelConfig` has already rejected `head_dim > 64` and
+    /// `head_dim % 4 != 0`; a wider width than every variant falls back to the widest.
+    fn attn_variant(head_dim: usize) -> usize {
+        let hd4 = (head_dim / 4) as u32;
+        ATTN_HD4_VARIANTS
+            .iter()
+            .position(|&v| v >= hd4)
+            .unwrap_or(ATTN_HD4_VARIANTS.len() - 1)
+    }
+
+    /// The attention forward kernel for a model with `head_dim` (see [`ATTN_HD4_VARIANTS`]).
+    pub fn attn_forward_pipeline_for(&self, head_dim: usize) -> &ComputePipeline {
+        match Self::attn_variant(head_dim) {
+            0 => &self.attn_narrow.forward,
+            _ => &self.attn_forward_pipeline,
+        }
+    }
+
+    pub fn attn_backward_dq_pipeline_for(&self, head_dim: usize) -> &ComputePipeline {
+        match Self::attn_variant(head_dim) {
+            0 => &self.attn_narrow.backward_dq,
+            _ => &self.attn_backward_dq_pipeline,
+        }
+    }
+
+    pub fn attn_backward_dk_pipeline_for(&self, head_dim: usize) -> &ComputePipeline {
+        match Self::attn_variant(head_dim) {
+            0 => &self.attn_narrow.backward_dk,
+            _ => &self.attn_backward_dk_pipeline,
+        }
+    }
+
+    pub fn attn_backward_dv_pipeline_for(&self, head_dim: usize) -> &ComputePipeline {
+        match Self::attn_variant(head_dim) {
+            0 => &self.attn_narrow.backward_dv,
+            _ => &self.attn_backward_dv_pipeline,
+        }
+    }
+}
+
 impl KernelRegistry {
     pub fn gemm_forward_pipeline_for(&self, variant: GemmVariant) -> &ComputePipeline {
         match variant {
@@ -263,12 +341,61 @@ struct NormPipelines {
     column_sum: ComputePipeline,
 }
 
-/// Causal flash attention: the forward pass and the three backward passes it needs.
+/// Causal flash attention: the forward pass and the three backward passes it needs, for one head
+/// width. `KernelRegistry` keeps two of these, one per entry of [`ATTN_HD4_VARIANTS`].
 struct AttnPipelines {
     forward: ComputePipeline,
     backward_dq: ComputePipeline,
     backward_dk: ComputePipeline,
     backward_dv: ComputePipeline,
+}
+
+/// The three bind group layouts the attention shaders declare, wrapped in pipeline layouts so a
+/// variant compiled later can be created against the very same objects.
+struct AttnLayouts {
+    forward: PipelineLayout,
+    backward_qk: PipelineLayout,
+    backward_v: PipelineLayout,
+}
+
+/// Fills one head width into an attention shader template. `HD4` sizes the register rows and the
+/// LDS tiles, so it has to be a const-expression of the module: naga 22 rejects a pipeline
+/// override in that position (see the module docs), which is why the template carries the
+/// `ATTN_HD4_MARKER` token instead.
+fn specialise_attn(template: &str, hd4: u32) -> String {
+    template.replace(ATTN_HD4_MARKER, &format!("{hd4}u"))
+}
+
+fn attn_layout(device: &Device, label: &str, layout: &BindGroupLayout) -> PipelineLayout {
+    device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &[layout],
+        push_constant_ranges: &[],
+    })
+}
+
+/// Compiles one attention kernel for `hd4` lanes. `layout` is the pipeline layout shared by every
+/// width of that kernel; `None` reflects one from the shader, which only the widest width does.
+fn attn_pipeline(
+    device: &Device,
+    label: &str,
+    template: &str,
+    hd4: u32,
+    layout: Option<&PipelineLayout>,
+) -> ComputePipeline {
+    let label = format!("{label} hd4={hd4}");
+    let module = device.create_shader_module(ShaderModuleDescriptor {
+        label: Some(&label),
+        source: ShaderSource::Wgsl(specialise_attn(template, hd4).into()),
+    });
+    device.create_compute_pipeline(&ComputePipelineDescriptor {
+        label: Some(&label),
+        layout,
+        module: &module,
+        entry_point: "main",
+        compilation_options: PipelineCompilationOptions::default(),
+        cache: None,
+    })
 }
 
 /// AdamW, the three Muon passes and the Newton-Schulz linear combination between them.
@@ -322,13 +449,32 @@ impl KernelRegistry {
         })
     }
 
-    fn attn_pipelines(engine: &VulkanEngine) -> Result<AttnPipelines> {
-        Ok(AttnPipelines {
-            forward: engine.create_compute_pipeline("Attn Forward", CAUSAL_ATTN_FORWARD_WGSL, "main")?,
-            backward_dq: engine.create_compute_pipeline("Attn Backward dQ", CAUSAL_ATTN_BACKWARD_DQ_WGSL, "main")?,
-            backward_dk: engine.create_compute_pipeline("Attn Backward dK", CAUSAL_ATTN_BACKWARD_DK_WGSL, "main")?,
-            backward_dv: engine.create_compute_pipeline("Attn Backward dV", CAUSAL_ATTN_BACKWARD_DV_WGSL, "main")?,
-        })
+    /// Compiles the four attention kernels at every width in [`ATTN_HD4_VARIANTS`] and returns
+    /// `(narrow, widest)`. The widest width goes first with a reflected bind group layout; the
+    /// other widths then reuse those exact layout objects as explicit pipeline layouts, so a bind
+    /// group baked for one width is valid for all of them.
+    fn attn_pipelines(engine: &VulkanEngine) -> (AttnPipelines, AttnPipelines) {
+        let device = &engine.device;
+        let forward = attn_pipeline(device, "Attn Forward", CAUSAL_ATTN_FORWARD_WGSL, ATTN_HD4_WIDEST, None);
+        let backward_dq = attn_pipeline(device, "Attn Backward dQ", CAUSAL_ATTN_BACKWARD_DQ_WGSL, ATTN_HD4_WIDEST, None);
+        let backward_dv = attn_pipeline(device, "Attn Backward dV", CAUSAL_ATTN_BACKWARD_DV_WGSL, ATTN_HD4_WIDEST, None);
+        let layouts = AttnLayouts {
+            forward: attn_layout(device, "Attn Forward Layout", &forward.get_bind_group_layout(0)),
+            // dQ and dK declare the same six bindings, so they share one layout as well.
+            backward_qk: attn_layout(device, "Attn Backward QK Layout", &backward_dq.get_bind_group_layout(0)),
+            backward_v: attn_layout(device, "Attn Backward V Layout", &backward_dv.get_bind_group_layout(0)),
+        };
+        let backward_dk = attn_pipeline(device, "Attn Backward dK", CAUSAL_ATTN_BACKWARD_DK_WGSL, ATTN_HD4_WIDEST, Some(&layouts.backward_qk));
+        let widest = AttnPipelines { forward, backward_dq, backward_dk, backward_dv };
+
+        let narrow = AttnPipelines {
+            forward: attn_pipeline(device, "Attn Forward", CAUSAL_ATTN_FORWARD_WGSL, ATTN_HD4_VARIANTS[0], Some(&layouts.forward)),
+            backward_dq: attn_pipeline(device, "Attn Backward dQ", CAUSAL_ATTN_BACKWARD_DQ_WGSL, ATTN_HD4_VARIANTS[0], Some(&layouts.backward_qk)),
+            backward_dk: attn_pipeline(device, "Attn Backward dK", CAUSAL_ATTN_BACKWARD_DK_WGSL, ATTN_HD4_VARIANTS[0], Some(&layouts.backward_qk)),
+            backward_dv: attn_pipeline(device, "Attn Backward dV", CAUSAL_ATTN_BACKWARD_DV_WGSL, ATTN_HD4_VARIANTS[0], Some(&layouts.backward_v)),
+        };
+
+        (narrow, widest)
     }
 
     fn optim_pipelines(engine: &VulkanEngine) -> Result<OptimPipelines> {
@@ -363,7 +509,7 @@ impl KernelRegistry {
         let gemm = Self::gemm_pipelines(engine)?;
         let embed = Self::embed_pipelines(engine)?;
         let norm = Self::norm_pipelines(engine)?;
-        let attn = Self::attn_pipelines(engine)?;
+        let (attn_narrow, attn) = Self::attn_pipelines(engine);
         let optim = Self::optim_pipelines(engine)?;
         let elementwise = Self::elementwise_pipelines(engine)?;
 
@@ -388,6 +534,7 @@ impl KernelRegistry {
             attn_backward_dq_pipeline: attn.backward_dq,
             attn_backward_dk_pipeline: attn.backward_dk,
             attn_backward_dv_pipeline: attn.backward_dv,
+            attn_narrow,
             qk_norm_forward_pipeline: norm.qk_forward,
             qk_norm_backward_pipeline: norm.qk_backward,
             grad_sqnorm_pipeline: elementwise.grad_sqnorm,
@@ -542,6 +689,28 @@ mod tests {
         k: u32,
         n: u32,
         _pad: u32,
+    }
+
+    /// A template that lost its marker would still compile, at `HD4 = 16` for every width, and the
+    /// step would silently go back to the padded loops this specialisation exists to remove.
+    #[test]
+    fn every_attention_template_carries_the_head_width() {
+        for (name, template) in [
+            ("forward", CAUSAL_ATTN_FORWARD_WGSL),
+            ("dQ", CAUSAL_ATTN_BACKWARD_DQ_WGSL),
+            ("dK", CAUSAL_ATTN_BACKWARD_DK_WGSL),
+            ("dV", CAUSAL_ATTN_BACKWARD_DV_WGSL),
+        ] {
+            let narrow = specialise_attn(template, ATTN_HD4_VARIANTS[0]);
+            assert!(!narrow.contains(ATTN_HD4_MARKER), "{name}: marker left in the specialised source");
+            assert!(narrow.contains("const HD4: u32 = 8u;"), "{name}: the width did not reach the constant");
+            // The width has to size the LDS tile and the per-thread rows, and bound every loop.
+            assert!(narrow.contains("array<array<vec4<f32>, HD4>, TILE>"), "{name}: the LDS tile is not sized by HD4");
+            assert!(narrow.contains("array<vec4<f32>, HD4>;"), "{name}: no register row is sized by HD4");
+            assert!(narrow.contains("i < HD4"), "{name}: no inner loop is bounded by HD4");
+            assert!(!narrow.contains("i < 16u"), "{name}: an inner loop still runs the widest width");
+            assert!(specialise_attn(template, ATTN_HD4_WIDEST).contains("const HD4: u32 = 16u;"), "{name}: the widest width did not substitute");
+        }
     }
 
     fn cpu_gemm(m: usize, k: usize, n: usize, a: &[f32], b: &[f32]) -> Vec<f64> {

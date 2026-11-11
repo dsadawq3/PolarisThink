@@ -140,6 +140,53 @@ impl<'a> Trainer<'a> {
         Ok(step)
     }
 
+    /// Replaces the model with the weights of an older checkpoint and its optimizer state.
+    ///
+    /// This is the rollback path, not the resume path: the run continues inside the same
+    /// process after a numerical divergence, so everything that describes the *run* (the step
+    /// counter, the LR schedule) stays where the caller puts it, while every buffer on the
+    /// device goes back to the last state that was known to be healthy.
+    pub(crate) fn reload_checkpoint(&mut self, weights: &Path) -> Result<usize> {
+        let step = step_from_path(weights).ok_or_else(|| {
+            anyhow::anyhow!(
+                "{} is not named polaris_model_step_<N>.bin: the step in the name is the step                  the rollback continues from",
+                weights.display()
+            )
+        })?;
+        self.model.load_checkpoint(self.engine, weights)?;
+
+        let opt_path = moments_path(weights);
+        if opt_path.exists() {
+            self.restore_optimizer_state(&opt_path)?;
+        } else {
+            println!(
+                "{}",
+                format!(
+                    "  ⚠️  {} has no optimizer state: the rollback continues with fresh AdamW                      moments and Muon momentum, so expect a brief loss spike",
+                    opt_path.display()
+                )
+                .yellow()
+            );
+        }
+
+        let manifest = manifest_path(weights);
+        match CheckpointManifest::load(&manifest) {
+            Ok(m) => {
+                self.tokens_seen = if m.tokens_seen > 0 {
+                    m.tokens_seen
+                } else {
+                    step as u64 * self.tokens_per_step()
+                };
+                if let Some(loss) = m.last_loss {
+                    self.last_loss = loss;
+                }
+            }
+            Err(_) => self.tokens_seen = step as u64 * self.tokens_per_step(),
+        }
+
+        Ok(step)
+    }
+
     /// Tokens one optimizer step consumes: every micro-batch of the group runs a full window.
     pub(crate) fn tokens_per_step(&self) -> u64 {
         self.args.accum.max(1) as u64 * self.model.batch_size as u64 * self.model.config.seq_len as u64
