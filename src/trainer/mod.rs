@@ -2,6 +2,11 @@ pub mod critic;
 
 pub use critic::LexicalCritic;
 
+/// How many training steps may be submitted before the host blocks on the GPU. Each
+/// submitted step pins over a hundred MB of host memory in wgpu until the device is
+/// waited on, so this bounds peak commit at a few GB instead of letting it grow unbounded.
+const SINK_EVERY_STEPS: usize = 8;
+
 use crate::data::{ByteTokenizer, DataLoader};
 use crate::kernels::KernelRegistry;
 use crate::nn::PolarisTransformer;
@@ -32,6 +37,9 @@ pub struct TrainingArgs {
     pub checkpoint_dir: PathBuf,
     pub critic_file: Option<PathBuf>,
     pub probe_every: usize,
+    /// Evaluate the held-out batches every N steps (0 disables)
+    pub eval_every: usize,
+    pub eval_data: Vec<(Vec<u32>, Vec<u32>)>,
 }
 
 pub struct Trainer<'a> {
@@ -109,6 +117,24 @@ impl<'a> Trainer<'a> {
         }
     }
 
+    /// Mean held-out loss over the frozen eval batches. Only the forward pass matters here:
+    /// the gradients it produces are never applied and are cleared by the next train step.
+    async fn eval_heldout(&mut self) -> Result<f32> {
+        let mut total = 0.0f64;
+        for (inputs, targets) in &self.args.eval_data {
+            self.engine.write_u32_buffer(&self.model.input_buf, inputs);
+            self.engine.write_u32_buffer(&self.model.target_buf, targets);
+            let mut encoder = self.engine.device.create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("Held-out Eval"),
+            });
+            self.model.forward_backward(self.kernels, &mut encoder);
+            self.engine.queue.submit(std::iter::once(encoder.finish()));
+            let loss = self.engine.read_buffer(&self.model.loss_scalar).await?;
+            total += loss.first().copied().unwrap_or(0.0) as f64;
+        }
+        Ok((total / self.args.eval_data.len().max(1) as f64) as f32)
+    }
+
     pub async fn train_loop(&mut self) -> Result<()> {
         println!("{}", "🚀 Initializing PolarisThink Actor-Critic Training Engine on RX 580...".green().bold());
         self.telemetry.print_table_header();
@@ -146,10 +172,10 @@ impl<'a> Trainer<'a> {
             let inter = self.model.config.intermediate_dim as u32;
             for l in 0..self.model.config.num_layers {
                 let bg = &self.model.layer_bind_groups[l];
-                self.kernels.dispatch_prebaked(&mut enc_gemm, "QKV", &self.kernels.gemm_forward_pipeline, &bg.qkv_fwd, ((3 * d).div_ceil(64), b_s.div_ceil(64), 1));
-                self.kernels.dispatch_prebaked(&mut enc_gemm, "Out", &self.kernels.gemm_forward_pipeline, &bg.out_fwd, (d.div_ceil(64), b_s.div_ceil(64), 1));
-                self.kernels.dispatch_prebaked(&mut enc_gemm, "GateUp", &self.kernels.gemm_forward_pipeline, &bg.gate_up_fwd, ((2 * inter).div_ceil(64), b_s.div_ceil(64), 1));
-                self.kernels.dispatch_prebaked(&mut enc_gemm, "Down", &self.kernels.gemm_forward_pipeline, &bg.down_fwd, (d.div_ceil(64), b_s.div_ceil(64), 1));
+                self.kernels.dispatch_gemm_forward(&mut enc_gemm, "QKV", &bg.qkv_fwd, b_s, d, 3 * d);
+                self.kernels.dispatch_gemm_forward(&mut enc_gemm, "Out", &bg.out_fwd, b_s, d, d);
+                self.kernels.dispatch_gemm_forward(&mut enc_gemm, "GateUp", &bg.gate_up_fwd, b_s, d, 2 * inter);
+                self.kernels.dispatch_gemm_forward(&mut enc_gemm, "Down", &bg.down_fwd, b_s, inter, d);
             }
             self.engine.queue.submit(std::iter::once(enc_gemm.finish()));
             self.engine.device.poll(wgpu::Maintain::Wait);
@@ -237,6 +263,14 @@ impl<'a> Trainer<'a> {
             // Submit pre-baked command stream to AMD Vulkan Queue
             self.engine.queue.submit(std::iter::once(encoder.finish()));
 
+            // wgpu keeps roughly 100+ MB of submitted work alive per step until the device is
+            // actually waited on, and Submit/Maintain::Poll is not enough. With sparse
+            // --log-every nothing else drains it, so host commit grows until the machine dies.
+            // Waiting every few steps bounds it while the GPU stays the bottleneck.
+            if step % SINK_EVERY_STEPS == 0 {
+                self.engine.device.poll(wgpu::Maintain::Wait);
+            }
+
             if profiling {
                 self.print_profile(step);
             }
@@ -248,6 +282,15 @@ impl<'a> Trainer<'a> {
                 let loss = loss_vec.first().copied().unwrap_or(0.0);
                 let vram_mb = self.engine.allocated_vram_mb();
                 self.telemetry.log_step(step, self.args.max_steps, loss, lr, vram_mb);
+            }
+
+            // 2b. Held-out evaluation on a frozen batch set
+            if self.args.eval_every > 0
+                && !self.args.eval_data.is_empty()
+                && (step % self.args.eval_every == 0 || step == self.args.max_steps)
+            {
+                let eval_loss = self.eval_heldout().await?;
+                println!("  📏 EVAL step={} held_out_loss={:.5}", step, eval_loss);
             }
 
             // 3. Online Rollout Probing & Lexical Critic Error Feedback Loop
@@ -506,6 +549,9 @@ impl<'a> Trainer<'a> {
 
         let lm_data = self.engine.read_buffer(&self.model.lm_head.val).await?;
         file.write_all(bytemuck::cast_slice(&lm_data))?;
+
+        let alpha = self.engine.read_buffer(&self.model.alpha.val).await?;
+        file.write_all(bytemuck::cast_slice(&alpha))?;
 
         println!("  💾 Checkpoint saved: {}", path.display().to_string().cyan());
         Ok(())

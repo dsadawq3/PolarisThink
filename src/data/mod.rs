@@ -270,10 +270,8 @@ impl ComputeBlock {
             return (inputs, targets);
         }
 
-        let mut rng = rand::thread_rng();
-
         for _ in 0..self.batch_size {
-            let start = if max_start > 0 { rng.gen_range(0..max_start) } else { 0 };
+            let start = if max_start > 0 { crate::rng::next_below(max_start) } else { 0 };
             for s in 0..self.seq_len {
                 inputs.push(self.tokens[start + s]);
                 targets.push(self.tokens[start + s + 1]);

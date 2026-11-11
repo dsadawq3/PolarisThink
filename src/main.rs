@@ -4,6 +4,7 @@ mod cli;
 mod data;
 mod kernels;
 mod nn;
+mod rng;
 mod telemetry;
 mod trainer;
 mod vulkan;
@@ -13,10 +14,11 @@ use clap::Parser;
 use cli::{BenchArgs, Commands, GenerateArgs, PolarisCli, TrainArgs};
 use colored::*;
 use data::{BpeTokenizer, ByteTokenizer, DataLoader};
-use kernels::KernelRegistry;
+use kernels::{GemmVariant, KernelRegistry};
 use nn::{GemmUniforms, ModelConfig, PolarisTransformer};
 use rand::Rng;
 use std::io::Write;
+use std::path::PathBuf;
 use std::time::Instant;
 use telemetry::TelemetryLogger;
 use trainer::{Trainer, TrainingArgs};
@@ -62,31 +64,45 @@ async fn async_main() -> Result<()> {
     Ok(())
 }
 
-async fn run_benchmark(
+fn parse_gemm_shape(spec: &str) -> Result<(usize, usize, usize)> {
+    let parts: Vec<&str> = spec.split(['x', 'X', '*']).collect();
+    if parts.len() != 3 {
+        return Err(anyhow::anyhow!(
+            "bad shape '{}': expected MxKxN, e.g. 4096x256x1536",
+            spec
+        ));
+    }
+    let mut dims = [0usize; 3];
+    for (slot, text) in dims.iter_mut().zip(parts) {
+        *slot = text
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| anyhow::anyhow!("bad shape '{}': '{}' is not a positive integer", spec, text))?;
+        if *slot == 0 {
+            return Err(anyhow::anyhow!("bad shape '{}': dimensions must be greater than zero", spec));
+        }
+    }
+    Ok((dims[0], dims[1], dims[2]))
+}
+
+/// Times one GEMM shape and returns the average wall-clock time of a single dispatch.
+fn bench_gemm_shape(
     engine: &VulkanEngine,
     kernels: &KernelRegistry,
-    args: BenchArgs,
-) -> Result<()> {
-    let dummy_telemetry = TelemetryLogger::new(0, 0, 0, None);
-    dummy_telemetry.print_device_banner(&engine.info);
-
-    let n = args.matrix_dim;
-    println!(
-        "{} Running Polaris GCN 4.0 Tiled GEMM Benchmark (Size: {}x{}, Wave64 LDS Tiling)...",
-        "⚡".yellow(),
-        n,
-        n
-    );
-
-    let elements = n * n;
-    let initial_data = vec![1.0f32; elements];
-    let a = engine.create_buffer_init("bench_a", &initial_data);
-    let b = engine.create_buffer_init("bench_b", &initial_data);
-    let c = engine.create_buffer("bench_c", elements);
+    variant: GemmVariant,
+    (m, k, n): (usize, usize, usize),
+    warmup_iters: usize,
+    bench_iters: usize,
+) -> Result<f64> {
+    let a_data = vec![1.0f32; m * k];
+    let b_data = vec![1.0f32; k * n];
+    let a = engine.create_buffer_init("bench_a", &a_data);
+    let b = engine.create_buffer_init("bench_b", &b_data);
+    let c = engine.create_buffer("bench_c", m * n);
 
     let u = GemmUniforms {
-        m: n as u32,
-        k: n as u32,
+        m: m as u32,
+        k: k as u32,
         n: n as u32,
         _pad: 0,
     };
@@ -95,9 +111,10 @@ async fn run_benchmark(
         contents: bytemuck::bytes_of(&u),
         usage: BufferUsages::UNIFORM,
     });
+    let pipeline = kernels.gemm_forward_pipeline_for(variant);
     let bench_bg = engine.device.create_bind_group(&BindGroupDescriptor {
         label: Some("Bench GEMM BindGroup"),
-        layout: &kernels.gemm_forward_pipeline.get_bind_group_layout(0),
+        layout: &pipeline.get_bind_group_layout(0),
         entries: &[
             BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
             BindGroupEntry { binding: 1, resource: a.buffer.as_entire_binding() },
@@ -106,56 +123,115 @@ async fn run_benchmark(
         ],
     });
 
-    let workgroups = ((n as u32).div_ceil(64), (n as u32).div_ceil(64), 1);
+    let workgroups = KernelRegistry::gemm_forward_grid(variant, m, n);
 
-    // Warmup
-    print!("  Warming up compute pipelines ({} iters)...", args.warmup_iters);
-    for _ in 0..args.warmup_iters {
+    for _ in 0..warmup_iters {
         let mut encoder = engine.device.create_command_encoder(&CommandEncoderDescriptor {
             label: Some("Bench Warmup Encoder"),
         });
-        kernels.dispatch_prebaked(&mut encoder, "Bench GEMM", &kernels.gemm_forward_pipeline, &bench_bg, workgroups);
+        kernels.dispatch_prebaked(&mut encoder, "Bench GEMM", pipeline, &bench_bg, workgroups);
         engine.queue.submit(std::iter::once(encoder.finish()));
-        engine.device.poll(wgpu::Maintain::Wait);
+        engine.device.poll(Maintain::Wait);
     }
-    println!(" {}", "done".green());
 
-    // Timed benchmark
-    println!("  Executing {} timed iterations on RX 580...", args.bench_iters);
-    let start = Instant::now();
+    let mut best = f64::MAX;
+    let mut total = 0.0;
 
-    for _ in 0..args.bench_iters {
+    // Time in batches: sync overhead per dispatch would otherwise dominate short shapes.
+    const BATCH: usize = 10;
+    let rounds = bench_iters.div_ceil(BATCH);
+    for _ in 0..rounds {
         let mut encoder = engine.device.create_command_encoder(&CommandEncoderDescriptor {
             label: Some("Bench Timed Encoder"),
         });
-        kernels.dispatch_prebaked(&mut encoder, "Bench GEMM", &kernels.gemm_forward_pipeline, &bench_bg, workgroups);
+        for _ in 0..BATCH {
+            kernels.dispatch_prebaked(&mut encoder, "Bench GEMM", pipeline, &bench_bg, workgroups);
+        }
+        let start = Instant::now();
         engine.queue.submit(std::iter::once(encoder.finish()));
-        engine.device.poll(wgpu::Maintain::Wait);
+        engine.device.poll(Maintain::Wait);
+        let secs = start.elapsed().as_secs_f64() / BATCH as f64;
+        total += secs * BATCH as f64;
+        best = best.min(secs);
     }
 
-    let elapsed = start.elapsed();
-    let avg_time_sec = elapsed.as_secs_f64() / (args.bench_iters as f64);
-    let avg_time_ms = avg_time_sec * 1000.0;
+    Ok(total / (rounds * BATCH) as f64)
+}
 
-    // FLOPs for NxN GEMM: 2 * N^3
-    let flops = 2.0 * (n as f64) * (n as f64) * (n as f64);
-    let tflops = (flops / avg_time_sec) / 1e12;
-    let gflops = tflops * 1000.0;
+async fn run_benchmark(
+    engine: &VulkanEngine,
+    kernels: &KernelRegistry,
+    args: BenchArgs,
+) -> Result<()> {
+    let dummy_telemetry = TelemetryLogger::new(0, 0, 0, None);
+    dummy_telemetry.print_device_banner(&engine.info);
 
-    // Memory read/write: 2 inputs + 1 output = 3 * N^2 * 4 bytes
-    let bytes_transferred = 3.0 * (elements as f64) * 4.0;
-    let gb_sec = (bytes_transferred / avg_time_sec) / 1e9;
+    let variant = GemmVariant::parse(&args.variant).ok_or_else(|| {
+        anyhow::anyhow!(
+            "unknown GEMM variant '{}': expected v1 or v3",
+            args.variant
+        )
+    })?;
 
-    let eff_percent = (tflops / (engine.info.peak_fp32_tflops as f64)) * 100.0;
+    let shapes: Vec<(usize, usize, usize)> = if args.shapes.is_empty() {
+        let n = args.matrix_dim;
+        vec![(n, n, n)]
+    } else {
+        args.shapes
+            .iter()
+            .map(|s| parse_gemm_shape(s))
+            .collect::<Result<Vec<_>>>()?
+    };
 
+    println!(
+        "{} Running Polaris GCN 4.0 Tiled GEMM Benchmark (kernel {}, {} warmup / {} timed iters)...",
+        "⚡".yellow(),
+        variant.label(),
+        args.warmup_iters,
+        args.bench_iters
+    );
+
+    let peak = engine.info.peak_fp32_tflops as f64;
     println!();
-    println!("{}", "══════════════════════════════════════════════════════════════════════════════════".cyan().bold());
-    println!("  {}  {}", "BENCHMARK RESULTS".yellow().bold(), "[REAL HARDWARE MEASUREMENTS]".green().bold());
-    println!("{}", "══════════════════════════════════════════════════════════════════════════════════".cyan().bold());
-    println!("  {:<26} : {:.3} ms", "Average Step Latency".white(), avg_time_ms);
-    println!("  {:<26} : {} GFLOPS ({:.3} TFLOPS)", "Compute Throughput".white(), format!("{:.1}", gflops).bright_yellow().bold(), tflops);
-    println!("  {:<26} : {:.2} GB/s", "Effective Memory Bandwidth".white(), gb_sec);
-    println!("  {:<26} : {:.2} % of theoretical peak ({:.2} TFLOPS)", "Polaris Peak Utilization".white(), eff_percent, engine.info.peak_fp32_tflops);
+    println!(
+        "  {:<22} {:>12} {:>12} {:>10} {:>14}",
+        "Shape (M×K×N)", "Time", "GFLOPS", "% Peak", "Min GB/s"
+    );
+    println!("  {}", "─".repeat(74).dimmed());
+
+    for shape @ (m, k, n) in shapes {
+        let secs = bench_gemm_shape(
+            engine,
+            kernels,
+            variant,
+            shape,
+            args.warmup_iters,
+            args.bench_iters,
+        )?;
+        let flops = 2.0 * (m as f64) * (k as f64) * (n as f64);
+        let tflops = (flops / secs) / 1e12;
+        let gflops = tflops * 1000.0;
+        let min_bytes = ((m * k) + (k * n) + (m * n)) as f64 * 4.0;
+        let gb_sec = (min_bytes / secs) / 1e9;
+        let eff = (tflops / peak) * 100.0;
+
+        println!(
+            "  {:<22} {:>9.3} ms {:>12} {:>9.2}% {:>14.2}",
+            format!("{}×{}×{}", m, k, n),
+            secs * 1000.0,
+            if gflops >= 1000.0 {
+                format!("{:.1} GF/s", gflops)
+            } else {
+                format!("{:.0} GF/s", gflops)
+            },
+            eff,
+            gb_sec
+        );
+    }
+
+    println!("  {}", "─".repeat(74).dimmed());
+    println!("  % Peak is measured against {:.2} TFLOPS (RX 580 FP32).", peak);
+    println!();
     println!("{}", "══════════════════════════════════════════════════════════════════════════════════".cyan().bold());
     println!();
 
@@ -221,6 +297,10 @@ async fn run_training(
         (tokenizer.vocab_size, dl)
     };
 
+    // Seed the shared stream before any weights or batches are drawn, so two runs with the
+    // same --seed are paired (identical init, identical batch order).
+    rng::seed(args.seed);
+
     let mut config = ModelConfig::new(
         vocab_size,
         args.hidden_dim,
@@ -230,6 +310,30 @@ async fn run_training(
         args.seq_len,
     );
     config.qk_norm = !args.no_qk_norm;
+    config.train_depth_mix = args.depth_mix;
+
+    // Held-out batches are drawn once from a separate corpus file, so every run of an
+    // ablation evaluates on exactly the same data (paired comparison across runs).
+    let mut eval_data: Vec<(Vec<u32>, Vec<u32>)> = Vec::new();
+    if args.eval_batches > 0 {
+        let eval_path = args
+            .eval_file
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(r"C:\Users\PC MOD\PolarisThink\data_val_2048.bin"));
+        if eval_path.exists() {
+            let mut loader = DataLoader::from_binary_file(&eval_path, args.batch_size, args.seq_len)?;
+            println!(
+                "  📏 Held-out eval: {} batches from {}",
+                args.eval_batches,
+                eval_path.display()
+            );
+            for _ in 0..args.eval_batches {
+                eval_data.push(loader.next_batch());
+            }
+        } else {
+            println!("  ⚠️  Eval file not found: {}", eval_path.display());
+        }
+    }
 
     let param_count = config.total_parameters();
     let mut telemetry = TelemetryLogger::new(
@@ -258,6 +362,8 @@ async fn run_training(
         checkpoint_dir: args.checkpoint_dir,
         critic_file: args.critic_file,
         probe_every: args.probe_every,
+        eval_every: args.eval_every,
+        eval_data,
     };
 
     let mut trainer = Trainer::new(
@@ -433,6 +539,7 @@ async fn run_generation(
                 bpe.bos_token,
                 bpe.eos_token,
                 step < 25,
+                !args.no_ngram_block,
             );
 
             if next_token == bpe.eos_token {
@@ -640,6 +747,7 @@ fn sample_token_bpe(
     bos_token: u32,
     eos_token: u32,
     suppress_eos: bool,
+    ngram_block: bool,
 ) -> u32 {
     let mut logits = raw_logits.to_vec();
 
@@ -653,7 +761,7 @@ fn sample_token_bpe(
     }
 
     // 1. 3-gram repetition blocking (Prevents loop traps like "на колени ... на колени")
-    if recent_tokens.len() >= 3 {
+    if ngram_block && recent_tokens.len() >= 3 {
         let l = recent_tokens.len();
         let target_pair = (recent_tokens[l - 2], recent_tokens[l - 1]);
         for i in 0..l - 2 {

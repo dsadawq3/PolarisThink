@@ -21,6 +21,9 @@ pub struct ModelConfig {
     pub eps: f32,
     /// RMS-normalize Q and K per head; checkpoints trained before it existed need false
     pub qk_norm: bool,
+    /// Learn the depth-mixing weights (attention over previous layer outputs).
+    /// With the identity initialisation this flag only controls whether the scalars move.
+    pub train_depth_mix: bool,
 }
 
 impl ModelConfig {
@@ -53,6 +56,7 @@ impl ModelConfig {
             seq_len,
             eps: 1e-5,
             qk_norm: true,
+            train_depth_mix: false,
         }
     }
 
@@ -172,6 +176,16 @@ pub struct AddTensorsUniforms {
     pub _pad0: u32,
     pub _pad1: u32,
     pub _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct MixUniforms {
+    pub count_vec4: u32,
+    /// index into the depth-mixing scalar table, baked once per (layer, source) pair
+    pub idx: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
 }
 
 #[repr(C)]
@@ -319,12 +333,11 @@ impl Parameter {
         std: f32,
     ) -> Self {
         let elements = rows * cols;
-        let mut rng = rand::thread_rng();
-        // Box-Muller: rand 0.8 has no Normal without the rand_distr crate
+        // Box-Muller over the shared deterministic stream: same seed, same init
         let data: Vec<f32> = (0..elements)
             .map(|_| {
-                let u1: f32 = rng.gen_range(f32::EPSILON..1.0);
-                let u2: f32 = rng.gen_range(0.0..1.0);
+                let u1: f32 = crate::rng::next_f32().max(f32::EPSILON);
+                let u2: f32 = crate::rng::next_f32();
                 (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos() * std
             })
             .collect();
@@ -442,6 +455,10 @@ pub struct GlobalBindGroups {
 pub struct PolarisTransformer {
     pub config: ModelConfig,
     pub embed: Parameter,
+    /// Depth-mixing scalars, layer-major [L x L]: entry (l, j) weights the output of
+    /// block j-1 (j == 0 is the embedding) on the way into block l. Identity at init,
+    /// which makes the mixed model bit-identical to the plain residual chain.
+    pub alpha: Parameter,
     pub layers: Vec<LayerWeights>,
     pub final_norm: Parameter,
     pub lm_head: Parameter,
@@ -451,12 +468,19 @@ pub struct PolarisTransformer {
     pub target_buf: GpuBuffer,
     pub x_embed: GpuBuffer,
     pub layer_acts: Vec<LayerActivations>,
+    /// Mixed input of every block (the depth-mixed residual stream, one per layer)
+    pub mix: Vec<GpuBuffer>,
+    /// Gradient of each mixed input
+    pub d_mix: Vec<GpuBuffer>,
     pub x_final_norm: GpuBuffer,
     pub rsqrt_final_norm: GpuBuffer,
     pub logits: GpuBuffer,
     pub d_logits: GpuBuffer,
     pub loss_scalar: GpuBuffer,
     pub d_x: GpuBuffer,
+    /// Scratch output of the LM-head input gradient; d_x itself is now the embedding
+    /// gradient accumulated by the depth-mixing scatter.
+    pub d_x_head: GpuBuffer,
     // Global sum of squared gradients for clipping
     pub grad_sq: GpuBuffer,
     // Muon state for the 4 hidden matrices of every layer: qkv, o, gate_up, down
@@ -465,6 +489,10 @@ pub struct PolarisTransformer {
 
     // Pre-Baked BindGroups for Zero-CPU-Allocation Dispatch
     pub layer_bind_groups: Vec<LayerBindGroups>,
+    /// [layer][source] forward mix bind groups (mix[l] += alpha[l][j] * X_j)
+    pub mix_fwd_bg: Vec<Vec<BindGroup>>,
+    /// [layer][source] backward mix bind groups (dX_j += alpha[l][j] * d_mix[l])
+    pub mix_bwd_bg: Vec<Vec<BindGroup>>,
     pub global_bind_groups: GlobalBindGroups,
 
     // Precomputed dispatch grid dimensions
@@ -497,8 +525,24 @@ impl PolarisTransformer {
         let grad_sq = engine.create_buffer("grad_sq_sum", 1);
         let embed = Parameter::rand_normal(engine, kernels, &grad_sq, "embed", vocab, d, 1.0);
 
+        // Depth-mixing scalars: identity init means layer l reads only the output of block
+        // l-1, so the mixed graph starts out exactly equal to the plain residual chain.
+        let alpha_taps = config.num_layers * config.num_layers;
+        let alpha_elements = alpha_taps.div_ceil(4) * 4;
+        let mut alpha_init = vec![0.0f32; alpha_elements];
+        for l in 0..config.num_layers {
+            alpha_init[l * config.num_layers + l] = 1.0;
+        }
+        let alpha = Parameter::new(engine, kernels, &grad_sq, "depth_alpha", alpha_elements, &alpha_init);
+
         let mut layers = Vec::with_capacity(config.num_layers);
         let mut layer_acts = Vec::with_capacity(config.num_layers);
+        let mut mix = Vec::with_capacity(config.num_layers);
+        let mut d_mix = Vec::with_capacity(config.num_layers);
+        for l in 0..config.num_layers {
+            mix.push(engine.create_buffer(&format!("l{}_mix", l), b_s * d));
+            d_mix.push(engine.create_buffer(&format!("l{}_d_mix", l), b_s * d));
+        }
 
         let std_in = 0.5 / (d as f32).sqrt();
 
@@ -550,6 +594,7 @@ impl PolarisTransformer {
         let d_logits = engine.create_buffer("d_logits", b_s * vocab);
         let loss_scalar = engine.create_buffer("loss_scalar", 1);
         let d_x = engine.create_buffer("d_x", b_s * d);
+        let d_x_head = engine.create_buffer("d_x_head", b_s * d);
 
         // =========================================================================
         // PRE-BAKE ALL LAYER BIND GROUPS & UNIFORM BUFFERS
@@ -578,17 +623,10 @@ impl PolarisTransformer {
             let acts = &layer_acts[l];
             let weights = &layers[l];
 
-            let cur_x_buffer = if l == 0 {
-                &x_embed.buffer
-            } else {
-                &layer_acts[l - 1].mlp_down.buffer
-            };
-
-            let prev_d_x_buffer = if l == 0 {
-                &d_x.buffer
-            } else {
-                &layer_acts[l - 1].d_mlp_down.buffer
-            };
+            // Every block reads the depth-mixed stream, and its input gradient lands in a
+            // dedicated buffer that the mixing scatter then distributes to all sources.
+            let cur_x_buffer = &mix[l].buffer;
+            let prev_d_x_buffer = &d_mix[l].buffer;
 
             // 1. RMSNorm 1 Forward
             let u_norm1_fwd = make_uniform_buf(&engine.device, "u_norm1_fwd", &RmsNormUniforms {
@@ -613,7 +651,7 @@ impl PolarisTransformer {
             });
             let qkv_fwd = make_bind_group(
                 &engine.device,
-                &kernels.gemm_forward_pipeline.get_bind_group_layout(0),
+                &kernels.gemm_forward_layout(d as usize, 3 * d as usize),
                 "qkv_fwd_bg",
                 &[&u_qkv_fwd, &acts.norm1_out.buffer, &weights.w_qkv.val.buffer, &acts.qkv.buffer],
             );
@@ -683,7 +721,7 @@ impl PolarisTransformer {
             });
             let out_fwd = make_bind_group(
                 &engine.device,
-                &kernels.gemm_forward_pipeline.get_bind_group_layout(0),
+                &kernels.gemm_forward_layout(d as usize, d as usize),
                 "out_fwd_bg",
                 &[&u_out_fwd, &acts.attn_context.buffer, &weights.w_o.val.buffer, &acts.attn_proj.buffer],
             );
@@ -725,7 +763,7 @@ impl PolarisTransformer {
             });
             let gate_up_fwd = make_bind_group(
                 &engine.device,
-                &kernels.gemm_forward_pipeline.get_bind_group_layout(0),
+                &kernels.gemm_forward_layout(d as usize, 2 * inter as usize),
                 "gate_up_fwd_bg",
                 &[&u_gate_up_fwd, &acts.norm2_out.buffer, &weights.w_gate_up.val.buffer, &acts.gate_up.buffer],
             );
@@ -753,7 +791,7 @@ impl PolarisTransformer {
             });
             let down_fwd = make_bind_group(
                 &engine.device,
-                &kernels.gemm_forward_pipeline.get_bind_group_layout(0),
+                &kernels.gemm_forward_layout(inter as usize, d as usize),
                 "down_fwd_bg",
                 &[&u_down_fwd, &acts.swiglu_out.buffer, &weights.w_down.val.buffer, &acts.mlp_down.buffer],
             );
@@ -785,7 +823,7 @@ impl PolarisTransformer {
             });
             let down_bwd_b = make_bind_group(
                 &engine.device,
-                &kernels.gemm_backward_b_pipeline.get_bind_group_layout(0),
+                &kernels.gemm_backward_b_layout(inter as usize, d as usize),
                 "down_bwd_b_bg",
                 &[&u_down_bwd_b, &acts.swiglu_out.buffer, &acts.d_mlp_down.buffer, &weights.w_down.grad.buffer],
             );
@@ -799,7 +837,7 @@ impl PolarisTransformer {
             });
             let down_bwd_a = make_bind_group(
                 &engine.device,
-                &kernels.gemm_backward_a_pipeline.get_bind_group_layout(0),
+                &kernels.gemm_backward_a_layout(inter as usize, d as usize),
                 "down_bwd_a_bg",
                 &[&u_down_bwd_a, &acts.d_mlp_down.buffer, &weights.w_down.val.buffer, &acts.d_swiglu.buffer],
             );
@@ -827,7 +865,7 @@ impl PolarisTransformer {
             });
             let gate_up_bwd_b = make_bind_group(
                 &engine.device,
-                &kernels.gemm_backward_b_pipeline.get_bind_group_layout(0),
+                &kernels.gemm_backward_b_layout(d as usize, 2 * inter as usize),
                 "gate_up_bwd_b_bg",
                 &[&u_gate_up_bwd_b, &acts.norm2_out.buffer, &acts.d_gate_up.buffer, &weights.w_gate_up.grad.buffer],
             );
@@ -841,7 +879,7 @@ impl PolarisTransformer {
             });
             let gate_up_bwd_a = make_bind_group(
                 &engine.device,
-                &kernels.gemm_backward_a_pipeline.get_bind_group_layout(0),
+                &kernels.gemm_backward_a_layout(d as usize, 2 * inter as usize),
                 "gate_up_bwd_a_bg",
                 &[&u_gate_up_bwd_a, &acts.d_gate_up.buffer, &weights.w_gate_up.val.buffer, &acts.d_norm2_out.buffer],
             );
@@ -884,7 +922,7 @@ impl PolarisTransformer {
             });
             let out_bwd_b = make_bind_group(
                 &engine.device,
-                &kernels.gemm_backward_b_pipeline.get_bind_group_layout(0),
+                &kernels.gemm_backward_b_layout(d as usize, d as usize),
                 "out_bwd_b_bg",
                 &[&u_out_bwd_b, &acts.attn_context.buffer, &acts.d_attn_proj.buffer, &weights.w_o.grad.buffer],
             );
@@ -898,7 +936,7 @@ impl PolarisTransformer {
             });
             let out_bwd_a = make_bind_group(
                 &engine.device,
-                &kernels.gemm_backward_a_pipeline.get_bind_group_layout(0),
+                &kernels.gemm_backward_a_layout(d as usize, d as usize),
                 "out_bwd_a_bg",
                 &[&u_out_bwd_a, &acts.d_attn_proj.buffer, &weights.w_o.val.buffer, &acts.d_attn_context.buffer],
             );
@@ -960,7 +998,7 @@ impl PolarisTransformer {
             });
             let qkv_bwd_b = make_bind_group(
                 &engine.device,
-                &kernels.gemm_backward_b_pipeline.get_bind_group_layout(0),
+                &kernels.gemm_backward_b_layout(d as usize, 3 * d as usize),
                 "qkv_bwd_b_bg",
                 &[&u_qkv_bwd_b, &acts.norm1_out.buffer, &acts.d_qkv.buffer, &weights.w_qkv.grad.buffer],
             );
@@ -974,7 +1012,7 @@ impl PolarisTransformer {
             });
             let qkv_bwd_a = make_bind_group(
                 &engine.device,
-                &kernels.gemm_backward_a_pipeline.get_bind_group_layout(0),
+                &kernels.gemm_backward_a_layout(d as usize, 3 * d as usize),
                 "qkv_bwd_a_bg",
                 &[&u_qkv_bwd_a, &acts.d_qkv.buffer, &weights.w_qkv.val.buffer, &acts.d_norm1_out.buffer],
             );
@@ -1045,6 +1083,48 @@ impl PolarisTransformer {
         }
 
         // =========================================================================
+        // PRE-BAKE DEPTH-MIX BIND GROUPS (one per (layer, source) pair)
+        // =========================================================================
+        let mix_count_vec4 = ((b_s * d) / 4) as u32;
+        let mut mix_fwd_bg = Vec::with_capacity(config.num_layers);
+        let mut mix_bwd_bg = Vec::with_capacity(config.num_layers);
+        for l in 0..config.num_layers {
+            let mut fwd_row = Vec::with_capacity(l + 1);
+            let mut bwd_row = Vec::with_capacity(l + 1);
+            for j in 0..=l {
+                let idx = (l * config.num_layers + j) as u32;
+                let u_mix = make_uniform_buf(&engine.device, "u_mix", &MixUniforms {
+                    count_vec4: mix_count_vec4,
+                    idx,
+                    _pad0: 0,
+                    _pad1: 0,
+                });
+
+                let (src_x, dst_dx) = if j == 0 {
+                    (&x_embed.buffer, &d_x.buffer)
+                } else {
+                    (&layer_acts[j - 1].mlp_down.buffer, &layer_acts[j - 1].d_mlp_down.buffer)
+                };
+
+                fwd_row.push(make_bind_group(
+                    &engine.device,
+                    &kernels.mix_axpby_pipeline.get_bind_group_layout(0),
+                    "mix_fwd_bg",
+                    &[&u_mix, &alpha.val.buffer, src_x, &mix[l].buffer],
+                ));
+
+                bwd_row.push(make_bind_group(
+                    &engine.device,
+                    &kernels.mix_dot_pipeline.get_bind_group_layout(0),
+                    "mix_bwd_bg",
+                    &[&u_mix, &alpha.val.buffer, &alpha.grad.buffer, &d_mix[l].buffer, src_x, dst_dx],
+                ));
+            }
+            mix_fwd_bg.push(fwd_row);
+            mix_bwd_bg.push(bwd_row);
+        }
+
+        // =========================================================================
         // PRE-BAKE GLOBAL BIND GROUPS
         // =========================================================================
         let final_layer_idx = config.num_layers - 1;
@@ -1087,7 +1167,7 @@ impl PolarisTransformer {
         });
         let lm_head_fwd = make_bind_group(
             &engine.device,
-            &kernels.gemm_forward_pipeline.get_bind_group_layout(0),
+            &kernels.gemm_forward_layout(d as usize, vocab as usize),
             "lm_head_fwd_bg",
             &[&u_lm_head_fwd, &x_final_norm.buffer, &lm_head.val.buffer, &logits.buffer],
         );
@@ -1115,12 +1195,13 @@ impl PolarisTransformer {
         });
         let lm_head_bwd_b = make_bind_group(
             &engine.device,
-            &kernels.gemm_backward_b_pipeline.get_bind_group_layout(0),
+            &kernels.gemm_backward_b_layout(d as usize, vocab as usize),
             "lm_head_bwd_b_bg",
             &[&u_lm_head_bwd_b, &x_final_norm.buffer, &d_logits.buffer, &lm_head.grad.buffer],
         );
 
-        // 6. LM Head Backward A: d_x = d_logits x lm_head^T
+        // 6. LM Head Backward A: d_x_head = d_logits x lm_head^T (scratch: d_x is the
+        //    embedding gradient, accumulated by the depth-mixing scatter below)
         let u_lm_head_bwd_a = make_uniform_buf(&engine.device, "u_lm_head_bwd_a", &GemmUniforms {
             m: b_s as u32,
             k: d as u32,
@@ -1129,9 +1210,9 @@ impl PolarisTransformer {
         });
         let lm_head_bwd_a = make_bind_group(
             &engine.device,
-            &kernels.gemm_backward_a_pipeline.get_bind_group_layout(0),
+            &kernels.gemm_backward_a_layout(d as usize, vocab as usize),
             "lm_head_bwd_a_bg",
-            &[&u_lm_head_bwd_a, &d_logits.buffer, &lm_head.val.buffer, &d_x.buffer],
+            &[&u_lm_head_bwd_a, &d_logits.buffer, &lm_head.val.buffer, &d_x_head.buffer],
         );
 
         // 7. Final RMSNorm Backward
@@ -1145,7 +1226,7 @@ impl PolarisTransformer {
             &engine.device,
             &kernels.rmsnorm_backward_pipeline.get_bind_group_layout(0),
             "final_norm_bwd_bg",
-            &[&u_final_norm_bwd, &d_x.buffer, &last_acts.mlp_down.buffer, &final_norm.val.buffer, &rsqrt_final_norm.buffer, &last_acts.d_mlp_down.buffer, &norm_partials.buffer],
+            &[&u_final_norm_bwd, &d_x_head.buffer, &last_acts.mlp_down.buffer, &final_norm.val.buffer, &rsqrt_final_norm.buffer, &last_acts.d_mlp_down.buffer, &norm_partials.buffer],
         );
         let final_norm_gamma_sum = gamma_sum_bg(&final_norm.grad, "final_norm_gamma_sum_bg");
 
@@ -1187,6 +1268,7 @@ impl PolarisTransformer {
         Ok(Self {
             config,
             embed,
+            alpha,
             layers,
             final_norm,
             lm_head,
@@ -1194,19 +1276,47 @@ impl PolarisTransformer {
             target_buf,
             x_embed,
             layer_acts,
+            mix,
+            d_mix,
             x_final_norm,
             rsqrt_final_norm,
             logits,
             d_logits,
             loss_scalar,
             d_x,
+            d_x_head,
             grad_sq,
             muon_scratch,
             muon,
             layer_bind_groups,
+            mix_fwd_bg,
+            mix_bwd_bg,
             global_bind_groups,
             batch_size,
         })
+    }
+
+    /// Forward depth mixing: mix[l] += alpha[l][j] * X_j for every earlier output
+    /// (j == 0 is the embedding, j == l is the previous block). One pass per source.
+    fn dispatch_mix_forward(&self, kernels: &KernelRegistry, encoder: &mut CommandEncoder, l: usize) {
+        let vec4 = ((self.batch_size * self.config.seq_len * self.config.hidden_dim) / 4) as usize;
+        let mut pass = kernels.begin_pass(encoder, "Depth Mix Forward");
+        pass.set_pipeline(&kernels.mix_axpby_pipeline);
+        for bg in &self.mix_fwd_bg[l] {
+            pass.set_bind_group(0, bg, &[]);
+            crate::kernels::dispatch_1d_safe(&mut pass, vec4);
+        }
+    }
+
+    /// Backward depth mixing: dX_j += alpha[l][j] * d_mix[l] and, in the same pass,
+    /// d_alpha[l][j] += <d_mix[l], X_j>. Fixed small grid, the kernel strides over the tensor.
+    fn dispatch_mix_backward(&self, kernels: &KernelRegistry, encoder: &mut CommandEncoder, l: usize) {
+        let mut pass = kernels.begin_pass(encoder, "Depth Mix Backward");
+        pass.set_pipeline(&kernels.mix_dot_pipeline);
+        for bg in &self.mix_bwd_bg[l] {
+            pass.set_bind_group(0, bg, &[]);
+            pass.dispatch_workgroups(SQNORM_GROUPS, 1, 1);
+        }
     }
 
     /// Full GPU Forward and Backward Pass:
@@ -1238,6 +1348,16 @@ impl PolarisTransformer {
         encoder.clear_buffer(&self.final_norm.grad.buffer, 0, None);
         encoder.clear_buffer(&self.lm_head.grad.buffer, 0, None);
 
+        // The depth-mixed inputs, their gradients and the per-source gradient buffers are
+        // pure accumulators, so they all start every step at zero.
+        encoder.clear_buffer(&self.alpha.grad.buffer, 0, None);
+        encoder.clear_buffer(&self.d_x.buffer, 0, None);
+        for l in 0..self.config.num_layers {
+            encoder.clear_buffer(&self.mix[l].buffer, 0, None);
+            encoder.clear_buffer(&self.d_mix[l].buffer, 0, None);
+            encoder.clear_buffer(&self.layer_acts[l].d_mlp_down.buffer, 0, None);
+        }
+
         // ==========================================
         // 2. FORWARD PASS
         // ==========================================
@@ -1255,6 +1375,9 @@ impl PolarisTransformer {
         for l in 0..self.config.num_layers {
             let bg = &self.layer_bind_groups[l];
 
+            // Build the mixed input of this block from every earlier output
+            self.dispatch_mix_forward(kernels, encoder, l);
+
             // Attention Pre-Norm
             kernels.dispatch_prebaked(
                 encoder,
@@ -1265,13 +1388,7 @@ impl PolarisTransformer {
             );
 
             // Fused QKV Projection: [b_s, d] x [d, 3*d] -> [b_s, 3*d]
-            kernels.dispatch_prebaked(
-                encoder,
-                "QKV Projection Forward",
-                &kernels.gemm_forward_pipeline,
-                &bg.qkv_fwd,
-                ((3 * d).div_ceil(64), b_s.div_ceil(64), 1),
-            );
+            kernels.dispatch_gemm_forward(encoder, "QKV Projection Forward", &bg.qkv_fwd, b_s, d, 3 * d);
 
             // In-place RoPE on Q and K slices inside QKV
             kernels.dispatch_prebaked_1d(
@@ -1302,13 +1419,7 @@ impl PolarisTransformer {
             );
 
             // Attention Out projection: [b_s, d] x [d, d] -> [b_s, d]
-            kernels.dispatch_prebaked(
-                encoder,
-                "Attn Out Forward",
-                &kernels.gemm_forward_pipeline,
-                &bg.out_fwd,
-                (d.div_ceil(64), b_s.div_ceil(64), 1),
-            );
+            kernels.dispatch_gemm_forward(encoder, "Attn Out Forward", &bg.out_fwd, b_s, d, d);
 
             // Residual connection 1: attn_proj += cur_x (128-bit vec4)
             kernels.dispatch_prebaked_1d(
@@ -1329,13 +1440,7 @@ impl PolarisTransformer {
             );
 
             // Fused Gate-Up Projection: [b_s, d] x [d, 2*inter] -> [b_s, 2*inter]
-            kernels.dispatch_prebaked(
-                encoder,
-                "Gate-Up Forward",
-                &kernels.gemm_forward_pipeline,
-                &bg.gate_up_fwd,
-                ((2 * inter).div_ceil(64), b_s.div_ceil(64), 1),
-            );
+            kernels.dispatch_gemm_forward(encoder, "Gate-Up Forward", &bg.gate_up_fwd, b_s, d, 2 * inter);
 
             // Fused SwiGLU Activation: gate_up -> swiglu_out (128-bit vec4)
             kernels.dispatch_prebaked_1d(
@@ -1347,13 +1452,7 @@ impl PolarisTransformer {
             );
 
             // Down Projection: [b_s, inter] x [inter, d] -> [b_s, d]
-            kernels.dispatch_prebaked(
-                encoder,
-                "Down Forward",
-                &kernels.gemm_forward_pipeline,
-                &bg.down_fwd,
-                (d.div_ceil(64), b_s.div_ceil(64), 1),
-            );
+            kernels.dispatch_gemm_forward(encoder, "Down Forward", &bg.down_fwd, b_s, inter, d);
 
             // Residual connection 2: mlp_down += attn_proj (128-bit vec4)
             kernels.dispatch_prebaked_1d(
@@ -1375,12 +1474,13 @@ impl PolarisTransformer {
         );
 
         // LM Head Projection: [b_s, d] x [d, vocab] -> [b_s, vocab]
-        kernels.dispatch_prebaked(
+        kernels.dispatch_gemm_forward(
             encoder,
             "LM Head Forward",
-            &kernels.gemm_forward_pipeline,
             &self.global_bind_groups.lm_head_fwd,
-            (vocab.div_ceil(64), b_s.div_ceil(64), 1),
+            b_s,
+            d,
+            vocab,
         );
 
         // Fused Cross-Entropy Loss & Softmax Backprop Gradient d_logits
@@ -1398,21 +1498,23 @@ impl PolarisTransformer {
 
         // LM Head backward:
         // d_lm_head = x_final_norm^T x d_logits
-        kernels.dispatch_prebaked(
+        kernels.dispatch_gemm_backward_b(
             encoder,
             "LM Head Backward dB",
-            &kernels.gemm_backward_b_pipeline,
             &self.global_bind_groups.lm_head_bwd_b,
-            (vocab.div_ceil(64), d.div_ceil(64), 1),
+            b_s,
+            d,
+            vocab,
         );
 
         // d_x = d_logits x lm_head^T
-        kernels.dispatch_prebaked(
+        kernels.dispatch_gemm_backward_a(
             encoder,
             "LM Head Backward dA",
-            &kernels.gemm_backward_a_pipeline,
             &self.global_bind_groups.lm_head_bwd_a,
-            (d.div_ceil(64), b_s.div_ceil(64), 1),
+            b_s,
+            d,
+            vocab,
         );
 
         // Final RMSNorm backward, then sum the per-group dgamma partials
@@ -1432,22 +1534,10 @@ impl PolarisTransformer {
 
             // MLP Down projection backward:
             // d_w_down = swiglu_out^T x d_mlp_down
-            kernels.dispatch_prebaked(
-                encoder,
-                "Down Backward dB",
-                &kernels.gemm_backward_b_pipeline,
-                &bg.down_bwd_b,
-                (d.div_ceil(64), inter.div_ceil(64), 1),
-            );
+            kernels.dispatch_gemm_backward_b(encoder, "Down Backward dB", &bg.down_bwd_b, b_s, inter, d);
 
             // d_swiglu = d_mlp_down x w_down^T
-            kernels.dispatch_prebaked(
-                encoder,
-                "Down Backward dA",
-                &kernels.gemm_backward_a_pipeline,
-                &bg.down_bwd_a,
-                (inter.div_ceil(64), b_s.div_ceil(64), 1),
-            );
+            kernels.dispatch_gemm_backward_a(encoder, "Down Backward dA", &bg.down_bwd_a, b_s, inter, d);
 
             // Fused SwiGLU activation backward (128-bit vec4)
             kernels.dispatch_prebaked_1d(
@@ -1460,22 +1550,10 @@ impl PolarisTransformer {
 
             // Fused Gate-Up projection backward:
             // d_w_gate_up = norm2_out^T x d_gate_up
-            kernels.dispatch_prebaked(
-                encoder,
-                "Gate-Up Backward dB",
-                &kernels.gemm_backward_b_pipeline,
-                &bg.gate_up_bwd_b,
-                ((2 * inter).div_ceil(64), d.div_ceil(64), 1),
-            );
+            kernels.dispatch_gemm_backward_b(encoder, "Gate-Up Backward dB", &bg.gate_up_bwd_b, b_s, d, 2 * inter);
 
             // d_norm2_out = d_gate_up x w_gate_up^T
-            kernels.dispatch_prebaked(
-                encoder,
-                "Gate-Up Backward dA",
-                &kernels.gemm_backward_a_pipeline,
-                &bg.gate_up_bwd_a,
-                (d.div_ceil(64), b_s.div_ceil(64), 1),
-            );
+            kernels.dispatch_gemm_backward_a(encoder, "Gate-Up Backward dA", &bg.gate_up_bwd_a, b_s, d, 2 * inter);
 
             // MLP Norm backward
             kernels.dispatch_prebaked(
@@ -1498,22 +1576,10 @@ impl PolarisTransformer {
 
             // Attention out proj backward:
             // d_w_o = attn_context^T x d_attn_proj
-            kernels.dispatch_prebaked(
-                encoder,
-                "Attn Out Backward dB",
-                &kernels.gemm_backward_b_pipeline,
-                &bg.out_bwd_b,
-                (d.div_ceil(64), d.div_ceil(64), 1),
-            );
+            kernels.dispatch_gemm_backward_b(encoder, "Attn Out Backward dB", &bg.out_bwd_b, b_s, d, d);
 
             // d_attn_context = d_attn_proj x w_o^T
-            kernels.dispatch_prebaked(
-                encoder,
-                "Attn Out Backward dA",
-                &kernels.gemm_backward_a_pipeline,
-                &bg.out_bwd_a,
-                (d.div_ceil(64), b_s.div_ceil(64), 1),
-            );
+            kernels.dispatch_gemm_backward_a(encoder, "Attn Out Backward dA", &bg.out_bwd_a, b_s, d, d);
 
             // Flash attention backward: dQ per query row, dK and dV per key row
             let attn_grid = (seq.div_ceil(64), (self.batch_size * self.config.num_heads) as u32, 1);
@@ -1543,22 +1609,10 @@ impl PolarisTransformer {
 
             // Fused QKV proj backward:
             // d_w_qkv = norm1_out^T x d_qkv
-            kernels.dispatch_prebaked(
-                encoder,
-                "QKV Backward dB",
-                &kernels.gemm_backward_b_pipeline,
-                &bg.qkv_bwd_b,
-                ((3 * d).div_ceil(64), d.div_ceil(64), 1),
-            );
+            kernels.dispatch_gemm_backward_b(encoder, "QKV Backward dB", &bg.qkv_bwd_b, b_s, d, 3 * d);
 
             // d_norm1_out = d_qkv x w_qkv^T
-            kernels.dispatch_prebaked(
-                encoder,
-                "QKV Backward dA",
-                &kernels.gemm_backward_a_pipeline,
-                &bg.qkv_bwd_a,
-                (d.div_ceil(64), b_s.div_ceil(64), 1),
-            );
+            kernels.dispatch_gemm_backward_a(encoder, "QKV Backward dA", &bg.qkv_bwd_a, b_s, d, 3 * d);
 
             // Attention Norm backward: backpropagates into prev_d_x
             kernels.dispatch_prebaked(
@@ -1578,6 +1632,9 @@ impl PolarisTransformer {
                 &bg.residual_bwd1,
                 ((b_s * d) / 4) as usize,
             );
+
+            // Distribute this block's input gradient to every source it was mixed from
+            self.dispatch_mix_backward(kernels, encoder, l);
         }
 
         // Embedding backward: scatter gradients from d_x into embed.grad
@@ -1595,6 +1652,9 @@ impl PolarisTransformer {
     /// decay only on the 2D matrices, embeddings and norm gains are left alone.
     fn params_with_decay(&self) -> Vec<(&Parameter, f32, bool)> {
         let mut out = vec![(&self.embed, 0.0, false)];
+        if self.config.train_depth_mix {
+            out.push((&self.alpha, 0.0, false));
+        }
         for layer in &self.layers {
             out.push((&layer.attn_norm, 0.0, false));
             out.push((&layer.w_qkv, 1.0, true));
@@ -1695,6 +1755,10 @@ impl PolarisTransformer {
         read_param(&self.final_norm.val)?;
         read_param(&self.lm_head.val)?;
 
+        // Depth-mixing scalars sit at the very end; checkpoints written before the
+        // mechanism existed stop right here and keep their identity initialisation.
+        let _ = read_param(&self.alpha.val);
+
         println!("  💾 Checkpoint successfully loaded into VRAM from: {}", path.display());
         Ok(())
     }
@@ -1726,6 +1790,8 @@ impl PolarisTransformer {
         for l in 0..self.config.num_layers {
             let bg = &self.layer_bind_groups[l];
 
+            self.dispatch_mix_forward(kernels, encoder, l);
+
             kernels.dispatch_prebaked(
                 encoder,
                 "RMSNorm 1 Forward",
@@ -1734,13 +1800,7 @@ impl PolarisTransformer {
                 (b_s, 1, 1),
             );
 
-            kernels.dispatch_prebaked(
-                encoder,
-                "QKV Projection Forward",
-                &kernels.gemm_forward_pipeline,
-                &bg.qkv_fwd,
-                ((3 * d).div_ceil(64), b_s.div_ceil(64), 1),
-            );
+            kernels.dispatch_gemm_forward(encoder, "QKV Projection Forward", &bg.qkv_fwd, b_s, d, 3 * d);
 
             kernels.dispatch_prebaked_1d(
                 encoder,
@@ -1768,13 +1828,7 @@ impl PolarisTransformer {
                 (seq.div_ceil(64), (self.batch_size * self.config.num_heads) as u32, 1),
             );
 
-            kernels.dispatch_prebaked(
-                encoder,
-                "Attn Out Forward",
-                &kernels.gemm_forward_pipeline,
-                &bg.out_fwd,
-                (d.div_ceil(64), b_s.div_ceil(64), 1),
-            );
+            kernels.dispatch_gemm_forward(encoder, "Attn Out Forward", &bg.out_fwd, b_s, d, d);
 
             kernels.dispatch_prebaked_1d(
                 encoder,
@@ -1792,13 +1846,7 @@ impl PolarisTransformer {
                 (b_s, 1, 1),
             );
 
-            kernels.dispatch_prebaked(
-                encoder,
-                "Gate-Up Forward",
-                &kernels.gemm_forward_pipeline,
-                &bg.gate_up_fwd,
-                ((2 * inter).div_ceil(64), b_s.div_ceil(64), 1),
-            );
+            kernels.dispatch_gemm_forward(encoder, "Gate-Up Forward", &bg.gate_up_fwd, b_s, d, 2 * inter);
 
             kernels.dispatch_prebaked_1d(
                 encoder,
@@ -1808,13 +1856,7 @@ impl PolarisTransformer {
                 ((b_s * inter) / 4) as usize,
             );
 
-            kernels.dispatch_prebaked(
-                encoder,
-                "Down Forward",
-                &kernels.gemm_forward_pipeline,
-                &bg.down_fwd,
-                (d.div_ceil(64), b_s.div_ceil(64), 1),
-            );
+            kernels.dispatch_gemm_forward(encoder, "Down Forward", &bg.down_fwd, b_s, inter, d);
 
             kernels.dispatch_prebaked_1d(
                 encoder,
@@ -1835,12 +1877,13 @@ impl PolarisTransformer {
         );
 
         // LM Head Projection -> logits
-        kernels.dispatch_prebaked(
+        kernels.dispatch_gemm_forward(
             encoder,
             "LM Head Forward",
-            &kernels.gemm_forward_pipeline,
             &self.global_bind_groups.lm_head_fwd,
-            (vocab.div_ceil(64), b_s.div_ceil(64), 1),
+            b_s,
+            d,
+            vocab,
         );
     }
 }
@@ -1884,6 +1927,8 @@ mod tests {
         }
         randomise(&model.final_norm.val, 0.2, 1.0);
         randomise(&model.lm_head.val, 0.3, 0.0);
+        // Off-identity depth mixing: zeros would hide both the mix and its scatter
+        randomise(&model.alpha.val, 0.5, 0.0);
 
         let inputs: Vec<u32> = (0..batch * seq).map(|_| rng.gen_range(0..vocab as u32)).collect();
         let targets: Vec<u32> = (0..batch * seq).map(|_| rng.gen_range(0..vocab as u32)).collect();
@@ -1909,6 +1954,7 @@ mod tests {
         }
         add(names[7], &model.final_norm);
         add(names[8], &model.lm_head);
+        add("depth_alpha", &model.alpha);
 
         let h = 1e-2f32;
         let mut failures = Vec::new();

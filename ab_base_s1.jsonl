@@ -1,0 +1,3 @@
+{"step":1,"total_steps":4000,"loss":7.621489,"perplexity":2041.5999,"learning_rate":0.000020000001,"tokens_per_second":6548.500551650419,"tflops":0.1352842679724445,"vram_mb":754.3668594360352,"step_duration_ms":625.4866999999999,"elapsed_seconds":0.6254867}
+{"step":250,"total_steps":4000,"loss":3.9989617,"perplexity":54.54149,"learning_rate":0.002,"tokens_per_second":30687.4530906027,"tflops":0.6339664469073925,"vram_mb":754.3668594360352,"step_duration_ms":133.474746,"elapsed_seconds":33.8606984}
+{"step":1,"total_steps":4000,"loss":7.6214876,"perplexity":2041.597,"learning_rate":0.000020000001,"tokens_per_second":5783.6622273481935,"tflops":0.11948361376093651,"vram_mb":754.3668594360352,"step_duration_ms":708.2018,"elapsed_seconds":0.7082018}

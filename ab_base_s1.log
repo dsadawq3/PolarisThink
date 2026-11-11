@@ -1,0 +1,32 @@
+  🔤 Activating Polaris Subword BPE Engine from: bpe_assets_2048.json
+  ⚡ Pre-tokenized binary dataset detected: data_train_lit2048.bin
+  📏 Held-out eval: 4 batches from data_val_2048.bin
+══════════════════════════════════════════════════════════════════════════════════
+  ⚡ POLARISTHINK LLM ENGINE  [VULKAN COMPUTE / GCN 4.0]
+══════════════════════════════════════════════════════════════════════════════════
+  Hardware Adapter         : Radeon RX 580 Series
+  Vendor / Device ID       : 0x1002 : 0x67DF (AMD Polaris 10/20 / Ellesmere)
+  Compute Backend          : Vulkan
+  Driver Build             : 22.5.1
+  Polaris Architecture     : 36 CUs (2304 Stream Processors)
+  Native Wavefront Size    : 64 threads lockstep
+  Local Data Share (LDS)   : 64 KiB per Compute Unit (32 banks, 4 bytes/bank)
+  Theoretical Peak FP32    : 6.17 TFLOPS Single-Precision (FP32)
+  Device Type              : DiscreteGpu (256-bit GDDR5 memory bus)
+──────────────────────────────────────────────────────────────────────────────────
+  Active Model Parameters  : 3443136 parameters (3.44 M)
+  Workload Batch Setup     : Batch: 16 | Context: 256 tokens (4096 tokens/batch)
+══════════════════════════════════════════════════════════════════════════════════
+
+🚀 Initializing PolarisThink Actor-Critic Training Engine on RX 580...
+STEP     LOSS       PPL        TOKENS/S     TFLOPS     VRAM (MB)   ELAPSED    ETA       
+────────────────────────────────────────────────────────────────────────────────────────
+  🔍 Running Hardware Micro-Profiler on RX 580...
+  ┌─── 🔬 STEP TIME BREAKDOWN (Batch: 16) ──────────────────────────
+  │ • PCIe Batch Upload  :    0.01 ms
+  │ • Forward Pass GPU   :   65.78 ms (GEMMs: 12.02 ms | Attn:  9.88 ms)
+  │ • Backward Pass GPU  :   94.76 ms
+  │ • AdamW Optimizer GPU:    5.33 ms
+  │ • Total GPU Step     :  165.88 ms
+  └─────────────────────────────────────────────────────────────
+1/4000   7.6215     2041.60    5783.7       0.119      754.4       00:00      47:12     

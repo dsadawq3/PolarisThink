@@ -1,0 +1,2 @@
+{"step":1,"total_steps":25,"loss":7.6212792,"perplexity":2041.1716,"learning_rate":0.00040000002,"tokens_per_second":8425.044308101978,"tflops":0.17405144015292606,"vram_mb":2824.132484436035,"step_duration_ms":1944.6782,"elapsed_seconds":1.9446782}
+{"step":25,"total_steps":25,"loss":6.01387,"perplexity":409.06323,"learning_rate":0.000010000076,"tokens_per_second":25578.692416327773,"tflops":0.5284255001495108,"vram_mb":2824.132484436035,"step_duration_ms":640.533133,"elapsed_seconds":17.3174734}

@@ -58,6 +58,10 @@ pub struct TrainArgs {
     #[arg(long, default_value_t = 50)]
     pub steps: usize,
 
+    /// Seed for weight init and batch sampling. Equal seeds make two runs paired.
+    #[arg(long, default_value_t = 1)]
+    pub seed: u64,
+
     /// Maximum learning rate
     #[arg(long, default_value_t = 2e-3)]
     pub lr: f32,
@@ -81,6 +85,23 @@ pub struct TrainArgs {
     /// Disable per-head QK-Norm (the model trains without it, as before)
     #[arg(long)]
     pub no_qk_norm: bool,
+
+    /// Learn the depth-mixing scalars (attention over previous layer outputs).
+    /// Off keeps them frozen at identity, which is the plain residual chain.
+    #[arg(long)]
+    pub depth_mix: bool,
+
+    /// Evaluate held-out loss every N steps (0 disables)
+    #[arg(long, default_value_t = 0)]
+    pub eval_every: usize,
+
+    /// Number of held-out batches to average over at each evaluation
+    #[arg(long, default_value_t = 4)]
+    pub eval_batches: usize,
+
+    /// Pre-tokenized corpus used only for held-out evaluation
+    #[arg(long)]
+    pub eval_file: Option<PathBuf>,
 
     /// Muon learning rate for the hidden matrices (0 = plain AdamW for everything)
     #[arg(long, default_value_t = 0.0)]
@@ -188,6 +209,10 @@ pub struct GenerateArgs {
     /// Dynamic min-p threshold (prunes tokens with prob < min_p * max_p)
     #[arg(long, default_value_t = 0.05)]
     pub min_p: f32,
+
+    /// Disable 3-gram repetition blocking (shows the raw "the the the" loops of an undertrained model)
+    #[arg(long)]
+    pub no_ngram_block: bool,
 }
 
 #[derive(Parser, Debug)]
@@ -203,4 +228,12 @@ pub struct BenchArgs {
     /// Number of benchmark timed iterations
     #[arg(long, default_value_t = 50)]
     pub bench_iters: usize,
+
+    /// Rectangular GEMM shape to time as MxKxN (repeatable); replaces the square benchmark
+    #[arg(long = "shape", value_name = "MxKxN")]
+    pub shapes: Vec<String>,
+
+    /// GEMM kernel variant to time (v1 = 64x64 scalar tile, v3 = 128x64 float4 tile)
+    #[arg(long, default_value = "v1")]
+    pub variant: String,
 }

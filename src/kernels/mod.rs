@@ -11,8 +11,11 @@ use wgpu::*;
 
 pub struct KernelRegistry {
     pub gemm_forward_pipeline: ComputePipeline,
+    pub gemm_forward_v3_pipeline: ComputePipeline,
     pub gemm_backward_a_pipeline: ComputePipeline,
     pub gemm_backward_b_pipeline: ComputePipeline,
+    pub gemm_backward_a_v3_pipeline: ComputePipeline,
+    pub gemm_backward_b_v3_pipeline: ComputePipeline,
     pub embedding_forward_pipeline: ComputePipeline,
     pub embedding_backward_pipeline: ComputePipeline,
     pub rmsnorm_forward_pipeline: ComputePipeline,
@@ -34,6 +37,8 @@ pub struct KernelRegistry {
     pub muon_momentum_pipeline: ComputePipeline,
     pub scale_by_inv_norm_pipeline: ComputePipeline,
     pub axpby_pipeline: ComputePipeline,
+    pub mix_axpby_pipeline: ComputePipeline,
+    pub mix_dot_pipeline: ComputePipeline,
     pub muon_update_pipeline: ComputePipeline,
     profiler: RefCell<Option<GpuProfiler>>,
 }
@@ -256,6 +261,161 @@ fn main(
         if (out_c + 1u < u.N) { C[out_r3 * u.N + out_c + 1u] = acc3.y; }
         if (out_c + 2u < u.N) { C[out_r3 * u.N + out_c + 2u] = acc3.z; }
         if (out_c + 3u < u.N) { C[out_r3 * u.N + out_c + 3u] = acc3.w; }
+    }
+}
+"#;
+
+/// Vectorized GEMM forward: 128x64 workgroup tile, 8x4 per-thread tile, float4 global
+/// loads and float4 stores. Requires K % 4 == 0 and N % 4 == 0 so that every row of A, B
+/// and C is 16-byte aligned; `KernelRegistry::select_forward` falls back to the scalar
+/// kernel otherwise. All three buffers are read as `array<vec4<f32>>` views of the same
+/// float32 storage, so the bind group layout is byte-for-byte identical to the scalar kernel.
+const GEMM_FORWARD_V3_WGSL: &str = r#"
+struct Uniforms {
+    M: u32,
+    K: u32,
+    N: u32,
+    _pad: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> A: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> B: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> C: array<vec4<f32>>;
+
+var<workgroup> tile_a: array<array<array<f32, 17>, 128>, 2>;
+var<workgroup> tile_b: array<array<array<vec4<f32>, 17>, 16>, 2>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(
+    @builtin(workgroup_id) group_id: vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>
+) {
+    let tid = local_id.y * 16u + local_id.x;
+
+    // Every thread stages 8 A floats (2 rows, one float4 each) and one B float4 per tile.
+    let stage_col4 = tid % 4u;
+    let stage_row0 = tid / 4u;
+    let stage_row1 = stage_row0 + 64u;
+    let stage_b_k = tid / 16u;
+    let stage_b_col4 = tid % 16u;
+
+    let k4 = u.K / 4u;
+    let n4 = u.N / 4u;
+    let block_row = group_id.y * 128u;
+    let block_col4 = group_id.x * 16u;
+
+    var acc0: vec4<f32> = vec4<f32>(0.0);
+    var acc1: vec4<f32> = vec4<f32>(0.0);
+    var acc2: vec4<f32> = vec4<f32>(0.0);
+    var acc3: vec4<f32> = vec4<f32>(0.0);
+    var acc4: vec4<f32> = vec4<f32>(0.0);
+    var acc5: vec4<f32> = vec4<f32>(0.0);
+    var acc6: vec4<f32> = vec4<f32>(0.0);
+    var acc7: vec4<f32> = vec4<f32>(0.0);
+
+    let num_tiles = (u.K + 15u) / 16u;
+    let a_row0 = block_row + stage_row0;
+    let a_row1 = block_row + stage_row1;
+
+    // --- PREFETCH TILE 0 INTO BUFFER 0 ---
+    if (num_tiles > 0u) {
+        var first = vec4<f32>(0.0);
+        if (a_row0 < u.M) { first = A[a_row0 * k4 + stage_col4]; }
+        var second = vec4<f32>(0.0);
+        if (a_row1 < u.M) { second = A[a_row1 * k4 + stage_col4]; }
+        tile_a[0][stage_row0][stage_col4 * 4u + 0u] = first.x;
+        tile_a[0][stage_row0][stage_col4 * 4u + 1u] = first.y;
+        tile_a[0][stage_row0][stage_col4 * 4u + 2u] = first.z;
+        tile_a[0][stage_row0][stage_col4 * 4u + 3u] = first.w;
+        tile_a[0][stage_row1][stage_col4 * 4u + 0u] = second.x;
+        tile_a[0][stage_row1][stage_col4 * 4u + 1u] = second.y;
+        tile_a[0][stage_row1][stage_col4 * 4u + 2u] = second.z;
+        tile_a[0][stage_row1][stage_col4 * 4u + 3u] = second.w;
+
+        var b_first = vec4<f32>(0.0);
+        if (stage_b_k < u.K && block_col4 + stage_b_col4 < n4) {
+            b_first = B[stage_b_k * n4 + block_col4 + stage_b_col4];
+        }
+        tile_b[0][stage_b_k][stage_b_col4] = b_first;
+    }
+
+    workgroupBarrier();
+
+    let r = local_id.y * 8u;
+    let c = local_id.x;
+
+    // --- MAIN PING-PONG PIPELINE ---
+    for (var t = 0u; t < num_tiles; t = t + 1u) {
+        let read_buf = t % 2u;
+        let write_buf = (t + 1u) % 2u;
+
+        // 1. Prefetch tile (t + 1) into registers while `read_buf` is consumed.
+        var next_a0: vec4<f32> = vec4<f32>(0.0);
+        var next_a1: vec4<f32> = vec4<f32>(0.0);
+        var next_b: vec4<f32> = vec4<f32>(0.0);
+
+        let next_t = t + 1u;
+        if (next_t < num_tiles) {
+            let k_col4 = next_t * 4u + stage_col4;
+            if (a_row0 < u.M) { next_a0 = A[a_row0 * k4 + k_col4]; }
+            if (a_row1 < u.M) { next_a1 = A[a_row1 * k4 + k_col4]; }
+            let next_b_k = next_t * 16u + stage_b_k;
+            if (next_b_k < u.K && block_col4 + stage_b_col4 < n4) {
+                next_b = B[next_b_k * n4 + block_col4 + stage_b_col4];
+            }
+        }
+
+        // 2. Sixteen-step unrolled FMA micro-pipeline over the buffer already in LDS.
+        for (var k = 0u; k < 16u; k = k + 1u) {
+            let bv = tile_b[read_buf][k][c];
+            let a0 = tile_a[read_buf][r + 0u][k];
+            let a1 = tile_a[read_buf][r + 1u][k];
+            let a2 = tile_a[read_buf][r + 2u][k];
+            let a3 = tile_a[read_buf][r + 3u][k];
+            let a4 = tile_a[read_buf][r + 4u][k];
+            let a5 = tile_a[read_buf][r + 5u][k];
+            let a6 = tile_a[read_buf][r + 6u][k];
+            let a7 = tile_a[read_buf][r + 7u][k];
+
+            acc0 = fma(vec4<f32>(a0), bv, acc0);
+            acc1 = fma(vec4<f32>(a1), bv, acc1);
+            acc2 = fma(vec4<f32>(a2), bv, acc2);
+            acc3 = fma(vec4<f32>(a3), bv, acc3);
+            acc4 = fma(vec4<f32>(a4), bv, acc4);
+            acc5 = fma(vec4<f32>(a5), bv, acc5);
+            acc6 = fma(vec4<f32>(a6), bv, acc6);
+            acc7 = fma(vec4<f32>(a7), bv, acc7);
+        }
+
+        // 3. Commit the prefetched tile into the other LDS buffer.
+        tile_a[write_buf][stage_row0][stage_col4 * 4u + 0u] = next_a0.x;
+        tile_a[write_buf][stage_row0][stage_col4 * 4u + 1u] = next_a0.y;
+        tile_a[write_buf][stage_row0][stage_col4 * 4u + 2u] = next_a0.z;
+        tile_a[write_buf][stage_row0][stage_col4 * 4u + 3u] = next_a0.w;
+        tile_a[write_buf][stage_row1][stage_col4 * 4u + 0u] = next_a1.x;
+        tile_a[write_buf][stage_row1][stage_col4 * 4u + 1u] = next_a1.y;
+        tile_a[write_buf][stage_row1][stage_col4 * 4u + 2u] = next_a1.z;
+        tile_a[write_buf][stage_row1][stage_col4 * 4u + 3u] = next_a1.w;
+        tile_b[write_buf][stage_b_k][stage_b_col4] = next_b;
+
+        // 4. All threads must finish writing before the next iteration reads it.
+        workgroupBarrier();
+    }
+
+    // --- COALESCED float4 EPILOGUE ---
+    let out_row = block_row + r;
+    let out_col4 = block_col4 + local_id.x;
+
+    if (out_col4 < n4) {
+        if (out_row + 0u < u.M) { C[(out_row + 0u) * n4 + out_col4] = acc0; }
+        if (out_row + 1u < u.M) { C[(out_row + 1u) * n4 + out_col4] = acc1; }
+        if (out_row + 2u < u.M) { C[(out_row + 2u) * n4 + out_col4] = acc2; }
+        if (out_row + 3u < u.M) { C[(out_row + 3u) * n4 + out_col4] = acc3; }
+        if (out_row + 4u < u.M) { C[(out_row + 4u) * n4 + out_col4] = acc4; }
+        if (out_row + 5u < u.M) { C[(out_row + 5u) * n4 + out_col4] = acc5; }
+        if (out_row + 6u < u.M) { C[(out_row + 6u) * n4 + out_col4] = acc6; }
+        if (out_row + 7u < u.M) { C[(out_row + 7u) * n4 + out_col4] = acc7; }
     }
 }
 "#;
@@ -677,6 +837,322 @@ fn main(
         if (out_c + 1u < u.N) { dB[out_r3 * u.N + out_c + 1u] = acc3.y; }
         if (out_c + 2u < u.N) { dB[out_r3 * u.N + out_c + 2u] = acc3.z; }
         if (out_c + 3u < u.N) { dB[out_r3 * u.N + out_c + 3u] = acc3.w; }
+    }
+}
+"#;
+
+/// Vectorized GEMM backward dA: dA[m x k] = dC[m x n] * B[k x n]^T.
+/// 128x64 workgroup tile, 8x4 per-thread tile, float4 loads for dC, transposed B staging,
+/// float4 stores for dA. Requires n % 16 == 0 and k % 4 == 0 (see `GemmVariant`).
+const GEMM_BACKWARD_A_V3_WGSL: &str = r#"
+struct Uniforms {
+    M: u32,
+    K: u32,
+    N: u32,
+    _pad: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> dC: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> B: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> dA: array<vec4<f32>>;
+
+// [buffer][row 0..128][n 0..16], padded to 17
+var<workgroup> tile_dc: array<array<array<f32, 17>, 128>, 2>;
+// [buffer][n 0..16][output column 0..64], padded to 65
+var<workgroup> tile_b: array<array<array<f32, 65>, 16>, 2>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(
+    @builtin(workgroup_id) group_id: vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>
+) {
+    let tid = local_id.y * 16u + local_id.x;
+
+    // dC staging: 8 floats per thread = 2 rows x 1 float4 along the reduction axis.
+    let stage_col4 = tid % 4u;
+    let stage_row0 = tid / 4u;
+    let stage_row1 = stage_row0 + 64u;
+
+    // B staging: one B float4 (4 reduction indices for one output column) per thread.
+    let stage_b_col = tid / 4u;
+    let stage_b_n = (tid % 4u) * 4u;
+
+    let n4 = u.N / 4u;
+    let k4 = u.K / 4u;
+    let block_row = group_id.y * 128u;
+    let block_col = group_id.x * 64u;
+    let block_col4 = group_id.x * 16u;
+
+    var acc0: vec4<f32> = vec4<f32>(0.0);
+    var acc1: vec4<f32> = vec4<f32>(0.0);
+    var acc2: vec4<f32> = vec4<f32>(0.0);
+    var acc3: vec4<f32> = vec4<f32>(0.0);
+    var acc4: vec4<f32> = vec4<f32>(0.0);
+    var acc5: vec4<f32> = vec4<f32>(0.0);
+    var acc6: vec4<f32> = vec4<f32>(0.0);
+    var acc7: vec4<f32> = vec4<f32>(0.0);
+
+    let num_tiles = (u.N + 15u) / 16u;
+    let row0 = block_row + stage_row0;
+    let row1 = block_row + stage_row1;
+    let out_col = block_col + stage_b_col;
+
+    // --- PREFETCH TILE 0 INTO BUFFER 0 ---
+    if (num_tiles > 0u) {
+        var first = vec4<f32>(0.0);
+        if (row0 < u.M) { first = dC[row0 * n4 + stage_col4]; }
+        var second = vec4<f32>(0.0);
+        if (row1 < u.M) { second = dC[row1 * n4 + stage_col4]; }
+        tile_dc[0][stage_row0][stage_col4 * 4u + 0u] = first.x;
+        tile_dc[0][stage_row0][stage_col4 * 4u + 1u] = first.y;
+        tile_dc[0][stage_row0][stage_col4 * 4u + 2u] = first.z;
+        tile_dc[0][stage_row0][stage_col4 * 4u + 3u] = first.w;
+        tile_dc[0][stage_row1][stage_col4 * 4u + 0u] = second.x;
+        tile_dc[0][stage_row1][stage_col4 * 4u + 1u] = second.y;
+        tile_dc[0][stage_row1][stage_col4 * 4u + 2u] = second.z;
+        tile_dc[0][stage_row1][stage_col4 * 4u + 3u] = second.w;
+
+        var b_vec = vec4<f32>(0.0);
+        if (out_col < u.K) { b_vec = B[out_col * n4 + stage_b_n / 4u]; }
+        tile_b[0][stage_b_n + 0u][stage_b_col] = b_vec.x;
+        tile_b[0][stage_b_n + 1u][stage_b_col] = b_vec.y;
+        tile_b[0][stage_b_n + 2u][stage_b_col] = b_vec.z;
+        tile_b[0][stage_b_n + 3u][stage_b_col] = b_vec.w;
+    }
+
+    workgroupBarrier();
+
+    let r = local_id.y * 8u;
+    let c = local_id.x * 4u;
+
+    // --- MAIN PING-PONG PIPELINE ---
+    for (var t = 0u; t < num_tiles; t = t + 1u) {
+        let read_buf = t % 2u;
+        let write_buf = (t + 1u) % 2u;
+
+        var next_dc0: vec4<f32> = vec4<f32>(0.0);
+        var next_dc1: vec4<f32> = vec4<f32>(0.0);
+        var next_b: vec4<f32> = vec4<f32>(0.0);
+
+        let next_t = t + 1u;
+        if (next_t < num_tiles) {
+            let dc_col4 = next_t * 4u + stage_col4;
+            if (row0 < u.M) { next_dc0 = dC[row0 * n4 + dc_col4]; }
+            if (row1 < u.M) { next_dc1 = dC[row1 * n4 + dc_col4]; }
+            let next_n = next_t * 16u + stage_b_n;
+            if (out_col < u.K && next_n < u.N) { next_b = B[out_col * n4 + next_t * 4u + stage_b_n / 4u]; }
+        }
+
+        for (var n = 0u; n < 16u; n = n + 1u) {
+            let bv = vec4<f32>(
+                tile_b[read_buf][n][c + 0u],
+                tile_b[read_buf][n][c + 1u],
+                tile_b[read_buf][n][c + 2u],
+                tile_b[read_buf][n][c + 3u]
+            );
+            let a0 = tile_dc[read_buf][r + 0u][n];
+            let a1 = tile_dc[read_buf][r + 1u][n];
+            let a2 = tile_dc[read_buf][r + 2u][n];
+            let a3 = tile_dc[read_buf][r + 3u][n];
+            let a4 = tile_dc[read_buf][r + 4u][n];
+            let a5 = tile_dc[read_buf][r + 5u][n];
+            let a6 = tile_dc[read_buf][r + 6u][n];
+            let a7 = tile_dc[read_buf][r + 7u][n];
+
+            acc0 = fma(vec4<f32>(a0), bv, acc0);
+            acc1 = fma(vec4<f32>(a1), bv, acc1);
+            acc2 = fma(vec4<f32>(a2), bv, acc2);
+            acc3 = fma(vec4<f32>(a3), bv, acc3);
+            acc4 = fma(vec4<f32>(a4), bv, acc4);
+            acc5 = fma(vec4<f32>(a5), bv, acc5);
+            acc6 = fma(vec4<f32>(a6), bv, acc6);
+            acc7 = fma(vec4<f32>(a7), bv, acc7);
+        }
+
+        tile_dc[write_buf][stage_row0][stage_col4 * 4u + 0u] = next_dc0.x;
+        tile_dc[write_buf][stage_row0][stage_col4 * 4u + 1u] = next_dc0.y;
+        tile_dc[write_buf][stage_row0][stage_col4 * 4u + 2u] = next_dc0.z;
+        tile_dc[write_buf][stage_row0][stage_col4 * 4u + 3u] = next_dc0.w;
+        tile_dc[write_buf][stage_row1][stage_col4 * 4u + 0u] = next_dc1.x;
+        tile_dc[write_buf][stage_row1][stage_col4 * 4u + 1u] = next_dc1.y;
+        tile_dc[write_buf][stage_row1][stage_col4 * 4u + 2u] = next_dc1.z;
+        tile_dc[write_buf][stage_row1][stage_col4 * 4u + 3u] = next_dc1.w;
+        tile_b[write_buf][stage_b_n + 0u][stage_b_col] = next_b.x;
+        tile_b[write_buf][stage_b_n + 1u][stage_b_col] = next_b.y;
+        tile_b[write_buf][stage_b_n + 2u][stage_b_col] = next_b.z;
+        tile_b[write_buf][stage_b_n + 3u][stage_b_col] = next_b.w;
+
+        workgroupBarrier();
+    }
+
+    let out_row = block_row + r;
+    let out_col4 = block_col4 + local_id.x;
+
+    if (out_col4 < k4) {
+        if (out_row + 0u < u.M) { dA[(out_row + 0u) * k4 + out_col4] = acc0; }
+        if (out_row + 1u < u.M) { dA[(out_row + 1u) * k4 + out_col4] = acc1; }
+        if (out_row + 2u < u.M) { dA[(out_row + 2u) * k4 + out_col4] = acc2; }
+        if (out_row + 3u < u.M) { dA[(out_row + 3u) * k4 + out_col4] = acc3; }
+        if (out_row + 4u < u.M) { dA[(out_row + 4u) * k4 + out_col4] = acc4; }
+        if (out_row + 5u < u.M) { dA[(out_row + 5u) * k4 + out_col4] = acc5; }
+        if (out_row + 6u < u.M) { dA[(out_row + 6u) * k4 + out_col4] = acc6; }
+        if (out_row + 7u < u.M) { dA[(out_row + 7u) * k4 + out_col4] = acc7; }
+    }
+}
+"#;
+
+/// Vectorized GEMM backward dB: dB[k x n] = A[m x k]^T * dC[m x n].
+/// 128x64 workgroup tile, 8x4 per-thread tile, float4 loads for A and dC, transposed A
+/// staging, float4 stores. Requires k % 16 == 0 and n % 4 == 0.
+const GEMM_BACKWARD_B_V3_WGSL: &str = r#"
+struct Uniforms {
+    M: u32,
+    K: u32,
+    N: u32,
+    _pad: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> A: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> dC: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> dB: array<vec4<f32>>;
+
+// [buffer][output row 0..128][m 0..16], padded to 17
+var<workgroup> tile_a: array<array<array<f32, 17>, 128>, 2>;
+// [buffer][m 0..16][output column group 0..16], padded to 17
+var<workgroup> tile_dc: array<array<array<vec4<f32>, 17>, 16>, 2>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(
+    @builtin(workgroup_id) group_id: vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>
+) {
+    let tid = local_id.y * 16u + local_id.x;
+
+    // A staging: 8 floats per thread = 2 float4 along k for one reduction row.
+    let stage_m = tid / 16u;
+    let stage_k4 = tid % 16u;
+    let stage_k_a = stage_k4 * 4u;
+    let stage_k_b = stage_k_a + 64u;
+
+    // dC staging: one float4 (4 output columns) per thread for one reduction row.
+    let stage_dc_col4 = tid % 16u;
+    let stage_dc_m = tid / 16u;
+
+    let k4 = u.K / 4u;
+    let n4 = u.N / 4u;
+    let block_row = group_id.y * 128u;
+    let block_col4 = group_id.x * 16u;
+
+    var acc0: vec4<f32> = vec4<f32>(0.0);
+    var acc1: vec4<f32> = vec4<f32>(0.0);
+    var acc2: vec4<f32> = vec4<f32>(0.0);
+    var acc3: vec4<f32> = vec4<f32>(0.0);
+    var acc4: vec4<f32> = vec4<f32>(0.0);
+    var acc5: vec4<f32> = vec4<f32>(0.0);
+    var acc6: vec4<f32> = vec4<f32>(0.0);
+    var acc7: vec4<f32> = vec4<f32>(0.0);
+
+    let num_tiles = (u.M + 15u) / 16u;
+    let out_row_a = block_row + stage_k_a;
+    let out_row_b = block_row + stage_k_b;
+
+    // --- PREFETCH TILE 0 INTO BUFFER 0 ---
+    if (num_tiles > 0u) {
+        var a0 = vec4<f32>(0.0);
+        if (stage_m < u.M && block_row + stage_k_a < u.K) { a0 = A[stage_m * k4 + block_row / 4u + stage_k4]; }
+        var a1 = vec4<f32>(0.0);
+        if (stage_m < u.M && block_row + stage_k_b < u.K) { a1 = A[stage_m * k4 + block_row / 4u + stage_k4 + 16u]; }
+        tile_a[0][stage_k_a + 0u][stage_m] = a0.x;
+        tile_a[0][stage_k_a + 1u][stage_m] = a0.y;
+        tile_a[0][stage_k_a + 2u][stage_m] = a0.z;
+        tile_a[0][stage_k_a + 3u][stage_m] = a0.w;
+        tile_a[0][stage_k_b + 0u][stage_m] = a1.x;
+        tile_a[0][stage_k_b + 1u][stage_m] = a1.y;
+        tile_a[0][stage_k_b + 2u][stage_m] = a1.z;
+        tile_a[0][stage_k_b + 3u][stage_m] = a1.w;
+
+        var dc0 = vec4<f32>(0.0);
+        if (stage_dc_m < u.M && block_col4 + stage_dc_col4 < n4) {
+            dc0 = dC[stage_dc_m * n4 + block_col4 + stage_dc_col4];
+        }
+        tile_dc[0][stage_dc_m][stage_dc_col4] = dc0;
+    }
+
+    workgroupBarrier();
+
+    let r = local_id.y * 8u;
+    let c = local_id.x;
+
+    // --- MAIN PING-PONG PIPELINE ---
+    for (var t = 0u; t < num_tiles; t = t + 1u) {
+        let read_buf = t % 2u;
+        let write_buf = (t + 1u) % 2u;
+
+        var next_a0 = vec4<f32>(0.0);
+        var next_a1 = vec4<f32>(0.0);
+        var next_dc = vec4<f32>(0.0);
+
+        let next_t = t + 1u;
+        if (next_t < num_tiles) {
+            let m_a = next_t * 16u + stage_m;
+            if (m_a < u.M) {
+                next_a0 = A[m_a * k4 + block_row / 4u + stage_k4];
+                next_a1 = A[m_a * k4 + block_row / 4u + stage_k4 + 16u];
+            }
+            let m_dc = next_t * 16u + stage_dc_m;
+            if (m_dc < u.M && block_col4 + stage_dc_col4 < n4) {
+                next_dc = dC[m_dc * n4 + block_col4 + stage_dc_col4];
+            }
+        }
+
+        for (var m = 0u; m < 16u; m = m + 1u) {
+            let bv = tile_dc[read_buf][m][c];
+            let a0 = tile_a[read_buf][r + 0u][m];
+            let a1 = tile_a[read_buf][r + 1u][m];
+            let a2 = tile_a[read_buf][r + 2u][m];
+            let a3 = tile_a[read_buf][r + 3u][m];
+            let a4 = tile_a[read_buf][r + 4u][m];
+            let a5 = tile_a[read_buf][r + 5u][m];
+            let a6 = tile_a[read_buf][r + 6u][m];
+            let a7 = tile_a[read_buf][r + 7u][m];
+
+            acc0 = fma(vec4<f32>(a0), bv, acc0);
+            acc1 = fma(vec4<f32>(a1), bv, acc1);
+            acc2 = fma(vec4<f32>(a2), bv, acc2);
+            acc3 = fma(vec4<f32>(a3), bv, acc3);
+            acc4 = fma(vec4<f32>(a4), bv, acc4);
+            acc5 = fma(vec4<f32>(a5), bv, acc5);
+            acc6 = fma(vec4<f32>(a6), bv, acc6);
+            acc7 = fma(vec4<f32>(a7), bv, acc7);
+        }
+
+        tile_a[write_buf][stage_k_a + 0u][stage_m] = next_a0.x;
+        tile_a[write_buf][stage_k_a + 1u][stage_m] = next_a0.y;
+        tile_a[write_buf][stage_k_a + 2u][stage_m] = next_a0.z;
+        tile_a[write_buf][stage_k_a + 3u][stage_m] = next_a0.w;
+        tile_a[write_buf][stage_k_b + 0u][stage_m] = next_a1.x;
+        tile_a[write_buf][stage_k_b + 1u][stage_m] = next_a1.y;
+        tile_a[write_buf][stage_k_b + 2u][stage_m] = next_a1.z;
+        tile_a[write_buf][stage_k_b + 3u][stage_m] = next_a1.w;
+        tile_dc[write_buf][stage_dc_m][stage_dc_col4] = next_dc;
+
+        workgroupBarrier();
+    }
+
+    let out_row = block_row + r;
+    let out_col4 = block_col4 + local_id.x;
+
+    if (out_col4 < n4) {
+        if (out_row + 0u < u.K) { dB[(out_row + 0u) * n4 + out_col4] = acc0; }
+        if (out_row + 1u < u.K) { dB[(out_row + 1u) * n4 + out_col4] = acc1; }
+        if (out_row + 2u < u.K) { dB[(out_row + 2u) * n4 + out_col4] = acc2; }
+        if (out_row + 3u < u.K) { dB[(out_row + 3u) * n4 + out_col4] = acc3; }
+        if (out_row + 4u < u.K) { dB[(out_row + 4u) * n4 + out_col4] = acc4; }
+        if (out_row + 5u < u.K) { dB[(out_row + 5u) * n4 + out_col4] = acc5; }
+        if (out_row + 6u < u.K) { dB[(out_row + 6u) * n4 + out_col4] = acc6; }
+        if (out_row + 7u < u.K) { dB[(out_row + 7u) * n4 + out_col4] = acc7; }
     }
 }
 "#;
@@ -1500,6 +1976,98 @@ fn main(
 }
 "#;
 
+/// Depth mixing pass 1: y += alpha[idx] * x. Collects one source into the mixed
+/// input of a block (forward) or one source gradient (backward). The scalar lives in
+/// VRAM and is addressed by a baked index, so no uniform is rewritten per step.
+const MIX_AXPBY_WGSL: &str = r#"
+struct Uniforms {
+    count_vec4: u32,
+    idx: u32,
+    _pad0: u32,
+    _pad1: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> alpha: array<f32>;
+@group(0) @binding(2) var<storage, read> x: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> y: array<vec4<f32>>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(workgroup_id) group_id: vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>
+) {
+    let tid = (group_id.y * 32768u + group_id.x) * 64u + local_id.x;
+    if (tid >= u.count_vec4) {
+        return;
+    }
+    y[tid] = y[tid] + alpha[u.idx] * x[tid];
+}
+"#;
+
+/// Depth mixing pass 2: d_src += alpha[idx] * din, and the gradient of that scalar
+/// accumulates dot(din, x). One dispatch per (layer, source) pair; the dot uses the
+/// same grid-stride + LDS reduce + CAS float add as GRAD_SQNORM_WGSL.
+const MIX_DOT_WGSL: &str = r#"
+struct Uniforms {
+    count_vec4: u32,
+    idx: u32,
+    _pad0: u32,
+    _pad1: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> alpha: array<f32>;
+@group(0) @binding(2) var<storage, read_write> alpha_grad: array<atomic<u32>>;
+@group(0) @binding(3) var<storage, read> din: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> x: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read_write> d_src: array<vec4<f32>>;
+
+var<workgroup> lds: array<f32, 64>;
+
+fn atomic_add_float(idx: u32, val: f32) {
+    var old_u = atomicLoad(&alpha_grad[idx]);
+    loop {
+        let new_u = bitcast<u32>(bitcast<f32>(old_u) + val);
+        let res = atomicCompareExchangeWeak(&alpha_grad[idx], old_u, new_u);
+        if (res.exchanged) {
+            break;
+        }
+        old_u = res.old_value;
+    }
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(workgroup_id) group_id: vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>,
+    @builtin(num_workgroups) num_groups: vec3<u32>
+) {
+    let lane = local_id.x;
+    let a = alpha[u.idx];
+    var s: f32 = 0.0;
+    for (var tid = group_id.x * 64u + lane; tid < u.count_vec4; tid = tid + num_groups.x * 64u) {
+        let dv = din[tid];
+        let xv = x[tid];
+        s = s + dot(dv, xv);
+        d_src[tid] = d_src[tid] + a * dv;
+    }
+    lds[lane] = s;
+    workgroupBarrier();
+
+    for (var stride = 32u; stride > 0u; stride = stride / 2u) {
+        if (lane < stride) {
+            lds[lane] = lds[lane] + lds[lane + stride];
+        }
+        workgroupBarrier();
+    }
+
+    if (lane == 0u) {
+        atomic_add_float(u.idx, lds[0]);
+    }
+}
+"#;
+
 /// Muon final step: decoupled weight decay, then w -= lr * orthogonalized update
 const MUON_UPDATE_WGSL: &str = r#"
 struct Uniforms {
@@ -1559,11 +2127,251 @@ pub fn dispatch_1d_safe(pass: &mut ComputePass, total_elements: usize) {
     pass.dispatch_workgroups(gx, gy, 1);
 }
 
+/// Selectable forward GEMM implementations. Both share the same bind group layout,
+/// so call sites only need to pick a pipeline and a matching dispatch grid.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GemmVariant {
+    /// 64x64 workgroup tile, 4x4 per-thread tile (16 accumulators). Handles any shape.
+    V1,
+    /// 128x64 workgroup tile, 8x4 per-thread tile, float4 loads and float4 stores.
+    /// Needs K % 16 == 0 and N % 4 == 0.
+    V3,
+}
+
+impl GemmVariant {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "v1" | "1" | "64" | "64x64" => Some(Self::V1),
+            "v3" | "3" | "vec4" | "128x64" | "128" => Some(Self::V3),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::V1 => "v1 64x64",
+            Self::V3 => "v3 128x64 vec4",
+        }
+    }
+
+    /// Rows of C covered by one workgroup.
+    pub fn block_rows(self) -> usize {
+        match self {
+            Self::V1 => 64,
+            Self::V3 => 128,
+        }
+    }
+
+    /// Columns of C covered by one workgroup.
+    pub fn block_cols(self) -> usize {
+        64
+    }
+
+    /// Whether this kernel can compute `C[m x k] = A[m x k] * B[k x n]` without a tail case.
+    pub fn supports(self, k: usize, n: usize) -> bool {
+        match self {
+            // The float4 kernel stages whole 16-wide k-tiles and writes whole float4 stores,
+            // so every row of A, B and C must be 16-byte aligned and k must tile evenly.
+            Self::V3 => k % 16 == 0 && n % 4 == 0,
+            Self::V1 => true,
+        }
+    }
+
+    /// Fastest kernel that can handle this shape.
+    ///
+    /// `POLARIS_GEMM=v1|v3` forces one kernel (when it supports the shape) so that
+    /// variants can be compared on identical workloads.
+    pub fn select(k: usize, n: usize) -> Self {
+        if let Some(forced) = Self::forced() {
+            if forced.supports(k, n) {
+                return forced;
+            }
+        }
+        if Self::V3.supports(k, n) {
+            Self::V3
+        } else {
+            Self::V1
+        }
+    }
+
+    fn forced() -> Option<Self> {
+        use std::sync::OnceLock;
+        static FORCED: OnceLock<Option<GemmVariant>> = OnceLock::new();
+        *FORCED.get_or_init(|| std::env::var("POLARIS_GEMM").ok().and_then(|v| Self::parse(&v)))
+    }
+
+    /// `dA[m x k] = dC[m x n] * B[k x n]^T`: the float4 kernel needs whole 16-wide reduction
+    /// tiles and 16-byte aligned dA rows.
+    pub fn supports_backward_a(self, k: usize, n: usize) -> bool {
+        match self {
+            Self::V3 => n % 16 == 0 && k % 4 == 0,
+            Self::V1 => true,
+        }
+    }
+
+    /// `dB[k x n] = A[m x k]^T * dC[m x n]`: the float4 kernel needs 16-byte aligned A rows
+    /// and whole float4 stores along n.
+    pub fn supports_backward_b(self, k: usize, n: usize) -> bool {
+        match self {
+            Self::V3 => k % 16 == 0 && n % 4 == 0,
+            Self::V1 => true,
+        }
+    }
+
+    /// Fastest dA kernel for this shape.
+    pub fn select_backward_a(k: usize, n: usize) -> Self {
+        if let Some(forced) = Self::forced() {
+            if forced.supports_backward_a(k, n) {
+                return forced;
+            }
+        }
+        if Self::V3.supports_backward_a(k, n) {
+            Self::V3
+        } else {
+            Self::V1
+        }
+    }
+
+    /// Fastest dB kernel for this shape.
+    pub fn select_backward_b(k: usize, n: usize) -> Self {
+        if let Some(forced) = Self::forced() {
+            if forced.supports_backward_b(k, n) {
+                return forced;
+            }
+        }
+        if Self::V3.supports_backward_b(k, n) {
+            Self::V3
+        } else {
+            Self::V1
+        }
+    }
+}
+
+impl KernelRegistry {
+    pub fn gemm_forward_pipeline_for(&self, variant: GemmVariant) -> &ComputePipeline {
+        match variant {
+            GemmVariant::V1 => &self.gemm_forward_pipeline,
+            GemmVariant::V3 => &self.gemm_forward_v3_pipeline,
+        }
+    }
+
+    /// Dispatch grid for `C[m x n] = A[m x k] * B[k x n]`.
+    pub fn gemm_forward_grid(variant: GemmVariant, m: usize, n: usize) -> (u32, u32, u32) {
+        (
+            n.div_ceil(variant.block_cols()) as u32,
+            m.div_ceil(variant.block_rows()) as u32,
+            1,
+        )
+    }
+
+    /// Executes `C[m x n] = A[m x k] * B[k x n]` with the fastest kernel that handles the shape.
+    pub fn dispatch_gemm_forward(
+        &self,
+        encoder: &mut CommandEncoder,
+        label: &str,
+        bind_group: &BindGroup,
+        m: u32,
+        k: u32,
+        n: u32,
+    ) {
+        let variant = GemmVariant::select(k as usize, n as usize);
+        self.dispatch_prebaked(
+            encoder,
+            label,
+            self.gemm_forward_pipeline_for(variant),
+            bind_group,
+            Self::gemm_forward_grid(variant, m as usize, n as usize),
+        );
+    }
+
+    /// Bind group layout of the forward GEMM kernel that `dispatch_gemm_forward` will pick.
+    pub fn gemm_forward_layout(&self, k: usize, n: usize) -> BindGroupLayout {
+        self.gemm_forward_pipeline_for(GemmVariant::select(k, n)).get_bind_group_layout(0)
+    }
+
+    pub fn gemm_backward_a_pipeline_for(&self, variant: GemmVariant) -> &ComputePipeline {
+        match variant {
+            GemmVariant::V3 => &self.gemm_backward_a_v3_pipeline,
+            GemmVariant::V1 => &self.gemm_backward_a_pipeline,
+        }
+    }
+
+    pub fn gemm_backward_b_pipeline_for(&self, variant: GemmVariant) -> &ComputePipeline {
+        match variant {
+            GemmVariant::V3 => &self.gemm_backward_b_v3_pipeline,
+            GemmVariant::V1 => &self.gemm_backward_b_pipeline,
+        }
+    }
+
+    /// Bind group layout of the dA kernel that `dispatch_gemm_backward_a` will pick.
+    pub fn gemm_backward_a_layout(&self, k: usize, n: usize) -> BindGroupLayout {
+        self.gemm_backward_a_pipeline_for(GemmVariant::select_backward_a(k, n)).get_bind_group_layout(0)
+    }
+
+    /// Bind group layout of the dB kernel that `dispatch_gemm_backward_b` will pick.
+    pub fn gemm_backward_b_layout(&self, k: usize, n: usize) -> BindGroupLayout {
+        self.gemm_backward_b_pipeline_for(GemmVariant::select_backward_b(k, n)).get_bind_group_layout(0)
+    }
+
+    /// Dispatch grid for a `rows x cols` output.
+    pub fn gemm_backward_grid(variant: GemmVariant, rows: usize, cols: usize) -> (u32, u32, u32) {
+        (
+            cols.div_ceil(variant.block_cols()) as u32,
+            rows.div_ceil(variant.block_rows()) as u32,
+            1,
+        )
+    }
+
+    /// Dispatches `dA[m x k] = dC[m x n] * B[k x n]^T`.
+    pub fn dispatch_gemm_backward_a(
+        &self,
+        encoder: &mut CommandEncoder,
+        label: &str,
+        bind_group: &BindGroup,
+        m: u32,
+        k: u32,
+        n: u32,
+    ) {
+        let variant = GemmVariant::select_backward_a(k as usize, n as usize);
+        self.dispatch_prebaked(
+            encoder,
+            label,
+            self.gemm_backward_a_pipeline_for(variant),
+            bind_group,
+            Self::gemm_backward_grid(variant, m as usize, k as usize),
+        );
+    }
+
+    /// Dispatches `dB[k x n] = A[m x k]^T * dC[m x n]`. `m` is the reduction length and does not
+    /// affect the dispatch grid.
+    pub fn dispatch_gemm_backward_b(
+        &self,
+        encoder: &mut CommandEncoder,
+        label: &str,
+        bind_group: &BindGroup,
+        _m: u32,
+        k: u32,
+        n: u32,
+    ) {
+        let variant = GemmVariant::select_backward_b(k as usize, n as usize);
+        self.dispatch_prebaked(
+            encoder,
+            label,
+            self.gemm_backward_b_pipeline_for(variant),
+            bind_group,
+            Self::gemm_backward_grid(variant, k as usize, n as usize),
+        );
+    }
+}
+
 impl KernelRegistry {
     pub fn new(engine: &VulkanEngine) -> Result<Self> {
         let gemm_forward_pipeline = engine.create_compute_pipeline("GEMM Forward", GEMM_FORWARD_WGSL, "main")?;
+        let gemm_forward_v3_pipeline = engine.create_compute_pipeline("GEMM Forward v3", GEMM_FORWARD_V3_WGSL, "main")?;
         let gemm_backward_a_pipeline = engine.create_compute_pipeline("GEMM Backward A", GEMM_BACKWARD_A_WGSL, "main")?;
         let gemm_backward_b_pipeline = engine.create_compute_pipeline("GEMM Backward B", GEMM_BACKWARD_B_WGSL, "main")?;
+        let gemm_backward_a_v3_pipeline = engine.create_compute_pipeline("GEMM Backward A v3", GEMM_BACKWARD_A_V3_WGSL, "main")?;
+        let gemm_backward_b_v3_pipeline = engine.create_compute_pipeline("GEMM Backward B v3", GEMM_BACKWARD_B_V3_WGSL, "main")?;
         let embedding_forward_pipeline = engine.create_compute_pipeline("Embedding Forward", EMBEDDING_FORWARD_WGSL, "main")?;
         let embedding_backward_pipeline = engine.create_compute_pipeline("Embedding Backward", EMBEDDING_BACKWARD_WGSL, "main")?;
         let rmsnorm_forward_pipeline = engine.create_compute_pipeline("RMSNorm Forward", RMSNORM_FORWARD_WGSL, "main")?;
@@ -1585,12 +2393,17 @@ impl KernelRegistry {
         let muon_momentum_pipeline = engine.create_compute_pipeline("Muon Momentum", MUON_MOMENTUM_WGSL, "main")?;
         let scale_by_inv_norm_pipeline = engine.create_compute_pipeline("Scale By Inv Norm", SCALE_BY_INV_NORM_WGSL, "main")?;
         let axpby_pipeline = engine.create_compute_pipeline("AXPBY", AXPBY_WGSL, "main")?;
+        let mix_axpby_pipeline = engine.create_compute_pipeline("Mix AXPBY", MIX_AXPBY_WGSL, "main")?;
+        let mix_dot_pipeline = engine.create_compute_pipeline("Mix Dot", MIX_DOT_WGSL, "main")?;
         let muon_update_pipeline = engine.create_compute_pipeline("Muon Update", MUON_UPDATE_WGSL, "main")?;
 
         Ok(Self {
             gemm_forward_pipeline,
+            gemm_forward_v3_pipeline,
             gemm_backward_a_pipeline,
             gemm_backward_b_pipeline,
+            gemm_backward_a_v3_pipeline,
+            gemm_backward_b_v3_pipeline,
             embedding_forward_pipeline,
             embedding_backward_pipeline,
             rmsnorm_forward_pipeline,
@@ -1612,6 +2425,8 @@ impl KernelRegistry {
             muon_momentum_pipeline,
             scale_by_inv_norm_pipeline,
             axpby_pipeline,
+            mix_axpby_pipeline,
+            mix_dot_pipeline,
             muon_update_pipeline,
             profiler: RefCell::new(None),
         })
@@ -1740,5 +2555,267 @@ impl KernelRegistry {
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, bind_group, &[]);
         dispatch_1d_safe(&mut pass, total_elements);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vulkan::VulkanEngine;
+    use rand::Rng;
+    use wgpu::util::DeviceExt;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    struct TestUniforms {
+        m: u32,
+        k: u32,
+        n: u32,
+        _pad: u32,
+    }
+
+    fn cpu_gemm(m: usize, k: usize, n: usize, a: &[f32], b: &[f32]) -> Vec<f64> {
+        let mut c = vec![0.0f64; m * n];
+        for row in 0..m {
+            for col in 0..n {
+                let mut acc = 0.0f64;
+                for t in 0..k {
+                    acc += a[row * k + t] as f64 * b[t * n + col] as f64;
+                }
+                c[row * n + col] = acc;
+            }
+        }
+        c
+    }
+
+    fn run_gemm(
+        engine: &VulkanEngine,
+        kernels: &KernelRegistry,
+        variant: GemmVariant,
+        m: usize,
+        k: usize,
+        n: usize,
+        a: &[f32],
+        b: &[f32],
+    ) -> Vec<f32> {
+        let a_buf = engine.create_buffer_init("test_a", a);
+        let b_buf = engine.create_buffer_init("test_b", b);
+        let c_buf = engine.create_buffer("test_c", m * n);
+        let uniforms = TestUniforms { m: m as u32, k: k as u32, n: n as u32, _pad: 0 };
+        let u_buf = engine.device.create_buffer_init(&util::BufferInitDescriptor {
+            label: Some("test_gemm_uniforms"),
+            contents: bytemuck::bytes_of(&uniforms),
+            usage: BufferUsages::UNIFORM,
+        });
+        let pipeline = kernels.gemm_forward_pipeline_for(variant);
+        let bind_group = engine.device.create_bind_group(&BindGroupDescriptor {
+            label: Some("test_gemm_bg"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
+                BindGroupEntry { binding: 1, resource: a_buf.buffer.as_entire_binding() },
+                BindGroupEntry { binding: 2, resource: b_buf.buffer.as_entire_binding() },
+                BindGroupEntry { binding: 3, resource: c_buf.buffer.as_entire_binding() },
+            ],
+        });
+
+        let mut encoder = engine.device.create_command_encoder(&CommandEncoderDescriptor { label: None });
+        kernels.dispatch_prebaked(
+            &mut encoder,
+            "test_gemm",
+            pipeline,
+            &bind_group,
+            KernelRegistry::gemm_forward_grid(variant, m, n),
+        );
+        engine.queue.submit(std::iter::once(encoder.finish()));
+        pollster::block_on(engine.read_buffer(&c_buf)).expect("read back GEMM result")
+    }
+
+    fn run_backward(
+        engine: &VulkanEngine,
+        kernels: &KernelRegistry,
+        variant: GemmVariant,
+        direction: Backward,
+        m: usize,
+        k: usize,
+        n: usize,
+        first: &[f32],
+        second: &[f32],
+    ) -> Vec<f32> {
+        let (pipeline, out_len, rows, cols) = match direction {
+            Backward::A => (kernels.gemm_backward_a_pipeline_for(variant), m * k, m, k),
+            Backward::B => (kernels.gemm_backward_b_pipeline_for(variant), k * n, k, n),
+        };
+        let a_buf = engine.create_buffer_init("test_first", first);
+        let b_buf = engine.create_buffer_init("test_second", second);
+        let out_buf = engine.create_buffer("test_out", out_len);
+        let uniforms = TestUniforms { m: m as u32, k: k as u32, n: n as u32, _pad: 0 };
+        let u_buf = engine.device.create_buffer_init(&util::BufferInitDescriptor {
+            label: Some("test_backward_uniforms"),
+            contents: bytemuck::bytes_of(&uniforms),
+            usage: BufferUsages::UNIFORM,
+        });
+        let bind_group = engine.device.create_bind_group(&BindGroupDescriptor {
+            label: Some("test_backward_bg"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
+                BindGroupEntry { binding: 1, resource: a_buf.buffer.as_entire_binding() },
+                BindGroupEntry { binding: 2, resource: b_buf.buffer.as_entire_binding() },
+                BindGroupEntry { binding: 3, resource: out_buf.buffer.as_entire_binding() },
+            ],
+        });
+        let mut encoder = engine.device.create_command_encoder(&CommandEncoderDescriptor { label: None });
+        kernels.dispatch_prebaked(
+            &mut encoder,
+            "test_backward",
+            pipeline,
+            &bind_group,
+            KernelRegistry::gemm_backward_grid(variant, rows, cols),
+        );
+        engine.queue.submit(std::iter::once(encoder.finish()));
+        pollster::block_on(engine.read_buffer(&out_buf)).expect("read back backward result")
+    }
+
+    #[derive(Clone, Copy)]
+    enum Backward {
+        A,
+        B,
+    }
+
+    fn cpu_backward_a(m: usize, k: usize, n: usize, dc: &[f32], b: &[f32]) -> Vec<f64> {
+        let mut out = vec![0.0f64; m * k];
+        for i in 0..m {
+            for j in 0..k {
+                let mut acc = 0.0f64;
+                for t in 0..n {
+                    acc += dc[i * n + t] as f64 * b[j * n + t] as f64;
+                }
+                out[i * k + j] = acc;
+            }
+        }
+        out
+    }
+
+    fn cpu_backward_b(m: usize, k: usize, n: usize, a: &[f32], dc: &[f32]) -> Vec<f64> {
+        let mut out = vec![0.0f64; k * n];
+        for j in 0..k {
+            for i in 0..n {
+                let mut acc = 0.0f64;
+                for t in 0..m {
+                    acc += a[t * k + j] as f64 * dc[t * n + i] as f64;
+                }
+                out[j * n + i] = acc;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn gemm_backward_variants_match_cpu() {
+        let engine = pollster::block_on(VulkanEngine::new()).unwrap();
+        let kernels = KernelRegistry::new(&engine).unwrap();
+        let mut rng = rand::thread_rng();
+
+        let shapes = [
+            (64usize, 256usize, 128usize),
+            (37, 64, 96),
+            (16, 16, 16),
+            (100, 32, 64),
+            (48, 40, 40),
+        ];
+
+        for (m, k, n) in shapes {
+            let dc: Vec<f32> = (0..m * n).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+            let b: Vec<f32> = (0..k * n).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+            let a: Vec<f32> = (0..m * k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+
+            let ref_a = cpu_backward_a(m, k, n, &dc, &b);
+            let ref_b = cpu_backward_b(m, k, n, &a, &dc);
+
+            for variant in [GemmVariant::V1, GemmVariant::V3] {
+                if variant.supports_backward_a(k, n) {
+                    let got = run_backward(&engine, &kernels, variant, Backward::A, m, k, n, &dc, &b);
+                    let scale = ref_a.iter().fold(0.0f64, |acc, v| acc.max(v.abs())).max(1.0);
+                    let worst = got.iter().zip(&ref_a).map(|(&g, &e)| (e - g as f64).abs()).fold(0.0f64, f64::max) / scale;
+                    if worst >= 3e-5 {
+                        println!("dA {} {}x{}x{} sample got {:?} want {:?}", variant.label(), m, k, n, &got[..4], &ref_a[..4]);
+                        println!("   row0 cols 60..68 got {:?} want {:?}", &got[60..68], &ref_a[60..68]);
+                    }
+                    assert!(worst < 3e-5, "dA {} {}x{}x{}: rel err {:.3e}", variant.label(), m, k, n, worst);
+                }
+                if variant.supports_backward_b(k, n) {
+                    let got = run_backward(&engine, &kernels, variant, Backward::B, m, k, n, &a, &dc);
+                    let scale = ref_b.iter().fold(0.0f64, |acc, v| acc.max(v.abs())).max(1.0);
+                    let worst = got.iter().zip(&ref_b).map(|(&g, &e)| (e - g as f64).abs()).fold(0.0f64, f64::max) / scale;
+                    assert!(worst < 3e-5, "dB {} {}x{}x{}: rel err {:.3e}", variant.label(), m, k, n, worst);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gemm_variants_match_cpu() {
+        let engine = pollster::block_on(VulkanEngine::new()).unwrap();
+        let kernels = KernelRegistry::new(&engine).unwrap();
+        let mut rng = rand::thread_rng();
+
+        // Rows that are not multiples of the 64/128 blocks, odd column counts, tiny matrices.
+        let shapes = [
+            (37usize, 64usize, 128usize),
+            (129, 96, 68),
+            (64, 256, 512),
+            (1, 16, 4),
+            (300, 80, 96),
+        ];
+
+        for (m, k, n) in shapes {
+            let a: Vec<f32> = (0..m * k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+            let b: Vec<f32> = (0..k * n).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+            let reference = cpu_gemm(m, k, n, &a, &b);
+            let scale = reference.iter().fold(0.0f64, |acc, v| acc.max(v.abs())).max(1.0);
+
+            for variant in [GemmVariant::V1, GemmVariant::V3] {
+                if !variant.supports(k, n) {
+                    continue;
+                }
+                let got = run_gemm(&engine, &kernels, variant, m, k, n, &a, &b);
+                let (worst_idx, worst) = got
+                    .iter()
+                    .zip(&reference)
+                    .enumerate()
+                    .map(|(i, (&g, &e))| (i, (e - g as f64).abs()))
+                    .fold((0usize, 0.0f64), |acc, cur| if cur.1 > acc.1 { cur } else { acc });
+                let rel = worst / scale;
+                println!(
+                    "  {} {:>4}x{:>4}x{:>4}  rel err {:.3e}{}",
+                    variant.label(),
+                    m,
+                    k,
+                    n,
+                    rel,
+                    if rel >= 3e-5 {
+                        format!(
+                            "  (worst at row {}, col {}, got {}, want {})",
+                            worst_idx / n,
+                            worst_idx % n,
+                            got[worst_idx],
+                            reference[worst_idx]
+                        )
+                    } else {
+                        String::new()
+                    }
+                );
+                assert!(
+                    rel < 3e-5,
+                    "{} on {}x{}x{}: relative max abs err {:.3e}",
+                    variant.label(),
+                    m,
+                    k,
+                    n,
+                    rel
+                );
+            }
+        }
     }
 }
