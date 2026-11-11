@@ -215,6 +215,14 @@ impl MuonParam {
         Self { rows, cols, mom, sq, momentum, momentum_u, momentum_bg, sqnorm_bg, scale_bg, iters, update_u, update_bg }
     }
 
+    /// Muon's momentum is a training hyperparameter, but the CLI only writes `OptimConfig`
+    /// after the model (and therefore every `MuonParam`) exists. The momentum uniform is
+    /// rewritten at the head of every `step` anyway, so pushing the live value here is
+    /// enough: no uniform or bind group has to be re-baked.
+    pub fn set_momentum(&mut self, momentum: f32) {
+        self.momentum = momentum;
+    }
+
     /// Records the whole Muon update for this matrix into `encoder`.
     /// Needs the model's global grad_sq already computed when clipping is on.
     pub fn step(

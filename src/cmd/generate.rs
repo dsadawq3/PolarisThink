@@ -1,55 +1,112 @@
 use crate::cli::GenerateArgs;
-use crate::data::{BpeTokenizer, ByteTokenizer};
+use crate::data::{BpeTokenizer, ByteTokenizer, Tokenizer};
 use crate::kernels::KernelRegistry;
 use crate::nn::{ModelConfig, PolarisTransformer};
+use crate::rng;
 use crate::text::{sample_token_bpe, sample_token_semantic, BookLexicon};
 use crate::vulkan::VulkanEngine;
 use anyhow::Result;
 use colored::*;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use wgpu::CommandEncoderDescriptor;
+
+/// Candidate locations for a default BPE asset: the checkpoint's own directory first, then
+/// the current directory. Hard-coded absolute paths only work on the machine that trained the
+/// checkpoint, and on any other box the loader silently falls back to the byte tokenizer.
+fn resolve_default_asset(name: &str, near: Option<&Path>) -> Option<PathBuf> {
+    let mut candidates = Vec::with_capacity(2);
+    if let Some(dir) = near.and_then(|p| p.parent()).filter(|d| !d.as_os_str().is_empty()) {
+        candidates.push(dir.join(name));
+    }
+    candidates.push(PathBuf::from(name));
+    candidates.into_iter().find(|p| p.exists())
+}
+
+/// Architecture recorded next to a checkpoint by the trainer. Reading it back is what makes
+/// `generate` work without repeating five shape flags that must match the weights exactly.
+struct SidecarArch {
+    vocab_size: usize,
+    hidden_dim: usize,
+    intermediate_dim: usize,
+    num_layers: usize,
+    num_heads: usize,
+    seq_len: usize,
+    qk_norm: bool,
+}
+
+fn read_sidecar(checkpoint: &Path) -> Option<SidecarArch> {
+    let text = std::fs::read_to_string(checkpoint.with_extension("json")).ok()?;
+    let parsed: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let c = parsed.get("model_config")?;
+    let num = |key: &str| c.get(key).and_then(|v| v.as_u64()).map(|v| v as usize);
+    Some(SidecarArch {
+        vocab_size: num("vocab_size")?,
+        hidden_dim: num("hidden_dim")?,
+        intermediate_dim: num("intermediate_dim")?,
+        num_layers: num("num_layers")?,
+        num_heads: num("num_heads")?,
+        seq_len: num("seq_len")?,
+        qk_norm: c.get("qk_norm").and_then(|v| v.as_bool()).unwrap_or(true),
+    })
+}
 
 pub async fn run_generation(
     engine: &VulkanEngine,
     kernels: &KernelRegistry,
     args: GenerateArgs,
 ) -> Result<()> {
+    // Sampling reads the crate-wide RNG stream, so reseeding it here is what makes
+    // `generate --seed N` reproduce the same text: every draw after this line follows from N.
+    if let Some(seed) = args.seed {
+        rng::seed(seed);
+    }
+
+    // The tokenizer has to match the one the checkpoint was trained with; the checkpoint name
+    // carries the vocabulary size, so follow it when no asset was given explicitly.
     let bpe_path = args.bpe_assets.clone().or_else(|| {
-        let s = args.checkpoint.to_string_lossy();
-        if s.contains("2048") {
-            let p = std::path::PathBuf::from(r"C:\Users\PC MOD\PolarisThink\bpe_assets_2048.json");
-            if p.exists() {
-                return Some(p);
-            }
-        }
-        let p2048 = std::path::PathBuf::from(r"C:\Users\PC MOD\PolarisThink\bpe_assets_2048.json");
-        if p2048.exists() {
-            return Some(p2048);
-        }
-        let p1024 = std::path::PathBuf::from(r"C:\Users\PC MOD\PolarisThink\bpe_assets_1024.json");
-        if p1024.exists() {
-            return Some(p1024);
-        }
-        None
+        let mentioned = args.checkpoint.to_string_lossy().into_owned();
+        let names: [&str; 2] = if mentioned.contains("1024") {
+            ["bpe_assets_1024.json", "bpe_assets_2048.json"]
+        } else {
+            ["bpe_assets_2048.json", "bpe_assets_1024.json"]
+        };
+        names
+            .iter()
+            .find_map(|name| resolve_default_asset(name, Some(&args.checkpoint)))
     });
 
-    let seq_len = args.seq_len;
+    let arch = read_sidecar(&args.checkpoint);
+    if let Some(ref a) = arch {
+        println!(
+            "  🧾 Checkpoint sidecar: d={} layers={} heads={} inter={} ctx={} vocab={}",
+            a.hidden_dim, a.num_layers, a.num_heads, a.intermediate_dim, a.seq_len, a.vocab_size
+        );
+    }
+    let hidden_dim = args.hidden_dim.or(arch.as_ref().map(|a| a.hidden_dim)).unwrap_or(256);
+    let intermediate_dim = args.intermediate_dim.or(arch.as_ref().map(|a| a.intermediate_dim)).unwrap_or(512);
+    let num_layers = args.num_layers.or(arch.as_ref().map(|a| a.num_layers)).unwrap_or(4);
+    let num_heads = args.num_heads.or(arch.as_ref().map(|a| a.num_heads)).unwrap_or(4);
+    let seq_len = args.seq_len.or(arch.as_ref().map(|a| a.seq_len)).unwrap_or(256);
+    // A checkpoint trained without QK-Norm needs the matching forward pass, or the attention
+    // reads differently shaped Q/K than it was trained with.
+    let no_qk_norm = args.no_qk_norm || arch.as_ref().map(|a| !a.qk_norm).unwrap_or(false);
     let batch_size = 1;
 
     if let Some(ref bp) = bpe_path {
         println!("  🔤 Initializing BPE Tokenizer for Generation from: {}", bp.display());
-        let bpe = BpeTokenizer::from_assets_file(bp)?;
-        let vocab_size = bpe.vocab_size;
+        let tokenizer = Tokenizer::Bpe(BpeTokenizer::from_assets_file(bp)?);
+        let vocab_size = tokenizer.vocab_size();
 
         let mut config = ModelConfig::new(
             vocab_size,
-            args.hidden_dim,
-            args.intermediate_dim,
-            args.num_layers,
-            args.num_heads,
+            hidden_dim,
+            intermediate_dim,
+            num_layers,
+            num_heads,
             seq_len,
         );
-        config.qk_norm = !args.no_qk_norm;
+        config.qk_norm = !no_qk_norm;
 
         let mut model = PolarisTransformer::new(engine, kernels, config, batch_size)?;
         model.load_checkpoint(engine, &args.checkpoint)?;
@@ -61,9 +118,9 @@ pub async fn run_generation(
         print!("  Prompt: \"{}\"\n  Generated: \"{}", args.prompt.yellow(), args.prompt.green().bold());
         std::io::stdout().flush()?;
 
-        let mut prompt_tokens = bpe.encode_prompt(&args.prompt);
+        let mut prompt_tokens = tokenizer.encode_prompt(&args.prompt);
         if prompt_tokens.is_empty() {
-            prompt_tokens.push(bpe.bos_token);
+            prompt_tokens.push(tokenizer.bos_token());
         }
 
         let mut current_tokens = vec![0u32; seq_len];
@@ -95,13 +152,13 @@ pub async fn run_generation(
                 args.repetition_penalty,
                 args.min_p,
                 args.top_k,
-                bpe.bos_token,
-                bpe.eos_token,
+                tokenizer.bos_token(),
+                tokenizer.eos_token(),
                 step < 25,
                 !args.no_ngram_block,
             );
 
-            if next_token == bpe.eos_token {
+            if next_token == tokenizer.eos_token() {
                 break;
             }
 
@@ -110,9 +167,9 @@ pub async fn run_generation(
                 recent_tokens.remove(0);
             }
 
-            if (next_token as usize) < bpe.id_to_bytes.len() {
-                generated_bytes.extend_from_slice(&bpe.id_to_bytes[next_token as usize]);
-            }
+            // Same byte path as the byte tokenizer: one token becomes its raw bytes, so a
+            // multi-byte character is never split across two prints.
+            tokenizer.extend_token_bytes(next_token, &mut generated_bytes);
 
             match std::str::from_utf8(&generated_bytes[printed_bytes_len..]) {
                 Ok(valid_str) => {
@@ -121,6 +178,7 @@ pub async fn run_generation(
                     printed_bytes_len = generated_bytes.len();
                 }
                 Err(e) => {
+                    // Only the complete characters before the split are printable.
                     let valid_up_to = printed_bytes_len + e.valid_up_to();
                     if valid_up_to > printed_bytes_len {
                         if let Ok(valid_str) = std::str::from_utf8(&generated_bytes[printed_bytes_len..valid_up_to]) {
@@ -153,25 +211,29 @@ pub async fn run_generation(
 
     let tokenizer = ByteTokenizer::new();
 
-    let default_book = std::path::PathBuf::from(r"C:\Users\PC MOD\Downloads\King_Stiven_Ono.txt");
-    let vocab_path = args.vocab_file.clone().unwrap_or(default_book);
-
-    let lexicon = if vocab_path.exists() {
-        println!("  📖 Loading Book Lexicon for grounding from: {}", vocab_path.display());
-        Some(BookLexicon::from_file(&vocab_path)?)
-    } else {
-        None
+    // Lexical grounding is opt-in: without --vocab-file the sampler runs unconstrained
+    // instead of silently pointing at a book path that only existed on one machine.
+    let lexicon = match args.vocab_file.as_ref() {
+        Some(path) if path.exists() => {
+            println!("  📖 Loading Book Lexicon for grounding from: {}", path.display());
+            Some(BookLexicon::from_file(path)?)
+        }
+        Some(path) => {
+            eprintln!("  ⚠️  Lexicon file not found: {} (continuing without grounding)", path.display());
+            None
+        }
+        None => None,
     };
 
     let mut config = ModelConfig::new(
         tokenizer.vocab_size,
-        args.hidden_dim,
-        args.intermediate_dim,
-        args.num_layers,
-        args.num_heads,
+        hidden_dim,
+        intermediate_dim,
+        num_layers,
+        num_heads,
         seq_len,
     );
-    config.qk_norm = !args.no_qk_norm;
+    config.qk_norm = !no_qk_norm;
 
     let mut model = PolarisTransformer::new(engine, kernels, config, batch_size)?;
     model.load_checkpoint(engine, &args.checkpoint)?;
@@ -185,7 +247,7 @@ pub async fn run_generation(
 
     let mut prompt_tokens = tokenizer.encode_prompt(&args.prompt);
     if prompt_tokens.is_empty() {
-        prompt_tokens.push(1); // BOS
+        prompt_tokens.push(tokenizer.bos_token);
     }
 
     let mut current_tokens = vec![0u32; seq_len];
@@ -236,10 +298,11 @@ pub async fn run_generation(
             recent_tokens.remove(0);
         }
 
-        if next_token < 256 {
-            let b = next_token as u8;
-            generated_bytes.push(b);
+        let mut piece: Vec<u8> = Vec::with_capacity(4);
+        tokenizer.extend_token_bytes(next_token, &mut piece);
+        generated_bytes.extend_from_slice(&piece);
 
+        if let Some(&b) = piece.first() {
             let is_delimiter = b.is_ascii_whitespace()
                 || b == b','
                 || b == b'.'
@@ -266,7 +329,9 @@ pub async fn run_generation(
             } else {
                 current_word_bytes.push(b);
             }
+        }
 
+        if !piece.is_empty() {
             if let Ok(valid_str) = std::str::from_utf8(&generated_bytes[printed_bytes_len..]) {
                 print!("{}", valid_str.green().bold());
                 std::io::stdout().flush()?;

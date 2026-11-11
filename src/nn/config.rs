@@ -49,6 +49,72 @@ impl ModelConfig {
         }
     }
 
+    /// Check the dimensions the kernels assume, for a config that came from the command line
+    /// or from a checkpoint's metadata. `new` asserts the same invariants; this variant returns
+    /// an error and names the flag to change instead of aborting without context.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.num_heads > 0,
+            "--num-heads must be at least 1: got {}",
+            self.num_heads
+        );
+        anyhow::ensure!(
+            self.num_layers > 0,
+            "--num-layers must be at least 1: got {}",
+            self.num_layers
+        );
+        anyhow::ensure!(
+            self.hidden_dim % self.num_heads == 0,
+            "--hidden-dim ({}) must be divisible by --num-heads ({}); try --hidden-dim {} or a --num-heads that divides {}",
+            self.hidden_dim,
+            self.num_heads,
+            self.hidden_dim - self.hidden_dim % self.num_heads,
+            self.hidden_dim
+        );
+        let head_dim = self.hidden_dim / self.num_heads;
+        anyhow::ensure!(
+            self.hidden_dim % 4 == 0,
+            "--hidden-dim ({}) must be a multiple of 4: every kernel walks the residual stream as vec4",
+            self.hidden_dim
+        );
+        anyhow::ensure!(
+            self.hidden_dim <= 1024,
+            "--hidden-dim ({}) must be <= 1024: RMSNorm backward keeps 16 values per lane; try --hidden-dim 1024",
+            self.hidden_dim
+        );
+        anyhow::ensure!(
+            head_dim <= 64,
+            "--hidden-dim {} with --num-heads {} gives head_dim {}; the attention kernels keep one head row in registers as 16 x vec4, so head_dim must be <= 64. Raise --num-heads to at least {}",
+            self.hidden_dim,
+            self.num_heads,
+            head_dim,
+            self.hidden_dim.div_ceil(64)
+        );
+        anyhow::ensure!(
+            head_dim % 4 == 0,
+            "--hidden-dim {} with --num-heads {} gives head_dim {}, which must be a multiple of 4: pick a --num-heads that divides {} and leaves head_dim at 4, 8, ... 64",
+            self.hidden_dim,
+            self.num_heads,
+            head_dim,
+            self.hidden_dim
+        );
+        anyhow::ensure!(
+            self.seq_len > 0,
+            "--seq-len must be at least 1: got 0"
+        );
+        anyhow::ensure!(
+            self.vocab_size % 4 == 0,
+            "--vocab-size ({}) must be a multiple of 4: the LM head and cross-entropy kernels read rows as vec4",
+            self.vocab_size
+        );
+        anyhow::ensure!(
+            self.intermediate_dim % 4 == 0,
+            "--intermediate-dim ({}) must be a multiple of 4: SwiGLU reads gate_up as vec4",
+            self.intermediate_dim
+        );
+        Ok(())
+    }
+
     pub fn total_parameters(&self) -> usize {
         let embedding_params = self.vocab_size * self.hidden_dim;
         let per_layer = (self.hidden_dim) // attn_norm

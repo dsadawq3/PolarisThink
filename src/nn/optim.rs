@@ -29,6 +29,10 @@ impl PolarisTransformer {
 
     /// Global-norm gradient clipping (max_grad_norm <= 0 disables it), then AdamW for every
     /// parameter, or, with `muon_lr`, Muon for the hidden matrices and AdamW for the rest.
+    ///
+    /// `step` is the 1-based count of optimizer updates, not a micro-batch index: AdamW
+    /// bias-corrects with `beta^step`, so a group of accumulated micro-batches must pass
+    /// the update counter of the group and advance it once, when the optimizer runs.
     pub fn step_optimizer(
         &mut self,
         engine: &VulkanEngine,
@@ -62,14 +66,14 @@ impl PolarisTransformer {
                     continue;
                 }
                 let u = AdamWUniforms {
-                count_vec4: (p.elements / 4) as u32,
-                lr,
-                beta1,
-                beta2,
-                eps,
-                weight_decay: weight_decay * wd_scale,
-                step: step as f32,
-                max_grad_norm,
+                    count_vec4: (p.elements / 4) as u32,
+                    lr,
+                    beta1,
+                    beta2,
+                    eps,
+                    weight_decay: weight_decay * wd_scale,
+                    step: step as f32,
+                    max_grad_norm,
                 };
                 engine.queue.write_buffer(&p.adamw_uniform_buf, 0, bytemuck::bytes_of(&u));
                 pass.set_bind_group(0, &p.adamw_bind_group, &[]);
@@ -78,7 +82,12 @@ impl PolarisTransformer {
         }
 
         if let Some(muon_lr) = muon_lr {
-            for m in &self.muon {
+            // The optimizer hyperparameters live in `self.optim` because the CLI sets them
+            // after the model is built; the momentum baked into each MuonParam at build time
+            // is only a placeholder, so the live value is pushed before every update.
+            let momentum = self.optim.muon_momentum;
+            for m in &mut self.muon {
+                m.set_momentum(momentum);
                 m.step(engine, kernels, encoder, muon_lr, weight_decay, max_grad_norm);
             }
         }

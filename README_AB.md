@@ -27,6 +27,10 @@ chmod +x remote_setup.sh run_ab.sh
 `run_ab.sh` is resumable: an arm whose log already says
 `Training Loop Successfully Completed` is skipped.
 
+In this repository both root scripts are now thin front ends: `run_ab.sh` runs the `depthmix`
+preset through `experiments/run.sh`, and `ab_report.py` delegates to `experiments/report.py`.
+The command lines above keep working; new paired runs land in `experiments/runs/`.
+
 ## What you get
 
 `ab_report.py` prints, for every evaluation step, the per-seed paired difference

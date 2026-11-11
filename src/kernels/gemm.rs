@@ -1147,6 +1147,17 @@ impl GemmVariant {
         }
     }
 
+    /// Rows of padding the last block pays for when the output is `rows` rows tall: the
+    /// tail block always runs at full height.
+    fn row_padding(self, rows: usize) -> usize {
+        self.block_rows() * rows.div_ceil(self.block_rows()) - rows
+    }
+
+    /// Workgroups one dispatch of `rows x cols` output launches with this variant.
+    fn grid_size(self, rows: usize, cols: usize) -> usize {
+        rows.div_ceil(self.block_rows()) * cols.div_ceil(self.block_cols())
+    }
+
     /// Fastest kernel that can handle this shape.
     ///
     /// `POLARIS_GEMM=v1|v3` forces one kernel (when it supports the shape) so that
@@ -1156,6 +1167,13 @@ impl GemmVariant {
             if forced.supports(k, n) {
                 return forced;
             }
+        }
+        // The one measured family where the scalar tile wins: a long reduction into a narrow
+        // output. 4096x512x192 runs 0.451 ms on v1 against 0.482 ms on v3 (down projection of
+        // the reference model), and the same shape at k = 192 prefers v3 by 20%, so the
+        // reduction length, not the output width, is what flips it.
+        if k >= 512 && n <= 192 {
+            return Self::V1;
         }
         if Self::V3.supports(k, n) {
             Self::V3
@@ -1188,12 +1206,19 @@ impl GemmVariant {
         }
     }
 
-    /// Fastest dA kernel for this shape.
+    /// Fastest dA kernel for this shape. `n` is the reduction length here.
+    ///
+    /// Measured on the reference model: v3 wins the short reductions (n = 192, 576; +21..27%),
+    /// v1 wins the long ones (n = 1024 and 2048; +12% and +22%), so the 128-row v3 tile only
+    /// pays off while the reduction is short enough for its workgroups to finish together.
     pub fn select_backward_a(k: usize, n: usize) -> Self {
         if let Some(forced) = Self::forced() {
             if forced.supports_backward_a(k, n) {
                 return forced;
             }
+        }
+        if n >= 1024 {
+            return Self::V1;
         }
         if Self::V3.supports_backward_a(k, n) {
             Self::V3
@@ -1203,11 +1228,22 @@ impl GemmVariant {
     }
 
     /// Fastest dB kernel for this shape.
+    ///
+    /// dB's output is k x n, the size of the weight, so it is the smallest grid in the step and
+    /// its tile height decides how much of the GPU is left idle: the reference shapes launch
+    /// 6..64 v3 workgroups for 36 CUs, on top of 33% padding whenever k % 128 != 0 (k = 192).
+    /// v1's 64x64 tile has no tail and keeps three workgroups per CU resident, and it is
+    /// measured 13..41% faster on all five reference shapes; only once the v3 grid has four
+    /// workgroups per CU is there anything left for the wider tile to win.
     pub fn select_backward_b(k: usize, n: usize) -> Self {
         if let Some(forced) = Self::forced() {
             if forced.supports_backward_b(k, n) {
                 return forced;
             }
+        }
+        const V3_RESIDENT_WORKGROUPS: usize = 36 * 4;
+        if Self::V3.grid_size(k, n) < V3_RESIDENT_WORKGROUPS || Self::V3.row_padding(k) > 0 {
+            return Self::V1;
         }
         if Self::V3.supports_backward_b(k, n) {
             Self::V3

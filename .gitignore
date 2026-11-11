@@ -12,6 +12,14 @@ checkpoints*/
 
 # Per-run training logs
 training_metrics*.jsonl
+*.log
+perf_profile.jsonl
+
+# Experiment harness output: one log + metrics file per preset and seed
+/runs/
+/experiments/runs/
+/scratch/
+__pycache__/
 
 # Private corpus, kept local only
 /data/cs2_world_sim_corpus.txt

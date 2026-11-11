@@ -154,11 +154,7 @@ impl Tokenizer {
     /// multi-byte UTF-8 character across two writes.
     pub fn extend_token_bytes(&self, id: u32, out: &mut Vec<u8>) {
         match self {
-            Self::Byte(_) => {
-                if id < 256 {
-                    out.push(id as u8);
-                }
-            }
+            Self::Byte(t) => t.extend_token_bytes(id, out),
             Self::Bpe(t) => {
                 if let Some(bytes) = t.id_to_bytes.get(id as usize) {
                     out.extend_from_slice(bytes);
@@ -216,6 +212,14 @@ impl ByteTokenizer {
         }
         String::from_utf8_lossy(&bytes).to_string()
     }
+
+    /// Appends the byte this token stands for. The specials (BOS/EOS/PAD) carry no text, so
+    /// they contribute nothing and the caller can tell by the unchanged length.
+    pub fn extend_token_bytes(&self, id: u32, out: &mut Vec<u8>) {
+        if id < 256 {
+            out.push(id as u8);
+        }
+    }
 }
 
 pub struct DataLoader {
@@ -264,16 +268,60 @@ impl DataLoader {
         })
     }
 
+    /// Pre-tokenized corpus: little-endian u32 ids, four bytes each. A misaligned file used
+    /// to be truncated at the last partial word without a word of warning, and a corpus
+    /// shorter than one window used to yield all-zero batches that train the model on
+    /// padding; both are rejected here instead.
     pub fn from_binary_file<P: AsRef<Path>>(
         path: P,
         batch_size: usize,
         seq_len: usize,
     ) -> io::Result<Self> {
+        let path = path.as_ref();
         let bytes = std::fs::read(path)?;
+        if bytes.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("corpus file is empty: {}", path.display()),
+            ));
+        }
+        if bytes.len() % 4 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "corpus file {} is {} bytes, not a multiple of 4 (u32 tokens); \
+                     the file is truncated or was not written by the tokenizer prep step",
+                    path.display(),
+                    bytes.len()
+                ),
+            ));
+        }
+        if batch_size == 0 || seq_len == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("batch_size ({batch_size}) and seq_len ({seq_len}) must be non-zero"),
+            ));
+        }
+
         let tokens: Vec<u32> = bytes
             .chunks_exact(4)
             .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
             .collect();
+
+        // next_batch samples a start position in [0, len - seq_len - 1] and reads
+        // tokens[start + seq_len] as the last target, so anything shorter has no window.
+        if tokens.len() < seq_len + 2 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "corpus {} holds {} tokens, need at least {} for one window of {} plus targets",
+                    path.display(),
+                    tokens.len(),
+                    seq_len + 2,
+                    seq_len
+                ),
+            ));
+        }
 
         Ok(Self {
             tokens,
@@ -322,6 +370,28 @@ impl ComputeBlock {
             batch_size,
             seq_len,
         }
+    }
+
+    /// Reject a corpus whose ids cannot index the model's logits row. The cross-entropy
+    /// kernel reads `logits[target * vocab ..]` without a bounds check, so a single
+    /// out-of-range id silently corrupts every step that samples it. Reports the first
+    /// offender and where it sits; one bad id is enough to stop the run.
+    pub fn validate_tokens(&self, vocab: usize) -> Result<(), String> {
+        for (index, &token) in self.tokens.iter().enumerate() {
+            if token as usize >= vocab {
+                return Err(format!(
+                    "token id {} at corpus index {} is outside the vocabulary of {} tokens; \
+                     the corpus was encoded with a different tokenizer than the one loaded",
+                    token, index, vocab
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Number of tokens in the corpus, not the number of pending batches.
+    pub fn len(&self) -> usize {
+        self.tokens.len()
     }
 
     /// Next training batch: (inputs: [B * S], targets: [B * S])

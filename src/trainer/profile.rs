@@ -6,8 +6,16 @@ impl<'a> Trainer<'a> {
     pub(crate) fn print_profile(&self, step: usize) {
         let rows = self.kernels.read_profiler(self.engine);
         let total: f64 = rows.iter().map(|r| r.1).sum();
+        // The profiler is enabled for the whole step, so with --accum the timestamps cover every
+        // micro-batch of the group. Label the sum, otherwise the totals of an accumulated step
+        // read as a single forward+backward that suddenly got slower.
+        let accum = self.args.accum.max(1);
         println!();
-        println!("  ┌─── GPU PROFILE, step {step} (sum of pass times: {total:.2} ms) ───");
+        if accum > 1 {
+            println!("  ┌─── GPU PROFILE, step {step} (sum of pass times: {total:.2} ms over {accum} micro-batches) ───");
+        } else {
+            println!("  ┌─── GPU PROFILE, step {step} (sum of pass times: {total:.2} ms) ───");
+        }
         for (label, ms, count) in rows.iter().take(25) {
             println!("  │ {label:<34} {ms:>8.2} ms  {:>5.1}%  x{count}", ms / total * 100.0);
         }
@@ -91,7 +99,18 @@ impl<'a> Trainer<'a> {
             println!("  │ • Forward Pass GPU   : {:>7.2} ms (GEMMs: {:>5.2} ms | Attn: {:>5.2} ms)", fwd_gpu_ms, gemm_fwd_ms, attn_fwd_ms);
             println!("  │ • Backward Pass GPU  : {:>7.2} ms", bwd_gpu_ms);
             println!("  │ • AdamW Optimizer GPU: {:>7.2} ms", opt_gpu_ms);
-            println!("  │ • Total GPU Step     : {:>7.2} ms", pcie_ms + fb_gpu_ms + opt_gpu_ms);
+            // Everything above is one micro-batch: --accum runs the same work N times before the
+            // single optimizer step, so the group's GPU time is that many times the total below.
+            let accum = self.args.accum.max(1);
+            if accum > 1 {
+                println!(
+                    "  │ • Total GPU Step     : {:>7.2} ms x{} micro-batches (optimizer runs once)",
+                    pcie_ms + fb_gpu_ms + opt_gpu_ms,
+                    accum
+                );
+            } else {
+                println!("  │ • Total GPU Step     : {:>7.2} ms", pcie_ms + fb_gpu_ms + opt_gpu_ms);
+            }
             println!("  └─────────────────────────────────────────────────────────────");
     }
 }

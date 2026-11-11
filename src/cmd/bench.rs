@@ -2,12 +2,27 @@ use crate::cli::BenchArgs;
 use crate::kernels::{GemmVariant, KernelRegistry};
 use crate::nn::GemmUniforms;
 use crate::telemetry::TelemetryLogger;
-use crate::vulkan::VulkanEngine;
+use crate::vulkan::{GpuBuffer, VulkanEngine};
 use anyhow::Result;
 use colored::*;
 use std::time::Instant;
 use wgpu::util::DeviceExt;
 use wgpu::*;
+
+/// The five GEMMs one training step of the reference model (d=192, 6 layers, 6 heads,
+/// intermediate=512, seq_len=256, batch=16, vocab=2048) issues per layer, plus the LM head.
+/// Every one of them appears in three places of the step: `C = A·B` forward, `dA = dC·Bᵀ`
+/// and `dB = Aᵀ·dC` backward, all with these same m/k/n uniforms.
+pub const MODEL_SHAPES: [(usize, usize, usize); 5] = [
+    (4096, 192, 576),
+    (4096, 192, 192),
+    (4096, 192, 1024),
+    (4096, 512, 192),
+    (4096, 192, 2048),
+];
+
+/// Human labels for `MODEL_SHAPES`, in the same order.
+const MODEL_SHAPE_NAMES: [&str; 5] = ["QKV", "out", "gate+up", "down", "lm head"];
 
 fn parse_gemm_shape(spec: &str) -> Result<(usize, usize, usize)> {
     let parts: Vec<&str> = spec.split(['x', 'X', '*']).collect();
@@ -30,77 +45,297 @@ fn parse_gemm_shape(spec: &str) -> Result<(usize, usize, usize)> {
     Ok((dims[0], dims[1], dims[2]))
 }
 
-/// Times one GEMM shape and returns the average wall-clock time of a single dispatch.
-fn bench_gemm_shape(
-    engine: &VulkanEngine,
-    kernels: &KernelRegistry,
-    variant: GemmVariant,
-    (m, k, n): (usize, usize, usize),
-    warmup_iters: usize,
-    bench_iters: usize,
-) -> Result<f64> {
+/// `--shape model` / `--shape model-shapes` expands to the reference-model workload,
+/// anything else is parsed as one MxKxN triple.
+fn expand_shape_spec(spec: &str, out: &mut Vec<(usize, usize, usize)>) -> Result<()> {
+    let lowered = spec.trim().to_ascii_lowercase();
+    if lowered == "model" || lowered == "model-shapes" {
+        out.extend_from_slice(&MODEL_SHAPES);
+        return Ok(());
+    }
+    out.push(parse_gemm_shape(spec)?);
+    Ok(())
+}
+
+/// Which of the three GEMMs a shape runs as. The uniform triple is the same for all three;
+/// only the operand roles and the output extent change.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Direction {
+    /// `C[m x n] = A[m x k] · B[k x n]`, output m x n.
+    Forward,
+    /// `dA[m x k] = dC[m x n] · B[k x n]ᵀ`, output m x k.
+    BackwardA,
+    /// `dB[k x n] = A[m x k]ᵀ · dC[m x n]`, output k x n.
+    BackwardB,
+}
+
+impl Direction {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Forward => "forward  C = A·B",
+            Self::BackwardA => "backward dA = dC·Bᵀ",
+            Self::BackwardB => "backward dB = Aᵀ·dC",
+        }
+    }
+
+    /// Rows and columns of the buffer this direction writes.
+    fn output(self, (m, k, n): (usize, usize, usize)) -> (usize, usize) {
+        match self {
+            Self::Forward => (m, n),
+            Self::BackwardA => (m, k),
+            Self::BackwardB => (k, n),
+        }
+    }
+}
+
+/// Which kernels a bench run times: one variant, or a paired comparison of several.
+struct VariantSet {
+    list: Vec<GemmVariant>,
+}
+
+impl VariantSet {
+    /// `both` keeps the reference pair (v1 against v3); otherwise a `+`/`,` separated list
+    /// of kernel names, e.g. `v3+v4`, prints one row per kernel over the same shapes.
+    fn parse(text: &str) -> Option<Self> {
+        let lowered = text.trim().to_ascii_lowercase();
+        if lowered == "both" || lowered == "compare" || lowered == "v1v3" {
+            return Some(Self { list: vec![GemmVariant::V1, GemmVariant::V3] });
+        }
+        let mut list = Vec::new();
+        for part in lowered.split(['+', ',']) {
+            if part.trim().is_empty() {
+                continue;
+            }
+            list.push(GemmVariant::parse(part)?);
+        }
+        if list.is_empty() {
+            None
+        } else {
+            Some(Self { list })
+        }
+    }
+
+    fn variants(&self) -> &[GemmVariant] {
+        &self.list
+    }
+
+    fn label(&self) -> String {
+        self.list
+            .iter()
+            .map(|v| v.label())
+            .collect::<Vec<_>>()
+            .join(" vs ")
+    }
+}
+
+/// The three operands of every direction, allocated once per shape and rebound per direction:
+/// `a` is A[m x k] and dA[m x k], `b` is B[k x n] and dB[k x n], `c` is C[m x n] and dC[m x n].
+struct Operands {
+    a: GpuBuffer,
+    b: GpuBuffer,
+    c: GpuBuffer,
+    uniforms: Buffer,
+}
+
+/// One kernel bound to one shape, ready to dispatch repeatedly.
+struct BenchJob<'a> {
+    pipeline: &'a ComputePipeline,
+    bind_group: BindGroup,
+    grid: (u32, u32, u32),
+}
+
+fn prepare_operands(engine: &VulkanEngine, (m, k, n): (usize, usize, usize)) -> Operands {
     let a_data = vec![1.0f32; m * k];
     let b_data = vec![1.0f32; k * n];
     let a = engine.create_buffer_init("bench_a", &a_data);
     let b = engine.create_buffer_init("bench_b", &b_data);
     let c = engine.create_buffer("bench_c", m * n);
 
-    let u = GemmUniforms {
+    let uniforms = GemmUniforms {
         m: m as u32,
         k: k as u32,
         n: n as u32,
         _pad: 0,
     };
-    let u_buf = engine.device.create_buffer_init(&util::BufferInitDescriptor {
+    let uniforms = engine.device.create_buffer_init(&util::BufferInitDescriptor {
         label: Some("Bench GEMM Uniforms"),
-        contents: bytemuck::bytes_of(&u),
+        contents: bytemuck::bytes_of(&uniforms),
         usage: BufferUsages::UNIFORM,
     });
-    let pipeline = kernels.gemm_forward_pipeline_for(variant);
-    let bench_bg = engine.device.create_bind_group(&BindGroupDescriptor {
+
+    Operands { a, b, c, uniforms }
+}
+
+fn prepare_job<'a>(
+    engine: &VulkanEngine,
+    kernels: &'a KernelRegistry,
+    ops: &Operands,
+    variant: GemmVariant,
+    direction: Direction,
+    shape: (usize, usize, usize),
+) -> BenchJob<'a> {
+    let (m, _k, n) = shape;
+    // Every direction has the same bind group layout, only the operand order differs.
+    let (pipeline, input, weight, output) = match direction {
+        Direction::Forward => (
+            kernels.gemm_forward_pipeline_for(variant),
+            &ops.a,
+            &ops.b,
+            &ops.c,
+        ),
+        Direction::BackwardA => (
+            kernels.gemm_backward_a_pipeline_for(variant),
+            &ops.c,
+            &ops.b,
+            &ops.a,
+        ),
+        Direction::BackwardB => (
+            kernels.gemm_backward_b_pipeline_for(variant),
+            &ops.a,
+            &ops.c,
+            &ops.b,
+        ),
+    };
+
+    let bind_group = engine.device.create_bind_group(&BindGroupDescriptor {
         label: Some("Bench GEMM BindGroup"),
         layout: &pipeline.get_bind_group_layout(0),
         entries: &[
-            BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
-            BindGroupEntry { binding: 1, resource: a.buffer.as_entire_binding() },
-            BindGroupEntry { binding: 2, resource: b.buffer.as_entire_binding() },
-            BindGroupEntry { binding: 3, resource: c.buffer.as_entire_binding() },
+            BindGroupEntry { binding: 0, resource: ops.uniforms.as_entire_binding() },
+            BindGroupEntry { binding: 1, resource: input.buffer.as_entire_binding() },
+            BindGroupEntry { binding: 2, resource: weight.buffer.as_entire_binding() },
+            BindGroupEntry { binding: 3, resource: output.buffer.as_entire_binding() },
         ],
     });
 
-    let workgroups = KernelRegistry::gemm_forward_grid(variant, m, n);
+    let (rows, cols) = direction.output(shape);
+    let grid = match direction {
+        Direction::Forward => KernelRegistry::gemm_forward_grid(variant, m, n),
+        _ => KernelRegistry::gemm_backward_grid(variant, rows, cols),
+    };
 
-    for _ in 0..warmup_iters {
-        let mut encoder = engine.device.create_command_encoder(&CommandEncoderDescriptor {
-            label: Some("Bench Warmup Encoder"),
-        });
-        kernels.dispatch_prebaked(&mut encoder, "Bench GEMM", pipeline, &bench_bg, workgroups);
-        engine.queue.submit(std::iter::once(encoder.finish()));
-        engine.device.poll(Maintain::Wait);
-    }
+    BenchJob { pipeline, bind_group, grid }
+}
 
-    let mut best = f64::MAX;
-    let mut total = 0.0;
-
+/// Times every prepared kernel and returns the fastest per-dispatch time of each, in input
+/// order.
+///
+/// Rounds alternate the kernel order (A B … then B A …) and each kernel gets its batch back
+/// to back, so all kernels of one round see the same clock and power state and no kernel is
+/// systematically measured first. An RX 580 shared with the desktop swings 30-50% between
+/// seconds, which is far more than any tiling change is worth, so an unpaired A/B means nothing.
+fn bench_prepared(
+    engine: &VulkanEngine,
+    kernels: &KernelRegistry,
+    jobs: &[BenchJob],
+    warmup_iters: usize,
+    bench_iters: usize,
+) -> Vec<f64> {
     // Time in batches: sync overhead per dispatch would otherwise dominate short shapes.
     const BATCH: usize = 10;
-    let rounds = bench_iters.div_ceil(BATCH);
-    for _ in 0..rounds {
-        let mut encoder = engine.device.create_command_encoder(&CommandEncoderDescriptor {
-            label: Some("Bench Timed Encoder"),
-        });
-        for _ in 0..BATCH {
-            kernels.dispatch_prebaked(&mut encoder, "Bench GEMM", pipeline, &bench_bg, workgroups);
+    let rounds = bench_iters.div_ceil(BATCH).max(1);
+
+    for _ in 0..warmup_iters {
+        for job in jobs {
+            let mut encoder = engine.device.create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("Bench Warmup Encoder"),
+            });
+            kernels.dispatch_prebaked(&mut encoder, "Bench GEMM", job.pipeline, &job.bind_group, job.grid);
+            engine.queue.submit(std::iter::once(encoder.finish()));
+            engine.device.poll(Maintain::Wait);
         }
-        let start = Instant::now();
-        engine.queue.submit(std::iter::once(encoder.finish()));
-        engine.device.poll(Maintain::Wait);
-        let secs = start.elapsed().as_secs_f64() / BATCH as f64;
-        total += secs * BATCH as f64;
-        best = best.min(secs);
     }
 
-    Ok(total / (rounds * BATCH) as f64)
+    let mut best = vec![f64::MAX; jobs.len()];
+    for round in 0..rounds {
+        let forward = round % 2 == 0;
+        for slot in 0..jobs.len() {
+            let idx = if forward { slot } else { jobs.len() - 1 - slot };
+            let job = &jobs[idx];
+            let mut encoder = engine.device.create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("Bench Timed Encoder"),
+            });
+            for _ in 0..BATCH {
+                kernels.dispatch_prebaked(&mut encoder, "Bench GEMM", job.pipeline, &job.bind_group, job.grid);
+            }
+            let start = Instant::now();
+            engine.queue.submit(std::iter::once(encoder.finish()));
+            engine.device.poll(Maintain::Wait);
+            let secs = start.elapsed().as_secs_f64() / BATCH as f64;
+            best[idx] = best[idx].min(secs);
+        }
+    }
+    best
+}
+
+/// `(flops, min_bytes)` of one GEMM: 2*M*K*N FLOPs and one read of each operand+result.
+fn shape_work((m, k, n): (usize, usize, usize)) -> (f64, f64) {
+    (
+        2.0 * (m as f64) * (k as f64) * (n as f64),
+        ((m * k) + (k * n) + (m * n)) as f64 * 4.0,
+    )
+}
+
+fn print_header(title: &str) {
+    println!("  {}", title.cyan().bold());
+    println!(
+        "  {:<26} {:>11} {:>11} {:>10} {:>9} {:>9}",
+        "Shape (M×K×N)", "Time", "GFLOPS", "% Peak", "Min GB/s", "Δ vs v1"
+    );
+    println!("  {}", "─".repeat(82).dimmed());
+}
+
+fn println_row(shape: (usize, usize, usize), label: &str, secs: f64, peak: f64, best_v1: Option<f64>) {
+    let (flops, bytes) = shape_work(shape);
+    let gflops = (flops / secs) / 1e9;
+    let gb_sec = (bytes / secs) / 1e9;
+    let delta = match best_v1 {
+        Some(v1) if v1 > 0.0 => format!("{:+.1}%", (v1 / secs - 1.0) * 100.0),
+        _ => "—".to_string(),
+    };
+    println!(
+        "  {:<26} {:>8.3} ms {:>9.0} GF/s {:>8.2}% {:>9.2} {:>9}",
+        label,
+        secs * 1000.0,
+        gflops,
+        (gflops / (peak * 1000.0)) * 100.0,
+        gb_sec,
+        delta
+    );
+}
+
+/// Whether `GemmVariant::select*` hands this kernel to the trainer for this shape, i.e. the
+/// row the model will actually run unless `POLARIS_GEMM` overrides it.
+fn is_auto_pick(direction: Direction, variant: GemmVariant, (_, k, n): (usize, usize, usize)) -> bool {
+    let picked = match direction {
+        Direction::Forward => GemmVariant::select(k, n),
+        Direction::BackwardA => GemmVariant::select_backward_a(k, n),
+        Direction::BackwardB => GemmVariant::select_backward_b(k, n),
+    };
+    picked == variant
+}
+
+fn print_model_legend(shapes: &[(usize, usize, usize)], reference_workload: bool) {
+    if !reference_workload {
+        return;
+    }
+    let matches = shapes
+        .iter()
+        .zip(MODEL_SHAPES.iter())
+        .all(|(a, b)| a == b);
+    if !matches {
+        return;
+    }
+    println!("  {}", "reference model: d=192, 6 layers, 6 heads, intermediate=512, batch×ctx=4096".dimmed());
+    for (shape, name) in MODEL_SHAPES.iter().zip(MODEL_SHAPE_NAMES.iter()) {
+        println!(
+            "  {} {}×{}×{}",
+            format!("{:<8}", name).dimmed(),
+            shape.0,
+            shape.1,
+            shape.2
+        );
+    }
 }
 
 pub async fn run_benchmark(
@@ -111,71 +346,86 @@ pub async fn run_benchmark(
     let dummy_telemetry = TelemetryLogger::new(0, 0, 0, None);
     dummy_telemetry.print_device_banner(&engine.info);
 
-    let variant = GemmVariant::parse(&args.variant).ok_or_else(|| {
+    let variant_set = VariantSet::parse(&args.variant).ok_or_else(|| {
         anyhow::anyhow!(
-            "unknown GEMM variant '{}': expected v1 or v3",
+            "unknown GEMM variant '{}': expected v1, v3, both, or a 'v1+v3' list",
             args.variant
         )
     })?;
 
-    let shapes: Vec<(usize, usize, usize)> = if args.shapes.is_empty() {
-        let n = args.matrix_dim;
-        vec![(n, n, n)]
+    let mut shapes: Vec<(usize, usize, usize)> = Vec::new();
+    let mut reference_workload = args.model_shapes;
+    if args.model_shapes {
+        shapes.extend_from_slice(&MODEL_SHAPES);
+    }
+    if args.shapes.is_empty() {
+        if !args.model_shapes {
+            let n = args.matrix_dim;
+            shapes.push((n, n, n));
+        }
     } else {
-        args.shapes
-            .iter()
-            .map(|s| parse_gemm_shape(s))
-            .collect::<Result<Vec<_>>>()?
+        for spec in &args.shapes {
+            if spec.trim().eq_ignore_ascii_case("model") {
+                reference_workload = true;
+            }
+            expand_shape_spec(spec, &mut shapes)?;
+        }
+    }
+
+    // A bare shape is a forward GEMM; the reference workload only makes sense as the whole
+    // set, so it reports the two backward kernels of every shape as well.
+    let directions: &[Direction] = if reference_workload {
+        &[Direction::Forward, Direction::BackwardA, Direction::BackwardB]
+    } else {
+        &[Direction::Forward]
     };
 
     println!(
         "{} Running Polaris GCN 4.0 Tiled GEMM Benchmark (kernel {}, {} warmup / {} timed iters)...",
         "⚡".yellow(),
-        variant.label(),
+        variant_set.label(),
         args.warmup_iters,
         args.bench_iters
     );
 
     let peak = engine.info.peak_fp32_tflops as f64;
+    let variants = variant_set.variants();
     println!();
-    println!(
-        "  {:<22} {:>12} {:>12} {:>10} {:>14}",
-        "Shape (M×K×N)", "Time", "GFLOPS", "% Peak", "Min GB/s"
-    );
-    println!("  {}", "─".repeat(74).dimmed());
 
-    for shape @ (m, k, n) in shapes {
-        let secs = bench_gemm_shape(
-            engine,
-            kernels,
-            variant,
-            shape,
-            args.warmup_iters,
-            args.bench_iters,
-        )?;
-        let flops = 2.0 * (m as f64) * (k as f64) * (n as f64);
-        let tflops = (flops / secs) / 1e12;
-        let gflops = tflops * 1000.0;
-        let min_bytes = ((m * k) + (k * n) + (m * n)) as f64 * 4.0;
-        let gb_sec = (min_bytes / secs) / 1e9;
-        let eff = (tflops / peak) * 100.0;
-
-        println!(
-            "  {:<22} {:>9.3} ms {:>12} {:>9.2}% {:>14.2}",
-            format!("{}×{}×{}", m, k, n),
-            secs * 1000.0,
-            if gflops >= 1000.0 {
-                format!("{:.1} GF/s", gflops)
-            } else {
-                format!("{:.0} GF/s", gflops)
-            },
-            eff,
-            gb_sec
-        );
+    for direction in directions.iter().copied() {
+        print_header(direction.title());
+        for &shape in &shapes {
+            let ops = prepare_operands(engine, shape);
+            let jobs: Vec<BenchJob> = variants
+                .iter()
+                .map(|&variant| prepare_job(engine, kernels, &ops, variant, direction, shape))
+                .collect();
+            let timings = bench_prepared(engine, kernels, &jobs, args.warmup_iters, args.bench_iters);
+            // The first timed kernel is the reference column; every further kernel gets its
+            // own indented row carrying the delta against it on the same shape.
+            for (idx, (secs, variant)) in timings.iter().zip(variants.iter()).enumerate() {
+                let mut label = if idx == 0 {
+                    format!("{}×{}×{}", shape.0, shape.1, shape.2)
+                } else {
+                    format!("  ↳ {}", variant.label())
+                };
+                if is_auto_pick(direction, *variant, shape) {
+                    label.push_str(" auto");
+                }
+                let reference = if idx == 0 { None } else { Some(timings[0]) };
+                println_row(shape, &label, *secs, peak, reference);
+            }
+        }
+        println!();
     }
 
-    println!("  {}", "─".repeat(74).dimmed());
+    println!("  {}", "─".repeat(82).dimmed());
+    print_model_legend(&shapes, reference_workload);
     println!("  % Peak is measured against {:.2} TFLOPS (RX 580 FP32).", peak);
+    println!(
+        "  {} --model-shapes (or --shape model) runs the five reference GEMMs forward, dA and dB; --variant both pairs kernels.",
+        "hint:".dimmed()
+    );
     println!();
     println!("{}", "══════════════════════════════════════════════════════════════════════════════════".cyan().bold());
     println!();

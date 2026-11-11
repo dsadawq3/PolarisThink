@@ -2,6 +2,7 @@ use super::{Trainer, SINK_EVERY_STEPS};
 use anyhow::Result;
 use colored::*;
 use std::fs;
+use std::time::{Duration, Instant};
 use wgpu::CommandEncoderDescriptor;
 
 impl<'a> Trainer<'a> {
@@ -13,55 +14,142 @@ impl<'a> Trainer<'a> {
             fs::create_dir_all(&self.args.checkpoint_dir)?;
         }
 
+        // Pacing is a wall-clock budget, not a step budget: at duty d a step that costs `t` of
+        // GPU time occupies `t / d` of wall clock, so every ETA printed below grows by 1/d.
+        if self.throttle.is_limiting() {
+            let mut line = format!(
+                "  🌡️  Pacing: duty {:.0}% (a step of GPU work becomes {:.2}x its own time in wall clock)",
+                self.throttle.duty_percent(),
+                100.0 / self.throttle.duty_percent()
+            );
+            if self.args.step_delay_ms > 0 {
+                line.push_str(&format!(", +{} ms fixed delay", self.args.step_delay_ms));
+            }
+            if self.args.cooldown_every > 0 && self.args.cooldown_ms > 0 {
+                line.push_str(&format!(
+                    ", {} ms cooldown every {} steps",
+                    self.args.cooldown_ms, self.args.cooldown_every
+                ));
+            }
+            println!("{}", line.yellow());
+        }
+
         self.micro_profile();
+
+        // --accum N means N micro-batches per optimizer step. The cross-entropy kernel atomically
+        // adds its normalised loss into loss_scalar and only forward_backward_accum(clear_grads)
+        // zeroes it, so after a group the scalar holds the SUM over the group's micro-batches.
+        let accum = self.args.accum.max(1);
+        self.telemetry.set_micro_batches(accum);
+        if accum > 1 {
+            println!(
+                "  📦 Gradient accumulation: {} micro-batches per optimizer step (effective batch {})",
+                accum,
+                accum * self.args.batch_size
+            );
+        }
+
+        let run_start = Instant::now();
+        // Steps submitted since the last device wait; the wait is the only point where a step's
+        // GPU time is known to be finished.
+        let mut steps_since_sink = 0usize;
+        // Sleep accumulated since the last telemetry row, reported as the period's paused time.
+        let mut paused_since_log = Duration::ZERO;
 
         for step in 1..=self.args.max_steps {
             let lr = self.get_lr(step);
-
-            // 1. Fetch next training batch and upload directly to model's pre-bound VRAM buffers
-            let (inputs, targets) = self.dataloader.next_batch();
-            self.engine.write_u32_buffer(&self.model.input_buf, &inputs);
-            self.engine.write_u32_buffer(&self.model.target_buf, &targets);
+            let step_start = Instant::now();
 
             let profiling = self.args.profile_step == Some(step) && self.kernels.enable_profiler(self.engine);
 
-            // 2. Build GPU command buffer for Forward, Backward and AdamW step
-            let mut encoder = self.engine.device.create_command_encoder(&CommandEncoderDescriptor {
-                label: Some("Polaris Training Step Encoder"),
-            });
+            for micro in 0..accum {
+                // Fresh batch into the model's pre-bound VRAM buffers. This write does not land in
+                // the encoder: wgpu turns it into a copy that it submits ahead of the command
+                // buffers of the *next* submit. Recording the whole group into one encoder would
+                // therefore make every micro-batch read the last batch's tokens, so each
+                // micro-batch is uploaded and submitted on its own, and the queue keeps them in
+                // order.
+                let (inputs, targets) = self.dataloader.next_batch();
+                self.engine.write_u32_buffer(&self.model.input_buf, &inputs);
+                self.engine.write_u32_buffer(&self.model.target_buf, &targets);
 
-            // Forward + Backward Pass with ZERO CPU allocations
-            self.model.forward_backward(
-                self.kernels,
-                &mut encoder,
-            );
+                let mut encoder = self.engine.device.create_command_encoder(&CommandEncoderDescriptor {
+                    label: Some("Polaris Training Step Encoder"),
+                });
 
-            // Optimizer Step directly on GPU using pre-baked AdamW bind groups
-            self.model.step_optimizer(
-                self.engine,
-                self.kernels,
-                &mut encoder,
-                lr,
-                self.args.weight_decay,
-                self.args.max_grad_norm,
-                self.muon_lr(lr),
-                step,
-            );
+                // Gradients accumulate across the group; only the first micro-batch clears them.
+                self.model.forward_backward_accum(self.kernels, &mut encoder, micro == 0);
 
-            if profiling {
-                self.kernels.resolve_profiler(&mut encoder);
+                if micro + 1 == accum {
+                    // Optimizer Step directly on GPU using pre-baked AdamW bind groups, once for
+                    // the accumulated group. `step` counts optimizer steps, which is also what
+                    // the LR schedule and the bias correction expect.
+                    self.model.step_optimizer(
+                        self.engine,
+                        self.kernels,
+                        &mut encoder,
+                        lr,
+                        self.args.weight_decay,
+                        self.args.max_grad_norm,
+                        self.muon_lr(lr),
+                        step,
+                    );
+
+                    if profiling {
+                        // The query set filled up across the group's passes, so the resolve has to
+                        // be recorded after the last of them, in the last submission.
+                        self.kernels.resolve_profiler(&mut encoder);
+                    }
+                }
+
+                // Submit pre-baked command stream to AMD Vulkan Queue
+                self.engine.queue.submit(std::iter::once(encoder.finish()));
             }
-
-            // Submit pre-baked command stream to AMD Vulkan Queue
-            self.engine.queue.submit(std::iter::once(encoder.finish()));
 
             // wgpu keeps roughly 100+ MB of submitted work alive per step until the device is
             // actually waited on, and Submit/Maintain::Poll is not enough. With sparse
             // --log-every nothing else drains it, so host commit grows until the machine dies.
-            // Waiting every few steps bounds it while the GPU stays the bottleneck.
-            if step % SINK_EVERY_STEPS == 0 {
+            // Waiting every few steps bounds it while the GPU stays the bottleneck. The last
+            // step waits too, so a run shorter than SINK_EVERY_STEPS still yields one sample.
+            let sink = step % SINK_EVERY_STEPS == 0 || step == self.args.max_steps;
+            if sink {
                 self.engine.device.poll(wgpu::Maintain::Wait);
             }
+
+            // The clock stops here, before telemetry: its readback maps a buffer and blocks on
+            // the host, which would otherwise be charged to the step and poison both the pacing
+            // average and the watchdog.
+            let elapsed = step_start.elapsed();
+
+            // Steps between two waits only measure how fast the host enqueues; only the step that
+            // closes a wait sees finished GPU work, and it covers every step submitted since the
+            // previous wait. Dividing by that window keeps one sample comparable with the next
+            // instead of reporting an SINK_EVERY_STEPS-wide spike.
+            steps_since_sink += 1;
+            if sink {
+                let per_step = elapsed.div_f64(steps_since_sink as f64);
+                steps_since_sink = 0;
+
+                let avg_before = self.throttle.ema_step_ms();
+                if let Some(ms) = self.throttle.observe_step(per_step) {
+                    // On this driver a step that suddenly costs several times the running average
+                    // is a thermal downclock or a device loss, not a slow kernel: the run either
+                    // crawls from here or dies, and both are worth a warning before the log stops.
+                    println!(
+                        "{}",
+                        format!(
+                            "  ⚠️  STEP {step}: {ms:.1} ms per step against a {avg_before:.1} ms average ({:.1}x). \
+                             Thermal downclock or device loss suspected.",
+                            ms / avg_before.max(1e-6)
+                        )
+                        .yellow()
+                    );
+                }
+            }
+
+            // The sleep that keeps the card off 100%: duty budget plus any fixed delay/cooldown.
+            let slept = self.throttle.pace(step);
+            paused_since_log += slept;
 
             if profiling {
                 self.print_profile(step);
@@ -71,12 +159,17 @@ impl<'a> Trainer<'a> {
             let should_log = step % self.args.log_every == 0 || step == 1 || step == self.args.max_steps;
             if should_log {
                 let loss_vec = self.engine.read_buffer(&self.model.loss_scalar).await?;
-                let loss = loss_vec.first().copied().unwrap_or(0.0);
+                // SUM over the group, so the reported loss is the group's mean per micro-batch.
+                let loss = loss_vec.first().copied().unwrap_or(0.0) / accum as f32;
                 let vram_mb = self.engine.allocated_vram_mb();
-                self.telemetry.log_step(step, self.args.max_steps, loss, lr, vram_mb);
+                self.telemetry
+                    .log_step(step, self.args.max_steps, loss, lr, vram_mb, paused_since_log);
+                self.last_loss = loss;
+                paused_since_log = Duration::ZERO;
             }
 
-            // 2b. Held-out evaluation on a frozen batch set
+            // 2b. Held-out evaluation on a frozen batch set. It reruns forward_backward and so
+            // overwrites loss_scalar, which is why the logging above comes first.
             if self.args.eval_every > 0
                 && !self.args.eval_data.is_empty()
                 && (step % self.args.eval_every == 0 || step == self.args.max_steps)
@@ -101,6 +194,25 @@ impl<'a> Trainer<'a> {
             }
         }
 
+        let wall = run_start.elapsed();
+        let paused = self.throttle.paused();
+        let busy = wall.saturating_sub(paused);
+        let achieved = if wall.is_zero() {
+            0.0
+        } else {
+            busy.as_secs_f64() / wall.as_secs_f64() * 100.0
+        };
+
+        println!();
+        println!(
+            "  🌡️  Pacing summary: {:.1} min asleep of {:.1} min wall, {:.1}% duty achieved ({:.0}% requested), slow steps {}/{}",
+            paused.as_secs_f64() / 60.0,
+            wall.as_secs_f64() / 60.0,
+            achieved,
+            self.throttle.duty_percent(),
+            self.throttle.slow_steps(),
+            self.args.max_steps
+        );
         println!();
         println!("{}", "✨ Training Loop Successfully Completed!".green().bold());
         Ok(())

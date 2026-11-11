@@ -17,4 +17,6 @@ pub use config::ModelConfig;
 pub use model::{OptimConfig, PolarisTransformer};
 pub use param::Parameter;
 pub(crate) use uniforms::{make_bind_group, make_uniform_buf};
-pub use uniforms::{AddTensorsUniforms, AttnUniforms, GemmUniforms};
+pub use uniforms::{AddTensorsUniforms, GemmUniforms};
+#[cfg(test)]
+pub use uniforms::AttnUniforms;

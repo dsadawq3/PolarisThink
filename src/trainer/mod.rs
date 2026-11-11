@@ -64,6 +64,9 @@ pub struct Trainer<'a> {
     tokenizer: Tokenizer,
     /// Duty-cycle pacing and step-time watchdog
     throttle: crate::runtime::Throttle,
+    /// Last training loss written to telemetry. The loss scalar on the device is overwritten
+    /// by held-out evaluation and by the critic probe, so the checkpoint sidecar reads this.
+    last_loss: f32,
 }
 
 impl<'a> Trainer<'a> {
@@ -105,6 +108,7 @@ impl<'a> Trainer<'a> {
             critic,
             tokenizer,
             throttle,
+            last_loss: 0.0,
         }
     }
 }

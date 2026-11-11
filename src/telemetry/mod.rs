@@ -18,6 +18,11 @@ pub struct StepMetrics {
     pub vram_mb: f64,
     pub step_duration_ms: f64,
     pub elapsed_seconds: f64,
+    /// Wall-clock totals for the logged period, so `paused_ms + busy_ms` is exactly the window
+    /// `tokens_per_second` and `tflops` were measured over. Pausing is decided by --gpu-duty
+    /// pacing, not by the GPU, and the difference is what tells a throttled run from a slow one.
+    pub paused_ms: f64,
+    pub busy_ms: f64,
 }
 
 pub struct TelemetryLogger {
@@ -29,6 +34,9 @@ pub struct TelemetryLogger {
     param_count: usize,
     batch_size: usize,
     seq_len: usize,
+    /// Micro-batches one optimizer step consumes, so a row's token and FLOP counts cover the
+    /// whole accumulated group instead of a single micro-batch
+    micro_batches: usize,
 }
 
 impl TelemetryLogger {
@@ -48,7 +56,14 @@ impl TelemetryLogger {
             param_count,
             batch_size,
             seq_len,
+            micro_batches: 1,
         }
+    }
+
+    /// Tells the logger how many micro-batches one optimizer step consumes. One row then stands
+    /// for the whole accumulated group, which is what its token rate and TFLOPs describe.
+    pub fn set_micro_batches(&mut self, micro_batches: usize) {
+        self.micro_batches = micro_batches.max(1);
     }
 
     pub fn print_device_banner(&self, info: &PolarisDeviceInfo) {
@@ -93,10 +108,16 @@ impl TelemetryLogger {
         loss: f32,
         lr: f32,
         vram_mb: f64,
+        paused: Duration,
     ) -> StepMetrics {
         let now = Instant::now();
         let period_duration = now.duration_since(self.last_step_time);
         self.last_step_time = now;
+
+        // A pause can only have happened inside the period; clamping keeps a caller that hands
+        // over a longer span than the period from underflowing the subtraction below.
+        let period_paused = paused.min(period_duration);
+        let period_busy = period_duration - period_paused;
 
         let steps_in_period = (step - self.last_logged_step).max(1);
         self.last_logged_step = step;
@@ -110,7 +131,8 @@ impl TelemetryLogger {
         });
 
         let period_secs = period_duration.as_secs_f64().max(1e-6);
-        let tokens_in_period = (steps_in_period * self.batch_size * self.seq_len) as f64;
+        let tokens_in_period =
+            (steps_in_period * self.micro_batches * self.batch_size * self.seq_len) as f64;
         let tokens_per_sec = tokens_in_period / period_secs;
 
         // Standard Transformer FP32 compute estimate:
@@ -140,6 +162,8 @@ impl TelemetryLogger {
             vram_mb,
             step_duration_ms: step_duration.as_secs_f64() * 1000.0,
             elapsed_seconds: elapsed.as_secs_f64(),
+            paused_ms: period_paused.as_secs_f64() * 1000.0,
+            busy_ms: period_busy.as_secs_f64() * 1000.0,
         };
 
         // Live Console Print with ANSI-safe width padding

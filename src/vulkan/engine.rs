@@ -34,7 +34,15 @@ pub struct VulkanEngine {
     pub queue: Arc<Queue>,
     pub info: PolarisDeviceInfo,
     pub total_vram_allocated: Arc<AtomicU64>,
+    /// Free list of host-visible staging buffers for `read_buffer`, keyed by capacity, so the
+    /// per-log, per-eval-batch and per-parameter checkpoint readbacks reuse one allocation
+    /// instead of handing the Vulkan allocator thousands of large alloc/free pairs per run.
+    readback_pool: std::sync::Mutex<Vec<(u64, Buffer)>>,
 }
+
+/// Readbacks are strictly sequential (one map at a time), so a handful of spare buffers covers
+/// every request shape in a run; more than this only pins host memory.
+const READBACK_POOL_MAX: usize = 4;
 
 #[derive(Clone)]
 pub struct GpuBuffer {
@@ -141,6 +149,7 @@ impl VulkanEngine {
             queue: Arc::new(queue),
             info: device_info,
             total_vram_allocated: Arc::new(AtomicU64::new(0)),
+            readback_pool: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -213,15 +222,51 @@ impl VulkanEngine {
         }
     }
 
+    /// Takes the smallest pooled staging buffer that still covers `size`, or allocates one.
+    /// Best fit rather than first fit: a checkpoint reads back every parameter, and reusing the
+    /// big buffer left over from `lm_head` for a norm gain would make itself permanent.
+    fn take_staging(&self, size: u64) -> Buffer {
+        let mut pool = self
+            .readback_pool
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let mut best: Option<usize> = None;
+        for (i, (capacity, _)) in pool.iter().enumerate() {
+            if *capacity >= size && best.map_or(true, |b| *capacity < pool[b].0) {
+                best = Some(i);
+            }
+        }
+
+        if let Some(i) = best {
+            return pool.swap_remove(i).1;
+        }
+        drop(pool);
+
+        self.device.create_buffer(&BufferDescriptor {
+            label: Some("Staging Readback Buffer"),
+            size,
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// Returns an unmapped staging buffer to the free list, or drops it when the pool is full.
+    fn recycle_staging(&self, capacity: u64, buffer: Buffer) {
+        let mut pool = self
+            .readback_pool
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if pool.len() < READBACK_POOL_MAX {
+            pool.push((capacity, buffer));
+        }
+    }
+
     /// Asynchronously read back float data from GPU buffer to host CPU memory
     pub async fn read_buffer(&self, src: &GpuBuffer) -> Result<Vec<f32>> {
         let readback_size = src.size_bytes.max(64);
-        let staging_buffer = self.device.create_buffer(&BufferDescriptor {
-            label: Some("Staging Readback Buffer"),
-            size: readback_size,
-            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let staging_buffer = self.take_staging(readback_size);
+        let capacity = staging_buffer.size();
 
         let mut encoder = self.device.create_command_encoder(&CommandEncoderDescriptor {
             label: Some("Readback Encoder"),
@@ -244,6 +289,7 @@ impl VulkanEngine {
         let result = float_slice.to_vec();
         drop(mapped_range);
         staging_buffer.unmap();
+        self.recycle_staging(capacity, staging_buffer);
 
         Ok(result)
     }

@@ -1,5 +1,8 @@
 use crate::text::book::BookLexicon;
-use rand::Rng;
+
+// Both samplers draw from the crate-wide xorshift stream (`crate::rng`) rather than a fresh
+// system RNG per call: `generate --seed N` then reproduces the same text on any machine, and
+// moving a sampler to another thread cannot change the output.
 
 pub fn sample_token_bpe(
     raw_logits: &[f32],
@@ -97,8 +100,7 @@ pub fn sample_token_bpe(
         return best_idx as u32;
     }
 
-    let mut rng = rand::thread_rng();
-    let r: f32 = rng.gen_range(0.0..sum_filtered);
+    let r: f32 = crate::rng::next_f32() * sum_filtered;
     let mut acc = 0.0;
     for (i, &p) in filtered_probs.iter().enumerate() {
         acc += p;
@@ -365,8 +367,7 @@ pub fn sample_token_semantic(
     }
 
     // Sample from filtered distribution
-    let mut rng = rand::thread_rng();
-    let r: f32 = rng.gen_range(0.0..sum_filtered);
+    let r: f32 = crate::rng::next_f32() * sum_filtered;
     let mut acc = 0.0;
     for (i, &p) in filtered_probs.iter().enumerate() {
         acc += p;

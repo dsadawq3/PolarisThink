@@ -3,8 +3,9 @@ use anyhow::Result;
 use wgpu::CommandEncoderDescriptor;
 
 impl<'a> Trainer<'a> {
-    /// Mean held-out loss over the frozen eval batches. Only the forward pass matters here:
-    /// the gradients it produces are never applied and are cleared by the next train step.
+    /// Mean held-out loss over the frozen eval batches. `loss_only` runs the forward pass and
+    /// the fused cross-entropy but skips the backward: half the GPU work per batch, and the
+    /// gradient buffers stay untouched, so an evaluation can never pollute the next step.
     pub(crate) async fn eval_heldout(&mut self) -> Result<f32> {
         let mut total = 0.0f64;
         for (inputs, targets) in &self.args.eval_data {
@@ -13,7 +14,7 @@ impl<'a> Trainer<'a> {
             let mut encoder = self.engine.device.create_command_encoder(&CommandEncoderDescriptor {
                 label: Some("Held-out Eval"),
             });
-            self.model.forward_backward(self.kernels, &mut encoder);
+            self.model.loss_only(self.kernels, &mut encoder);
             self.engine.queue.submit(std::iter::once(encoder.finish()));
             let loss = self.engine.read_buffer(&self.model.loss_scalar).await?;
             total += loss.first().copied().unwrap_or(0.0) as f64;

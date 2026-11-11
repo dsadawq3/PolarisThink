@@ -204,21 +204,21 @@ pub struct GenerateArgs {
     #[arg(long, default_value_t = 0.8)]
     pub temperature: f32,
 
-    /// Hidden dimension
-    #[arg(long, default_value_t = 256)]
-    pub hidden_dim: usize,
+    /// Hidden dimension (defaults to the value in the checkpoint sidecar, else 256)
+    #[arg(long)]
+    pub hidden_dim: Option<usize>,
 
-    /// Intermediate feed-forward dimension (SwiGLU)
-    #[arg(long, default_value_t = 512)]
-    pub intermediate_dim: usize,
+    /// Intermediate feed-forward dimension (SwiGLU; sidecar, else 512)
+    #[arg(long)]
+    pub intermediate_dim: Option<usize>,
 
-    /// Number of Transformer blocks
-    #[arg(long, default_value_t = 4)]
-    pub num_layers: usize,
+    /// Number of Transformer blocks (sidecar, else 4)
+    #[arg(long)]
+    pub num_layers: Option<usize>,
 
-    /// Number of attention heads
-    #[arg(long, default_value_t = 4)]
-    pub num_heads: usize,
+    /// Number of attention heads (sidecar, else 4)
+    #[arg(long)]
+    pub num_heads: Option<usize>,
 
     /// Repetition penalty factor (1.0 = none, 1.2 - 1.5 = recommended)
     #[arg(long, default_value_t = 1.35)]
@@ -232,9 +232,9 @@ pub struct GenerateArgs {
     #[arg(long)]
     pub bpe_assets: Option<PathBuf>,
 
-    /// Context sequence length
-    #[arg(long, default_value_t = 256)]
-    pub seq_len: usize,
+    /// Context sequence length (sidecar, else 256)
+    #[arg(long)]
+    pub seq_len: Option<usize>,
 
     /// Top-K sampling threshold (0 = disabled)
     #[arg(long, default_value_t = 40)]
@@ -282,4 +282,8 @@ pub struct BenchArgs {
     /// GEMM kernel variant to time (v1 = 64x64 scalar tile, v3 = 128x64 float4 tile)
     #[arg(long, default_value = "v1")]
     pub variant: String,
+
+    /// Benchmark the five GEMM shapes of the reference model (QKV, out, gate+up, down, LM head)
+    #[arg(long)]
+    pub model_shapes: bool,
 }
