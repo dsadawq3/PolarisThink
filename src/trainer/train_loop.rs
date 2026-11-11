@@ -205,7 +205,7 @@ impl<'a> Trainer<'a> {
 
         println!();
         println!(
-            "  🌡️  Pacing summary: {:.1} min asleep of {:.1} min wall, {:.1}% duty achieved ({:.0}% requested), slow steps {}/{}",
+            "  🌡️  Pacing summary: {:.1} min asleep of {:.1} min wall, {:.1}% of wall not deliberately slept ({:.0}% duty requested), slow steps {}/{}",
             paused.as_secs_f64() / 60.0,
             wall.as_secs_f64() / 60.0,
             achieved,
