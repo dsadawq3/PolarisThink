@@ -43,8 +43,8 @@ use std::path::{Path, PathBuf};
 
 pub const FORMAT_VERSION: u32 = 2;
 
-const MOMENTS_MAGIC: &[u8; 8] = b"PLRSOPT1";
-const MOMENTS_HEADER_BYTES: usize = 16;
+pub const MOMENTS_MAGIC: &[u8; 8] = b"PLRSOPT1";
+pub const MOMENTS_HEADER_BYTES: usize = 16;
 
 /// `polaris_model_step_<step>.bin` inside a checkpoint directory.
 pub fn weights_path(dir: &Path, step: usize) -> PathBuf {
@@ -249,6 +249,150 @@ impl ModelShape {
         }
         out
     }
+}
+
+/// One slot of the weights stream, named the way the save walk names it, with the number of
+/// f32 values it occupies.
+#[derive(Debug, Clone)]
+pub struct TensorSlot {
+    pub name: String,
+    pub elements: usize,
+}
+
+/// The four numbers that decide how the weights and the optimizer-state streams are sliced.
+///
+/// `weights()` is the frozen order — `embed`, per layer `attn_norm, w_qkv, w_o, mlp_norm,
+/// w_gate_up, w_down`, then `final_norm`, `lm_head`, the depth-mixing `alpha` padded to whole
+/// `vec4` — and everything else here is derived from it, so a reader never spells the walk out
+/// a second time and cannot drift from the writer.
+#[derive(Debug, Clone)]
+pub struct WeightLayout {
+    pub vocab_size: usize,
+    pub hidden_dim: usize,
+    pub intermediate_dim: usize,
+    pub num_layers: usize,
+}
+
+impl WeightLayout {
+    pub fn of(shape: &ModelShape) -> Self {
+        Self {
+            vocab_size: shape.vocab_size,
+            hidden_dim: shape.hidden_dim,
+            intermediate_dim: shape.intermediate_dim,
+            num_layers: shape.num_layers,
+        }
+    }
+
+    /// The depth-mixing table is `num_layers * num_layers` scalars in a flat buffer the
+    /// kernels index as `vec4`, so the writer rounds it up.
+    pub fn alpha_elements(&self) -> usize {
+        (self.num_layers * self.num_layers).div_ceil(4) * 4
+    }
+
+    /// f32 values in the whole weights file: the sum of `weights()`.
+    pub fn total_elements(&self) -> usize {
+        self.weights().iter().map(|slot| slot.elements).sum()
+    }
+
+    /// The model's parameter count: everything except the depth-mixing scalars, which the
+    /// kernels divide by rather than multiply, and which the manifest reports separately.
+    pub fn parameters(&self) -> usize {
+        self.total_elements().saturating_sub(self.alpha_elements())
+    }
+
+    /// Every tensor in the weights file, in save order.
+    pub fn weights(&self) -> Vec<TensorSlot> {
+        let (d, i, v) = (self.hidden_dim, self.intermediate_dim, self.vocab_size);
+        let slot = |name: String, elements: usize| TensorSlot { name, elements };
+        let mut out = Vec::with_capacity(7 * self.num_layers + 3);
+        out.push(slot("embed".into(), v * d));
+        for l in 0..self.num_layers {
+            out.push(slot(format!("l{l}.attn_norm"), d));
+            out.push(slot(format!("l{l}.w_qkv"), d * 3 * d));
+            out.push(slot(format!("l{l}.w_o"), d * d));
+            out.push(slot(format!("l{l}.mlp_norm"), d));
+            out.push(slot(format!("l{l}.w_gate_up"), d * 2 * i));
+            out.push(slot(format!("l{l}.w_down"), i * d));
+        }
+        out.push(slot("final_norm".into(), d));
+        out.push(slot("lm_head".into(), d * v));
+        out.push(slot("alpha".into(), self.alpha_elements()));
+        out
+    }
+
+    /// The four hidden matrices per layer whose momentum section B carries, in the order
+    /// their weights appear in `weights()`.
+    pub fn muon(&self) -> Vec<TensorSlot> {
+        let (d, i) = (self.hidden_dim, self.intermediate_dim);
+        let slot = |name: String, elements: usize| TensorSlot { name, elements };
+        let mut out = Vec::with_capacity(4 * self.num_layers);
+        for l in 0..self.num_layers {
+            out.push(slot(format!("l{l}.w_qkv"), d * 3 * d));
+            out.push(slot(format!("l{l}.w_o"), d * d));
+            out.push(slot(format!("l{l}.w_gate_up"), d * 2 * i));
+            out.push(slot(format!("l{l}.w_down"), i * d));
+        }
+        out
+    }
+
+    /// Bytes of a complete optimizer-state file: header, then `m` and `v` per weight tensor,
+    /// then one momentum per Muon matrix. Section B is sized whether or not the run used
+    /// Muon, so this is the only length a valid file can have.
+    pub fn moments_len(&self) -> usize {
+        let weights: usize = self.weights().iter().map(|slot| slot.elements).sum();
+        let muon: usize = self.muon().iter().map(|slot| slot.elements).sum();
+        MOMENTS_HEADER_BYTES + 4 * (2 * weights + muon)
+    }
+
+    /// `(rows, cols)` of a slot for a reader's table; a vector is one column wide. Matched on
+    /// the name suffix so the layer prefix does not have to be stripped by the caller.
+    pub fn dims(&self, name: &str) -> Option<(usize, usize)> {
+        let (d, i, v) = (self.hidden_dim, self.intermediate_dim, self.vocab_size);
+        let suffix = name.rsplit('.').next().unwrap_or(name);
+        match suffix {
+            "embed" => Some((v, d)),
+            "attn_norm" | "mlp_norm" | "final_norm" => Some((d, 1)),
+            "w_qkv" => Some((d, 3 * d)),
+            "w_o" => Some((d, d)),
+            "w_gate_up" => Some((d, 2 * i)),
+            "w_down" => Some((i, d)),
+            "lm_head" => Some((d, v)),
+            "alpha" => Some((self.alpha_elements(), 1)),
+            _ => None,
+        }
+    }
+}
+
+/// `vocab_size` from a weights-file length and the other three dimensions.
+///
+/// The file has no header, so a checkpoint without a manifest leaves the vocabulary as the one
+/// unknown in a linear equation: everything else in `weights()` is fixed by `hidden`,
+/// `intermediate` and `layers`. `None` means the length does not divide evenly, which is a
+/// different architecture or a file cut short, and the caller should say so instead of
+/// printing a rounded guess.
+pub fn infer_vocab(
+    elements: usize,
+    hidden_dim: usize,
+    intermediate_dim: usize,
+    num_layers: usize,
+) -> Option<usize> {
+    if hidden_dim == 0 {
+        return None;
+    }
+    // Solve against the walk itself: with `vocab_size = 0` the two vocab terms vanish and the
+    // remainder is the fixed part, so this cannot disagree with what `weights()` lists.
+    let fixed = WeightLayout {
+        vocab_size: 0,
+        hidden_dim,
+        intermediate_dim,
+        num_layers,
+    }
+    .total_elements();
+    let rest = elements.checked_sub(fixed)?;
+    let per_token = 2 * hidden_dim;
+    (rest % per_token == 0)
+        .then(|| rest / per_token)
+        .filter(|vocab| *vocab > 0)
 }
 
 /// Everything about a checkpoint that is not weights and not optimizer state.

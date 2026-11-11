@@ -8,11 +8,12 @@ This file is the map. It answers three questions: what each module owns, where a
 and which invariants will bite if ignored.
 
 ```
-main.rs            clap parse, device + kernel registry, dispatch to cmd::*
-  cli/mod.rs       every flag and its default
-  cmd/             one function per subcommand: train, generate, bench
-    train.rs       data + tokenizer + eval batches + model build -> Trainer
-  trainer/         the loop around the model (schedule, eval, checkpoints, pacing)
+main.rs            clap parse, lazy device + kernel registry per command, dispatch to cmd::*
+  cli/mod.rs       every flag (all optional where a config file may supply it)
+  config/          typed specs, polaris.toml file and the CLI > file > default resolver
+  cmd/             one function per subcommand: train, generate, bench, inspect, tokenize, dataset
+    train.rs       resolve config, data + tokenizer + eval batches + model build -> Trainer
+  trainer/         the loop around the model (schedule, eval, checkpoints, resume, pacing)
   nn/              the model: buffers, bind groups, dispatch graph, backward, optimizers
   kernels/         WGSL sources + the pipeline registry
   data/            tokenizers and the batch sampler
@@ -27,9 +28,27 @@ main.rs            clap parse, device + kernel registry, dispatch to cmd::*
 
 ### `cli/mod.rs`
 
-The clap structs: `TrainArgs`, `GenerateArgs`, `BenchArgs`, and the `Commands` enum. Defaults
-live here and are the contract the README documents. A new training knob is added here first,
-then threaded through `cmd/train.rs` into `TrainingArgs`.
+The clap structs: `TrainArgs`, `GenerateArgs`, `BenchArgs`, `InspectArgs`, `TokenizeArgs`,
+`DatasetArgs` and the `Commands` enum. Every `TrainArgs` field that a config file may supply is
+`Option<T>`: the value is resolved in `config/resolve.rs`, not by clap, so the same knob can come
+from a flag, a `polaris.toml` file or the built-in default. A new training knob is added here
+first, then to the matching `config` spec, then threaded through `cmd/train.rs` into
+`TrainingArgs`.
+
+### `config/`
+
+`polaris.toml`, typed end to end. Each section is a struct with `validate()` and a comment that
+names the flag to change when it fails.
+
+| File | Owns |
+|---|---|
+| `file.rs` | `FileConfig` (all-optional sections, `deny_unknown_fields`), loading with line/column errors, and the TOML writer used by `--print-config` / `--emit-config` |
+| `resolve.rs` | `resolve(&TrainArgs, &FileConfig) -> ResolvedTrain`, precedence **flag > file > default** |
+| `model.rs`, `optim.rs`, `data.rs`, `run.rs`, `runtime.rs` | one typed spec per section, with the constraints the kernels impose |
+
+`train --print-config` prints the resolved config and exits before the GPU is opened;
+`--emit-config <path>` writes it and exits too. The output round-trips: feeding it back with
+`--config` reproduces itself byte for byte.
 
 ### `cmd/`
 
@@ -42,6 +61,13 @@ then threaded through `cmd/train.rs` into `TrainingArgs`.
 - `cmd/bench.rs` — times GEMM shapes (`--shape MxKxN`, or `--shape model` for the five
   shapes one training step issues) across kernel variants, plus the square float benchmark.
   No training state.
+- `cmd/inspect.rs` — a checkpoint rendered from the files themselves: the tensor map, weight
+  statistics, optimizer-state health, and `--diff` against another checkpoint. Runs without a GPU.
+- `cmd/tokenize.rs` — text to a pre-tokenized `.bin`, with the same tokenizer the trainer uses.
+- `cmd/dataset.rs` — what a `.bin` corpus contains and whether the vocabulary can index it.
+
+The last three never open a device: `main.rs` builds the engine inside each command arm that
+needs one.
 
 ### `kernels/`
 
@@ -104,7 +130,10 @@ Owns everything about running, not computing.
 | `profile.rs` | the step-0 hardware micro-profile and the per-kernel profile print |
 | `probe.rs` | online rollout with the critic and the corrective penalty step |
 | `critic.rs` | lexicon and prefix sets behind the critic |
-| `checkpoint.rs` | writes the checkpoint in the frozen byte order |
+| `checkpoint.rs` | writes the v2 checkpoint: weights, optimizer state, manifest, each atomic |
+| `checkpoint_format.rs` | the format itself: file naming, manifest struct, `PLRSOPT1` moments reader/writer, `WeightLayout` |
+| `resume.rs` | resolving `--resume` (file or newest in a directory) and restoring weights + moments |
+| `interrupt` (in `mod.rs` / `runtime.rs`) | the Ctrl-C flag, checked once per step, saving `_interrupted` |
 
 ### Rest
 
@@ -116,7 +145,7 @@ Owns everything about running, not computing.
 - `vulkan/` — `VulkanEngine`: instance, adapter, device, queue, buffer allocation with VRAM
   accounting, upload, blocking readback, and `PolarisDeviceInfo`.
 - `runtime.rs` — `Throttle` (duty cycle, fixed delay, periodic cooldown, slow-step watchdog),
-  `check_vram_budget`, `apply_gemm_override`.
+  `check_vram_budget`, `apply_gemm_override`, `install_interrupt_handler`.
 - `rng.rs` — xorshift64* in a thread-local cell, seeded once per process. Weight init and batch
   sampling share it, which is what makes two runs with the same `--seed` paired.
 
@@ -139,6 +168,21 @@ Owns everything about running, not computing.
 7. `queue.submit`, `device.poll(Wait)` every `SINK_EVERY_STEPS` (8) steps to bound host commit,
    telemetry readback only on logged steps, held-out eval every `--eval-every`, and
    `throttle.pace(step)` at the end when pacing is on.
+
+## Checkpoints
+
+Three files per save, all written to `<name>.tmp` and renamed into place, manifest last:
+
+| File | Content |
+|---|---|
+| `polaris_model_step_<N>.bin` | weights, raw f32 LE, frozen order: embed, per layer the six tensors, final_norm, lm_head, alpha |
+| `polaris_model_step_<N>.opt.bin` | `PLRSOPT1` header, then AdamW `m`/`v` per weight tensor, then Muon momentum per matrix |
+| `polaris_model_step_<N>.json` | manifest: format 2, step, tokens seen, loss, model shape |
+
+`--resume <file-or-dir>` restores the weights, the AdamW moments and the Muon momentum and
+continues from `step + 1`; the global step still drives the LR schedule and the AdamW bias
+correction. Ctrl-C saves `..._interrupted.{bin,opt.bin,json}` and exits cleanly. `inspect`
+explains any of these files without loading a model.
 
 ## Where to add something
 

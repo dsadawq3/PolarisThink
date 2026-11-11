@@ -378,6 +378,24 @@ pub struct InspectArgs {
     /// Print the sidecar merged with the file facts as JSON instead of the table
     #[arg(long)]
     pub json: bool,
+
+    /// Compare against another checkpoint: max/mean absolute difference, cosine similarity and
+    /// the number of differing values per tensor
+    #[arg(long, value_name = "PATH")]
+    pub diff: Option<PathBuf>,
+
+    /// Read the manifest and the file headers only, without touching the tensor stream
+    #[arg(long)]
+    pub fast: bool,
+
+    /// Take the model shape from this polaris.toml when the checkpoint has no manifest; the
+    /// vocab size is then inferred from the weights-file length
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+
+    /// Rows per diff table, biggest movers first; 0 prints every row
+    #[arg(long, value_name = "N", default_value_t = 20)]
+    pub top: usize,
 }
 
 #[derive(Parser, Debug)]

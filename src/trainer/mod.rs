@@ -1,6 +1,11 @@
 pub mod critic;
 
 pub use critic::LexicalCritic;
+// `inspect` reads a checkpoint without a trainer, but the save order must stay in one file:
+// the layout helpers live here and are re-exported instead of duplicated in the command.
+pub use checkpoint_format::{
+    infer_vocab, TensorSlot, WeightLayout, MOMENTS_HEADER_BYTES, MOMENTS_MAGIC,
+};
 
 /// How many training steps may be submitted before the host blocks on the GPU. Each
 /// submitted step pins over a hundred MB of host memory in wgpu until the device is
