@@ -300,7 +300,161 @@ Within 0.5% on every shape, i.e. no effect. The kernel is not shared-memory boun
 interleaved variant was deleted rather than left selectable: it is neither faster nor a
 different trade-off, only a maintenance cost. `POLARIS_GEMM=v4` does not parse any more.
 
-## 7. Not changed, and why
+## 7. The step budget: what the 79 ms is made of (measured)
+
+`--profile-step` sums the GPU's own timestamp pairs; it does not say what a step costs the
+operator. `src/trainer/budget.rs` now measures both in the same run and prints a second block
+under the pass table: the wall clock of one step split into batch load, host encode, submit,
+device wait, readback, pacing sleep and the rest, plus the per-step wall clock of every step in
+the window. The pass table also prints every label now instead of the top 25, and closes with the
+pass count by stage (forward / backward / optimizer).
+
+The window is the sink interval that contains the profile step, i.e. the span one
+`Maintain::Wait` is measured over (`SINK_EVERY_STEPS = 8`); any other window would charge several
+steps' GPU work to the wall clock of whichever step the wait landed on.
+
+Same command as section 1, same reference flags. Step 40, pass sum 79.23 ms, window steps 33-40,
+wall clock 80.70 ms per step:
+
+| phase | ms/step | share | total, 8 steps |
+|---|---:|---:|---:|
+| batch load + upload | 0.16 | 0.2% | 1.3 ms |
+| host encode, forward + backward | 3.51 | 4.3% | 28.1 ms |
+| host encode, optimizer | 0.24 | 0.3% | 1.9 ms |
+| submit | 0.35 | 0.4% | 2.8 ms |
+| device wait at the sink | 47.13 | 58.4% | 377.0 ms |
+| readback + the drain it forces | 28.99 | 35.9% | 231.9 ms |
+| readback of the profile table | 0.09 | 0.1% | 0.7 ms |
+| pacing sleep (`--gpu-duty 100`) | 0.00 | 0.0% | 0.0 ms |
+| unaccounted (host, no queue) | 0.23 | 0.3% | — |
+| **wall clock** | **80.70** | 100.0% | 645.7 ms |
+| gpu pass times (step 40) | 79.23 | 98.2% | — |
+| wall − gpu pass times | 1.47 | 1.8% | 6.8 µs per pass |
+
+Per-step wall clock, ms: `33:3.4 34:3.3 35:235.4 36:4.1 37:4.1 38:4.5 39:4.7 40:386.2`.
+
+Read it like this. Six of the eight steps cost 3-5 ms of host time and return immediately from
+`submit`: the queue absorbs the work. The GPU's time shows up in exactly two places, the log
+readback at step 35 (235.4 ms) and the sink at step 40 (386.2 ms), and 98.2% of the window's wall
+clock is inside a timestamped pass. **The step is the kernels.** There is no hidden host stall and
+no idle GPU to recover: the pass table *is* the budget.
+
+The two drains are not a loss while the GPU is the limiter — they only stop the host from running
+further ahead. They do mean the queue is never deeper than five steps, and they are why
+`--log-every` is a scheduling parameter: a readback calls `Device::poll(Maintain::Wait)`, so every
+`--log-every` step (default 5) is a full pipeline drain.
+
+The host's own cost is 3.75 ms of encode for 215 passes (17.4 µs each) plus 0.35 ms of submit and
+0.16 ms of load time — 5.3% of the step, entirely hidden behind the GPU today. It is the floor
+under any further kernel work: at 215 passes nothing can make a step cheaper than ~4 ms without
+also cutting the pass count. The same phase measured 13.41 ms/step in the first run of this
+instrumentation and 3.51 ms in the second (62 µs against 16 µs per pass) with the same binary and
+the same pass sum; host timing on this machine moves with whatever else runs on the CPU, so treat
+the encode column as a range and the GPU columns as the measurement.
+
+### The 215 passes of one optimizer step
+
+Counted from `src/nn/forward.rs`, `optim.rs` and confirmed by the profiler's own sum:
+
+| stage | passes | how |
+|---|---:|---|
+| forward | 81 | embedding, 13 per layer (`depth mix`, 2 RMSNorm, QKV, RoPE, QK-Norm, attention, out, residual, gate-up, SwiGLU, down, residual), final norm, LM head |
+| backward | 132 | cross-entropy, 21 per layer (5 GEMM, 3 attention backward, 2 norm backward + 3 dGamma sums, 4 residual/SwiGLU, RoPE, QK-Norm, depth mix), final norm + dGamma, embedding |
+| optimizer | 2 | global grad norm (40 dispatches in one pass), AdamW (40 dispatches in one pass) |
+| **total** | **215** | 43 distinct labels |
+
+Pass boundaries cost at most 1.47 ms of the step (6.8 µs each), and part of that is the 61
+`clear_buffer` commands (73.6 MB of fills, ~0.35 ms at the 208 GB/s a residual add reaches) that
+the profiler cannot see because they are not passes. Merging passes is therefore worth ~1 ms at
+most on the GPU; it is worth 17 µs of host time each.
+
+### Ranked: where the 79.23 ms is
+
+`measured`, step 40. Rate = the arithmetic the kernel exists to do, divided by its own time:
+GFLOPS for the GEMM and attention families, GB/s of DRAM traffic for the elementwise ones.
+
+| # | pass | ms | share | per dispatch | work / rate | padded? | one-line fix (ceiling) |
+|---:|---|---:|---:|---:|---|---|---|
+| 1 | Attention Backward dQ | 7.01 | 8.8% | 1.17 | 3.64 GFLOP, 519 GFLOPS (8.4%) | no, `HD4 = 8` is exact | two query rows per workgroup for a second resident wave (+unknown) |
+| 2 | Attention Backward dK | 6.79 | 8.6% | 1.13 | 3.64 GFLOP, 536 GFLOPS (8.7%) | no | same shape of change as dQ |
+| 3 | Gate-Up Forward | 5.81 | 7.3% | 0.97 | 1.61 GFLOP, 1664 GFLOPS (27%) | no, 512 workgroups | tile, not shape: every forward shape lands at 1373-1859 GFLOPS |
+| 4 | Gate-Up Backward dA | 5.13 | 6.5% | 0.86 | 1.61 GFLOP, 1884 GFLOPS (31%) | no | as above |
+| 5 | Gate-Up Backward dB | 4.81 | 6.1% | 0.80 | 1.61 GFLOP, 2009 GFLOPS (33%) | no, 48 workgroups | A is re-read once per 64-column block, 16x: a 128-wide column tile halves it (~0.15 ms/layer) |
+| 6 | Down Backward dB | 3.42 | 4.3% | 0.57 | 0.805 GFLOP, 1412 GFLOPS (23%) | no, 24 workgroups | split the 4096-long reduction over 4 groups (~0.6 ms) |
+| 7 | QKV Backward dB | 3.40 | 4.3% | 0.57 | 0.906 GFLOP, 1598 GFLOPS (26%) | no, 27 workgroups | same split (~0.6 ms) |
+| 8 | Attn Out Backward dB | 3.36 | 4.2% | 0.56 | 0.302 GFLOP, **539 GFLOPS (8.7%)** | no, **9 workgroups** | same split, worst case of the three (~1.2 ms) |
+| 9 | Down Backward dA | 3.36 | 4.2% | 0.56 | 0.805 GFLOP, 1437 GFLOPS (23%) | no | shorter tile in the reduction, same class |
+| 10 | Attention Backward dV | 3.25 | 4.1% | 0.54 | 1.21 GFLOP, 372 GFLOPS (6.0%) | no | one accumulator row per key: lowest rate in the step, needs the same treatment |
+| 11 | QKV Projection Forward | 3.21 | 4.1% | 0.54 | 0.906 GFLOP, 1693 GFLOPS (27%) | no | tile |
+| 12 | Down Forward | 2.60 | 3.3% | 0.43 | 0.805 GFLOP, 1859 GFLOPS (30%) | no | tile |
+| 13 | QKV Backward dA | 2.52 | 3.2% | 0.42 | 0.906 GFLOP, 2157 GFLOPS (35%) | no | tile |
+| 14 | Causal Attention Forward | 2.36 | 3.0% | 0.39 | 2.42 GFLOP, 1028 GFLOPS (17%) | no | — |
+| 15 | LM Head Forward | 1.84 | 2.3% | 1.84 | 3.22 GFLOP, 1751 GFLOPS (28%) | no, 1024 workgroups | tile |
+| 16 | Depth Mix Backward | 1.75 | 2.2% | 0.29 | 132 MB of read-modify-write | 21 dispatches for one weighted sum | fuse into the RMSNorm 1 that consumes it (~0.9 ms) |
+| 17 | LM Head Backward dA | 1.57 | 2.0% | 1.57 | 3.22 GFLOP, 2052 GFLOPS (33%) | no | — |
+| 18 | CrossEntropy | 1.56 | 2.0% | 1.56 | 134 MB moved, 86 GB/s | the row is read three times | hold the 2048-wide row in registers: two reads and a write (~1.0 ms) |
+| 19 | Attn Out Backward dA | 1.37 | 1.7% | 0.23 | 0.302 GFLOP, 1325 GFLOPS (21%) | no | tile |
+| 20 | SwiGLU Backward | 1.35 | 1.7% | 0.23 | 42 MB, 31 GB/s | no | sigmoid is the cost, not the traffic |
+| 21 | Attn Out Forward | 1.32 | 1.7% | 0.22 | 0.302 GFLOP, 1373 GFLOPS (22%) | no | tile |
+| 22 | QK-Norm Backward | 1.29 | 1.6% | 0.21 | 24.6k workgroups, 64 lanes for a 32-wide head | **half the lanes idle, 6-step reduction for 5 needed** | two heads per workgroup (~0.6 ms) |
+| 23 | QK-Norm Forward | 1.28 | 1.6% | 0.21 | as above | **as above** | as above (~0.6 ms) |
+| 24 | LM Head Backward dB | 1.09 | 1.4% | 1.09 | 3.22 GFLOP, **2955 GFLOPS (48%)** | no, 96 workgroups | the best rate in the step: leave it alone |
+| 25 | Depth Mix Forward | 1.01 | 1.3% | 0.17 | 132 MB, 131 GB/s | 21 dispatches | fuse with the mix that builds it (~0.6 ms) |
+| 26 | RMSNorm 1/2 Backward | 1.82 | 2.3% | 0.14 | `dim = 192` in a 16-wide `dg` | **13 of 16 loop steps dead** | template on `dim / 64` (~0.5 ms) |
+| 27 | SwiGLU Forward | 0.74 | 0.9% | 0.12 | 25 MB, 34 GB/s | no | — |
+| 28 | Global Grad Norm | 0.58 | 0.7% | — | 13.6 MB, **23 GB/s** | 32-workgroup grid for 36 CUs | 4x the grid, 4x the atomics (~0.4 ms) |
+| 29 | Fused AdamW | 0.53 | 0.7% | — | 81 MB, 153 GB/s | no | at the memory limit, leave it |
+| 30 | RoPE fwd/bwd, residuals, RMSNorm fwd, embedding, column sums | 3.08 | 3.9% | ≤0.05 | bandwidth-bound, residual adds run at 208 GB/s | residual: a pass for `dst += src` | fuse into the GEMM store (~0.8 ms) |
+
+Grouped (measured): GEMM 44.81 ms (56.6%) at 1.67 TFLOPS = 27.1% of peak, attention 19.41 ms
+(24.5%) at 688 GFLOPS = 11.1%, everything else 15.01 ms (18.9%). The whole step issues
+88.3 GFLOP of useful work in 79.23 ms, i.e. 1.11 TFLOPS, 18% of the 6.17 peak — which is what the
+telemetry's `tflops` column reports as 1.05.
+
+### The suspects, confirmed or refuted with numbers
+
+- **Embedding Backward: refuted.** One float CAS per element, 786,432 of them over 4096 tokens
+  and a 2048-row table, costs **0.09 ms, 0.11%** of the step. Each of the 393k addresses takes two
+  atomics on average, and L2 absorbs both.
+- **CrossEntropy: confirmed, but the ceiling is 1 ms, not 7.** The kernel reads the 33.5 MB logits
+  matrix three times (max, sum, gradient) and writes 33.5 MB again: 134 MB in 1.56 ms is 86 GB/s
+  against the 208 GB/s a residual add reaches. `d_logits` is then read once by each LM-head
+  backward, 67 MB more, which is already counted in the LM-head rows and is not removable without
+  fusing cross-entropy into the `dB` GEMM.
+- **RMSNorm Backward: the padding is real and the cost is not.** At `dim = 192` the `dg[16]` array
+  and both 16-iteration loops keep 3 live lanes and 13 dead ones, exactly the class of waste the
+  attention specialisation removed. It is worth 1.82 ms in total (2.3%), so templating it buys
+  ~0.5 ms; it is a maintenance win, not a speed win.
+- **The LM-head pair: refuted as a target.** `dB` is the fastest kernel in the step (2955 GFLOPS,
+  47.9% of peak, 96 workgroups) and `dA` is 2052 GFLOPS. The two widest reductions are the two
+  best-scheduled passes in the model.
+- **The 64-column tile: refuted as padding.** Every `n` in the reference model is a multiple of 64
+  (192, 576, 1024, 2048) and every `m` is a multiple of 128, so no column block is ever idle; the
+  only padding in the family is v3's 128-row tile on a 192-row `dB` output, and
+  `select_backward_b` already refuses it. The measured problem is the *grid*, not the edge: the
+  same `dB` kernel runs at 539 GFLOPS with 9 workgroups, 1412 with 24, 1598 with 27, 2009 with 48
+  and 2955 with 96.
+
+### Three fixes, in the order I would do them
+
+1. **CrossEntropy holds the row in registers** (`src/kernels/loss.rs`). 2048 floats over 64 lanes
+   is 32 VGPRs; the max and the sum then come from registers instead of from DRAM. 1.56 ms ->
+   ~0.5 ms, **-1.0 ms, 1.3% of the step**, bit-identical: same values, same summation order, only
+   two loads of the row removed. Cheapest real millisecond on the list.
+2. **QK-Norm puts two heads in one 64-lane workgroup** (or templates the workgroup width on
+   `head_dim` the way attention templates on `HD4`). 2.57 ms -> ~1.4 ms, **-1.2 ms, 1.5%**. Same
+   class as the section 5 win and the same mechanism, one kernel, ~30 lines.
+3. **The three narrow `dB` products get a split reduction** (`Out`, `QKV`, `Down` Backward dB =
+   10.18 ms at 539-1598 GFLOPS, 9-27 workgroups). Four partial sums over `m = 4096`, then one
+   deterministic tree reduce: 36-108 workgroups, i.e. the grid the same kernel needs to reach
+   GateUp-dB's 2009 GFLOPS. **-3.6 ms at 2009 GFLOPS, -6.1 ms at the LM-head's 2955**, 4.5-7.7% of
+   the step. The price is a different summation order, so this is the one item on the list that
+   gives up bit-identity with existing checkpoints.
+
+Everything above is design: nothing in this section changed a kernel. The pass sum, the loss and
+the checkpoint layout at this commit are exactly those of section 5.
+
+## 8. Not changed, and why
 
 - The v3 tile itself (128x64, 8 rows per thread, k-tile 16). Alternative tilings were not
   measured, so no claim is made about them.

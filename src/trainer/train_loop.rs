@@ -280,6 +280,7 @@ impl<'a> Trainer<'a> {
             // A run that is stopping skips it: the save is next and the sleep would only delay
             // the operator.
             let slept = if interrupted { Duration::ZERO } else { self.throttle.pace(step) };
+            budget.record_slept(slept);
             paused_since_log += slept;
 
             if profiling {
@@ -443,6 +444,43 @@ impl<'a> Trainer<'a> {
                 let eval_loss = self.eval_heldout().await?;
                 self.telemetry.break_progress_line();
                 println!("  📏 EVAL step={} held_out_loss={:.5}", step, eval_loss);
+            }
+
+            // Accuracy is what separates a model that learned the task from one that learned the
+            // shortcut, and loss cannot tell them apart. Only runs when a task declared an answer
+            // span; the three batch sets are taken out of `args` for the call because the scoring
+            // needs `&mut self`.
+            if let Some(span) = self.args.accuracy_span {
+                if !self.args.eval_data.is_empty()
+                    && (step % self.args.eval_every.max(1) == 0 || step == self.args.max_steps)
+                {
+                    let overall = self.eval_accuracy(span).await?;
+                    let anti_batches = std::mem::take(&mut self.args.eval_anti_data);
+                    let anti = self.eval_accuracy_on(&anti_batches, span).await?;
+                    self.args.eval_anti_data = anti_batches;
+                    let probe_batches = std::mem::take(&mut self.args.train_probe_data);
+                    let probe = self.eval_accuracy_on(&probe_batches, span).await?;
+                    self.args.train_probe_data = probe_batches;
+
+                    let (_, _, a_train) = probe.percentages();
+                    let (_, _, a_overall) = overall.percentages();
+                    let (_, _, a_anti) = anti.percentages();
+                    self.telemetry
+                        .set_accuracies(crate::telemetry::Accuracies {
+                            train: a_train,
+                            answer: a_overall,
+                            anti: a_anti,
+                        });
+                    self.telemetry.break_progress_line();
+                    println!(
+                        "  🐸 ACCURACY step={} train={:.1}% held_out={:.1}% anti={:.1}% gap={:.1}",
+                        step,
+                        a_train,
+                        a_overall,
+                        a_anti,
+                        a_overall - a_anti
+                    );
+                }
             }
 
             // 3. Online Rollout Probing & Lexical Critic Error Feedback Loop

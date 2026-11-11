@@ -176,18 +176,21 @@ impl StepBudget {
         }
     }
 
-    /// True when this step's phases are being accumulated.
-    #[inline]
-    pub fn is_open(&self) -> bool {
-        self.open
-    }
-
     /// Adds the time since `since` to `phase`. A no-op outside the window, so an uninstrumented
     /// run pays one branch per call site and nothing else.
     #[inline]
     pub fn record(&mut self, phase: Phase, since: Instant) {
         if self.open {
             self.phases[phase.index()] += since.elapsed();
+        }
+    }
+
+    /// Adds a duration the caller already has, for a phase that returns its own time instead of
+    /// leaving it in a clock: the pacing sleep knows exactly how long it slept.
+    #[inline]
+    pub fn record_slept(&mut self, slept: Duration) {
+        if self.open {
+            self.phases[Phase::Sleep.index()] += slept;
         }
     }
 
@@ -273,7 +276,11 @@ impl StepBudget {
                 );
                 println!(
                     "  └─── host spends {:.1} us recording each pass, {} passes in the step ───",
-                    self.per_step_ms(self.phases[Phase::Encode.index()]) * 1000.0 / passes,
+                    self.per_step_ms(
+                        self.phases[Phase::Encode.index()]
+                            + self.phases[Phase::OptimizerEncode.index()]
+                    ) * 1000.0
+                        / passes,
                     self.pass_count
                 );
             }
