@@ -9,7 +9,7 @@ computes the sum, and a cheap one, which only handles the part of the input spac
 set happened to cover. The interesting question is not how large the model is. It is which
 policy the model reaches first, whether it ever leaves it, and what makes it leave.
 
-This page describes the task that makes those three questions measurable, the three numbers
+This page describes the tasks that make those three questions measurable, the three numbers
 that answer them, and the two ways of reading the numbers that produce a false positive.
 
 ## Why the cheap policy wins first, and why capacity is not the lever
@@ -153,15 +153,15 @@ that made it refuse, when:
 }
 ```
 
-`--task` refuses a document whose `kind` is not `frog.modadd`, or whose `seq_len` and
-`answer_span` do not match the layout its `digits` imply: a hand-edited span would otherwise be
-scored as a model at chance.
+`--task` refuses a document whose `kind` it does not know, or whose `seq_len` and `answer_span`
+do not match the layout that `digits` (modadd) or `seq_len` itself (corpus) implies: a
+hand-edited span would otherwise be scored as a model at chance.
 
 ## Training
 
 ```
 cd experiments/frog && PolarisThink train --task task.json --steps 8000 \
-  --eval-every 50 --eval-batches 74 --eval-accuracy --seq-len 12 \
+  --eval-every 50 --eval-batches 74 --seq-len 12 \
   --batch-size 64 --hidden-dim 128 --num-layers 2 --intermediate-dim 256 \
   --lr 1e-3 --lr-min 1e-3 --weight-decay 1.0 --seed 1
 ```
@@ -258,6 +258,128 @@ The generator refuses below 32 and the default is over two thousand; do not redu
 plausible numbers: misaligned windows still predict tokens and still report an answer accuracy,
 it is just accuracy on fragments. If the answer number is suspiciously flat and low while the
 token number is high, check that the sampler takes starts at multiples of `seq_len`.
+
+## The corpus task: `frog.corpus`
+
+`frog.modadd` puts its shortcut in the construction: small `b` is drawn on purpose. Real text
+carries its own shortcut, and it is harder to see, because nothing in the loss says it is there.
+A corpus repeats itself: stock phrases, a name, a formula that occurs two hundred times. A model
+can answer the next token of every window that follows one of those phrases having learned
+nothing that travels to a window that does not.
+
+`frog.corpus` takes a pre-tokenized stream and cuts it so that the two questions are separate
+files. The split is by position: the first `train_fraction` of the ids is the training region,
+the tail is the evaluation region, and every window comes whole out of one of them.
+
+```
+task --kind frog.corpus --corpus data_train_lit2048.bin --bpe-assets bpe_assets_2048.json \
+     --seq-len 256 --novelty 8 --train-fraction 0.9 --out-dir experiments/frogc
+```
+
+| file | contents |
+|---|---|
+| `train.bin` | whole windows of the training region, behind one anchor token: `1 + windows * seq_len` ids |
+| `val.bin` | whole windows of the evaluation region, in file order, same shape |
+| `val_anti.bin` | only the evaluation windows whose final `novelty`-token context never occurs in the training stream |
+
+The span is `[seq_len - 1, seq_len)`: the window's last token, and nothing before it. Its context
+is the rest of the window, which is exactly what the anti test looks at.
+
+The boundary is the whole measurement. A window that overlapped both regions would be trained on
+at one end and scored at the other, and the held-out number would be training accuracy for those
+windows. Hence a position split, whole windows, and the aligned loader: the batch sampler walks
+window indices, never arbitrary offsets, so no sample can straddle the boundary.
+
+### Why novelty, and not rare words
+
+A rare token is not the same thing as an unmemorisable one. A rare word that occurs once in the
+head of the corpus could have been memorised from that one occurrence; a common word in a context
+that never repeats cannot be. Next-token prediction conditions on the context, so the context is
+what decides whether the answer could have been retrieved or had to be computed. `val_anti.bin`
+therefore keeps windows whose last `novelty` tokens are absent from the training stream as a
+whole: whatever follows such a context, the model cannot have seen the pair.
+
+The test is over *contexts*, not over (context, target) pairs, and that is deliberate: a context
+that never occurs carries no memorisable continuation for any target, so the set does not depend
+on which token happened to come next. It also stays a property of the corpus alone, computed
+before a model exists.
+
+`novelty` is a context length, and it is the knob that decides what the split measures. Measured
+on `data_train_lit2048.bin` (9,723,871 BPE ids, `train_fraction = 0.9`), share of the 3,798
+held-out windows whose final context is novel:
+
+| `--novelty` | 1 | 2 | 3 | 4 | 6 | 8 |
+|---|---|---|---|---|---|---|
+| novel share | 0.00% | 0.21% | 3.3% | 10.7% | 24.6% | 31.4% |
+
+At `novelty = 8`, 8,092,125 of the 8,751,354 hashed contexts of the training stream are
+distinct: the corpus repeats a lot, which is the condition the task is built to expose.
+
+### The two numbers
+
+```
+held_out   answer accuracy on val.bin, the mixed tail
+anti       answer accuracy on val_anti.bin, contexts the training stream cannot have taught
+gap        held_out - anti
+```
+
+- **No memorisation edge (`anti` ≈ `held_out`, `gap` ≈ 0).** The model answers a window it has
+  never seen as well as one whose context it has seen. Whatever it uses to predict is not the
+  memorised continuation. This is the healthy state, and it is where a small model lands on a
+  corpus this repetitive: 8.1M distinct contexts cannot be stored in a few million weights, so
+  the tail was never memorisable to begin with and the two numbers measure the same skill.
+- **Memorisation edge (`held_out` > `anti`, `gap` positive).** The recurring tail is answered
+  better than the novel part. Every point of the gap is a phrase the model retrieved instead of
+  predicting. Watch the gap, not the loss: a memorising model has a lower held-out loss.
+- **`anti` above `held_out` (`gap` negative).** Common on short runs and not a bug. The recurring
+  part of a corpus is where names, numbers and unusual tokens live, and those are the tokens a
+  200-step model gets wrong; novel windows made of ordinary function words are easier. Read a
+  negative gap as "the anti split is not the harder one here", not as transfer.
+
+Reference run (300 steps, 6 layers, hidden 192, batch 16, the command the generator prints with a
+shorter budget):
+
+```
+step=150  train=11.7%  held_out=18.8%  anti=19.5%  gap=-0.8
+step=300  train=15.6%  held_out=23.4%  anti=24.2%  gap=-0.8
+```
+
+`train=` is the training probe, 128 windows from the head of `train.bin`; it is a narrow sample
+of the training region, not a second measurement of the training loss, and it can sit below
+`held_out` on a corpus whose head is not representative.
+
+### Traps
+
+**A window that overlaps the boundary.** The single mistake that produces plausible numbers. A
+random split, a sliding sampler, or `train_fraction` applied to windows instead of to token
+positions all put training tokens inside a scored window, and the held-out number becomes a
+training number. The generator's split is by position and the loader only samples at multiples of
+`seq_len`; anything that samples offsets must not be pointed at these files.
+
+**`--novelty` too small.** At `novelty = 2` almost nothing is novel (0.21% on the reference
+corpus): the anti file is a handful of windows and the two numbers are the same measurement. The
+floor of 32 windows is a refusal, not a target — a few hundred is where the ratio stops jumping
+between batches.
+
+**`--novelty` too large.** Every context is novel, the anti split becomes `val.bin`, and the
+comparison stops saying anything. The generator prints the share and warns above 98%.
+
+**A tail made of the head's phrases.** If the evaluation region is a recycled copy of the
+training region (a duplicated document, a repeated template), the novel share collapses below a
+few percent and there is nothing to measure. The generator warns; the fix is a different corpus,
+not a smaller `--novelty`.
+
+**The wrong assets.** `task.json` records the tokenizer and `load_corpus` checks every id of
+every split against it, so a 2048-token corpus read with the 320-token byte table fails at load
+instead of training on garbage. That check catches the direction where ids overflow. A corpus
+tokenized with `bpe_assets_1024.json` and declared with `bpe_assets_2048.json` has no id out of
+range and no error: the ids still mean different things, because the byte table and the merge
+ranks differ. Name the file the corpus was actually written with. Do not pass `--bpe-assets` to
+`train` either: the document is the only source.
+
+**Reading `--eval-batches` as the sample.** The anti set is one number over a finite set of
+windows. 128 windows of 1,192 move it by a couple of points on one batch; the printed command
+uses 16 batches for that reason.
 
 ## What this engine can and cannot show
 

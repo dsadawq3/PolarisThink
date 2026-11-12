@@ -122,29 +122,38 @@ pub async fn run_training(
         }
     };
 
-    // Shadowing: a task corpus is pre-tokenized with byte ids, so the discovery above must not
-    // apply even if it found something.
+    // Shadowing: a task corpus is pre-tokenized and its document names the tokenizer, so the
+    // discovery above decides nothing for it.
     let bpe_path = if task_corpus.is_some() { None } else { bpe_path };
 
-    let (tokenizer, vocabulary_note) = match bpe_path.as_deref() {
-        Some(bp) => {
-            let note = if data.bpe_assets.is_some() {
-                format!("explicit --bpe-assets {}", bp.display())
-            } else {
-                format!("auto-discovered {} for a text corpus", bp.display())
-            };
-            let bpe = BpeTokenizer::from_assets_file(bp)
-                .with_context(|| format!("loading BPE assets {}", bp.display()))?;
-            (Tokenizer::Bpe(bpe), note)
-        }
-        None => {
-            let note = if binary_corpus.is_some() {
-                "pre-tokenized .bin without --bpe-assets, so the ids are byte ids".to_string()
-            } else {
-                "no --bpe-assets for a text corpus".to_string()
-            };
-            (Tokenizer::Byte(ByteTokenizer::new()), note)
-        }
+    // A task document names the tokenizer its corpus was written with, and it wins: a 2048-token
+    // BPE corpus read with the 320-token byte table has most of its targets past the logits row,
+    // and `load_corpus` already checked every split against this one.
+    let (tokenizer, vocabulary_note) = match task_corpus.as_ref() {
+        Some(corpus) => (
+            corpus.tokenizer.clone(),
+            "recorded in the task document".to_string(),
+        ),
+        None => match bpe_path.as_deref() {
+            Some(bp) => {
+                let note = if data.bpe_assets.is_some() {
+                    format!("explicit --bpe-assets {}", bp.display())
+                } else {
+                    format!("auto-discovered {} for a text corpus", bp.display())
+                };
+                let bpe = BpeTokenizer::from_assets_file(bp)
+                    .with_context(|| format!("loading BPE assets {}", bp.display()))?;
+                (Tokenizer::Bpe(bpe), note)
+            }
+            None => {
+                let note = if binary_corpus.is_some() {
+                    "pre-tokenized .bin without --bpe-assets, so the ids are byte ids".to_string()
+                } else {
+                    "no --bpe-assets for a text corpus".to_string()
+                };
+                (Tokenizer::Byte(ByteTokenizer::new()), note)
+            }
+        },
     };
     let vocab_size = tokenizer.vocab_size();
     println!(
