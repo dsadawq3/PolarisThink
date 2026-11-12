@@ -18,6 +18,7 @@
 //! | `CrossEntropyUniforms` | `CROSS_ENTROPY_WGSL` |
 //! | `AddTensorsUniforms` | `ADD_TENSORS_WGSL`, also the plain buffer adds in `param.rs` and `muon.rs` |
 //! | `MixUniforms` | `MIX_AXPBY_WGSL` / `MIX_DOT_WGSL` |
+//! | `TransposeUniforms` | `TRANSPOSE_WGSL` / `TRANSPOSE_ADD_WGSL` |
 //! | `AdamWUniforms` | `ADAMW_WGSL` |
 //! | `QkNormUniforms` | `QK_NORM_FORWARD_WGSL` / `QK_NORM_BACKWARD_WGSL` |
 //!
@@ -133,6 +134,17 @@ pub struct AddTensorsUniforms {
     pub _pad0: u32,
     pub _pad1: u32,
     pub _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct TransposeUniforms {
+    /// rows of the source, i.e. the stride of the destination
+    pub rows: u32,
+    /// columns of the source, i.e. the number of destination rows
+    pub cols: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
 }
 
 #[repr(C)]

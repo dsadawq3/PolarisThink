@@ -60,6 +60,8 @@ pub struct ModelSection {
     pub qk_norm: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub depth_mix: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tie_embeddings: Option<bool>,
 }
 
 #[derive(Debug, Default, Clone, serde::Deserialize, serde::Serialize)]
@@ -220,6 +222,7 @@ pub fn to_toml_string(resolved: &ResolvedTrain) -> Result<String> {
             seq_len: Some(resolved.model.seq_len),
             qk_norm: Some(resolved.model.qk_norm),
             depth_mix: Some(resolved.model.depth_mix),
+            tie_embeddings: Some(resolved.model.tie_embeddings),
         }),
         optim: Some(OptimSection {
             lr: Some(resolved.optim.lr),

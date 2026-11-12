@@ -66,6 +66,10 @@ pub fn resolve(raw: &TrainArgs, file: &FileConfig) -> Result<ResolvedTrain> {
             model_file.and_then(|s| s.qk_norm).unwrap_or(model_default.qk_norm)
         },
         depth_mix: raw.depth_mix || model_file.and_then(|s| s.depth_mix).unwrap_or(model_default.depth_mix),
+        // Like `depth_mix`, the flag can only turn the option on, so it outranks the file in one
+        // direction and is off unless one of the two asks for it.
+        tie_embeddings: raw.tie_embeddings
+            || model_file.and_then(|s| s.tie_embeddings).unwrap_or(model_default.tie_embeddings),
     };
 
     let optim_file = file.optim.as_ref();

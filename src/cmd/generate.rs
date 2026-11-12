@@ -202,7 +202,7 @@ pub async fn run_generation(
         config.qk_norm = !no_qk_norm;
 
         let mut model = PolarisTransformer::new(engine, kernels, config, batch_size)?;
-        model.load_checkpoint(engine, &args.checkpoint)?;
+        model.load_checkpoint(engine, kernels, &args.checkpoint)?;
 
         println!();
         println!("{}", "══════════════════════════════════════════════════════════════════════════════════".cyan().bold());
@@ -316,7 +316,7 @@ pub async fn run_generation(
     config.qk_norm = !no_qk_norm;
 
     let mut model = PolarisTransformer::new(engine, kernels, config, batch_size)?;
-    model.load_checkpoint(engine, &args.checkpoint)?;
+    model.load_checkpoint(engine, kernels, &args.checkpoint)?;
 
     println!();
     println!("{}", "══════════════════════════════════════════════════════════════════════════════════".cyan().bold());

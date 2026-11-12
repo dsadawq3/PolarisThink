@@ -88,6 +88,13 @@ pub struct GlobalBindGroups {
     pub final_norm_bwd: BindGroup,
     pub final_norm_gamma_sum: BindGroup,
     pub embed_bwd: BindGroup,
+
+    /// Weight tying, when `ModelConfig::tie_embeddings` is on: `lm_head.val = transpose(embed.val)`
+    /// and `embed.grad += transpose(lm_head.grad)`. Both are absent for an untied model, and every
+    /// dispatch of them is conditional on the same flag, so an untied run is exactly the graph it
+    /// was before the option existed.
+    pub tie_refresh: Option<BindGroup>,
+    pub tie_fold: Option<BindGroup>,
 }
 
 /// Optimizer hyperparameters, settable from the CLI after the model is built.

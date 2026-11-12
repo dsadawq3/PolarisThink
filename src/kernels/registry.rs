@@ -3,7 +3,7 @@
 //!
 //! # Pipeline families
 //!
-//! The registry holds 44 compute pipelines in six groups, each compiled by one private
+//! The registry holds 46 compute pipelines in six groups, each compiled by one private
 //! helper in `KernelRegistry::new`:
 //!
 //! | group | count | what it computes |
@@ -13,7 +13,7 @@
 //! | `NormPipelines` | 7 | RMSNorm forward/backward, QK-Norm forward/backward at two head widths, dgamma column sum |
 //! | `AttnPipelines` | 10 | causal flash-attention forward plus the dQ, dK and dV passes and the cached single-row decode pass, at two head widths |
 //! | `OptimPipelines` | 5 | AdamW, the three Muon passes, and the Newton-Schulz `axpby` term |
-//! | `ElementwisePipelines` | 12 | RoPE (batched and at an explicit position), the KV-cache append, SwiGLU forward/backward, cross-entropy (streaming and two register widths), residual add, grad-sq-norm, depth-mix axpby and dot |
+//! | `ElementwisePipelines` | 14 | RoPE (batched and at an explicit position), the KV-cache append, SwiGLU forward/backward, cross-entropy (streaming and two register widths), residual add, grad-sq-norm, depth-mix axpby and dot, and the tiled transpose in its overwriting and accumulating forms |
 //!
 //! Compilation order inside `new` is the order of these calls; the pipelines do not depend on
 //! each other, so the order only affects which shader the driver reports first in a log.
@@ -107,6 +107,7 @@ use super::optim::{
 };
 use super::rope::ROPE_WGSL;
 use super::swiglu::{SWIGLU_BACKWARD_WGSL, SWIGLU_FORWARD_WGSL};
+use super::transpose::{TRANSPOSE_ADD_WGSL, TRANSPOSE_TILE, TRANSPOSE_WGSL};
 use crate::vulkan::VulkanEngine;
 use anyhow::Result;
 use std::cell::RefCell;
@@ -136,6 +137,11 @@ pub struct KernelRegistry {
     cross_entropy_register: Vec<ComputePipeline>,
     pub adamw_pipeline: ComputePipeline,
     pub add_tensors_pipeline: ComputePipeline,
+    /// Tiled `f32` transpose: `dst[cols x rows] = src[rows x cols]` and its accumulating form,
+    /// both walked by [`TRANSPOSE_TILE`] workgroups. Weight tying refreshes the LM head with the
+    /// first and folds the head's gradient into the embedding with the second.
+    pub transpose_pipeline: ComputePipeline,
+    pub transpose_add_pipeline: ComputePipeline,
     pub attn_forward_pipeline: ComputePipeline,
     pub attn_backward_dq_pipeline: ComputePipeline,
     pub attn_backward_dk_pipeline: ComputePipeline,
@@ -475,6 +481,55 @@ impl KernelRegistry {
     }
 }
 
+impl KernelRegistry {
+    /// Dispatch grid for a `rows x cols` transpose: one [`TRANSPOSE_TILE`]-square workgroup per
+    /// tile of the source. Both kernels are compiled at that tile and guard every edge, so a
+    /// shape that does not divide evenly still covers its last row and column.
+    pub fn transpose_grid(rows: usize, cols: usize) -> (u32, u32, u32) {
+        (
+            cols.div_ceil(TRANSPOSE_TILE) as u32,
+            rows.div_ceil(TRANSPOSE_TILE) as u32,
+            1,
+        )
+    }
+
+    /// Dispatches `dst[cols x rows] = src[rows x cols]`.
+    pub fn dispatch_transpose(
+        &self,
+        encoder: &mut CommandEncoder,
+        label: &str,
+        bind_group: &BindGroup,
+        rows: u32,
+        cols: u32,
+    ) {
+        self.dispatch_prebaked(
+            encoder,
+            label,
+            &self.transpose_pipeline,
+            bind_group,
+            Self::transpose_grid(rows as usize, cols as usize),
+        );
+    }
+
+    /// Dispatches `dst[cols x rows] += src[rows x cols]`.
+    pub fn dispatch_transpose_add(
+        &self,
+        encoder: &mut CommandEncoder,
+        label: &str,
+        bind_group: &BindGroup,
+        rows: u32,
+        cols: u32,
+    ) {
+        self.dispatch_prebaked(
+            encoder,
+            label,
+            &self.transpose_add_pipeline,
+            bind_group,
+            Self::transpose_grid(rows as usize, cols as usize),
+        );
+    }
+}
+
 /// The two GEMM variants of the forward pass and the four of the backward passes.
 struct GemmPipelines {
     forward: ComputePipeline,
@@ -670,6 +725,8 @@ struct ElementwisePipelines {
     grad_sqnorm: ComputePipeline,
     mix_axpby: ComputePipeline,
     mix_dot: ComputePipeline,
+    transpose: ComputePipeline,
+    transpose_add: ComputePipeline,
 }
 
 impl KernelRegistry {
@@ -824,6 +881,8 @@ impl KernelRegistry {
             grad_sqnorm: engine.create_compute_pipeline("Grad SqNorm", GRAD_SQNORM_WGSL, "main")?,
             mix_axpby: engine.create_compute_pipeline("Mix AXPBY", MIX_AXPBY_WGSL, "main")?,
             mix_dot: engine.create_compute_pipeline("Mix Dot", MIX_DOT_WGSL, "main")?,
+            transpose: engine.create_compute_pipeline("Transpose", TRANSPOSE_WGSL, "main")?,
+            transpose_add: engine.create_compute_pipeline("Transpose Add", TRANSPOSE_ADD_WGSL, "main")?,
         })
     }
 }
@@ -860,6 +919,8 @@ impl KernelRegistry {
             cross_entropy_register: elementwise.cross_entropy_rows,
             adamw_pipeline: optim.adamw,
             add_tensors_pipeline: elementwise.add_tensors,
+            transpose_pipeline: elementwise.transpose,
+            transpose_add_pipeline: elementwise.transpose_add,
             attn_forward_pipeline: attn.forward,
             attn_backward_dq_pipeline: attn.backward_dq,
             attn_backward_dk_pipeline: attn.backward_dk,
@@ -1053,6 +1114,27 @@ mod tests {
         assert!(decode.contains("const HD4: u32 = 8u;"), "decode: the width did not reach the constant");
         assert!(decode.contains("array<vec4<f32>, HD4>;"), "decode: no register row is sized by HD4");
         assert!(decode.contains("i < HD4"), "decode: no inner loop is bounded by HD4");
+    }
+
+    /// The grid helper and the two transpose shaders share one tile width. A shader tiled at some
+    /// other width than `transpose_grid` assumes would leave part of every transpose unwritten,
+    /// and weight tying would drift a little further from `lm_head = transpose(embed)` each step.
+    #[test]
+    fn transpose_grid_matches_the_shader_tile() {
+        for (name, source) in [("transpose", TRANSPOSE_WGSL), ("transpose_add", TRANSPOSE_ADD_WGSL)] {
+            assert!(
+                source.contains(&format!("const TILE: u32 = {TRANSPOSE_TILE}u;")),
+                "{name}: the shader tile does not match TRANSPOSE_TILE = {TRANSPOSE_TILE}"
+            );
+            assert!(
+                source.contains(&format!("@workgroup_size({TRANSPOSE_TILE}, {TRANSPOSE_TILE}, 1)")),
+                "{name}: one workgroup is not one tile"
+            );
+            assert!(
+                source.contains(&format!("const TILE_STRIDE: u32 = {}u;", TRANSPOSE_TILE + 1)),
+                "{name}: the LDS row stride is not one wider than the tile"
+            );
+        }
     }
 
     /// The cross-entropy template sizes its register row from `VC`: a marker left in place would

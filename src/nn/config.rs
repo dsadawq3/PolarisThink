@@ -58,6 +58,15 @@ pub struct ModelConfig {
     /// Learn the depth-mixing weights (attention over previous layer outputs).
     /// With the identity initialisation this flag only controls whether the scalars move.
     pub train_depth_mix: bool,
+    /// Read and write the token table through one matrix: `lm_head` becomes `transpose(embed)`,
+    /// refreshed after every update and never optimised on its own.
+    ///
+    /// The head stays a `Parameter` with its own buffers, so every bind group and dispatch is the
+    /// one it always was; only `params_with_decay` drops it and the embedding carries both roles.
+    /// The checkpoint layout is unchanged as well, the head is simply a derived copy. Must match
+    /// the checkpoint the weights came from: a tied run resumes a tied checkpoint, and the master
+    /// is refreshed at load, but an untied run would then train the head independently again.
+    pub tie_embeddings: bool,
 }
 
 impl ModelConfig {
@@ -91,6 +100,7 @@ impl ModelConfig {
             eps: 1e-5,
             qk_norm: true,
             train_depth_mix: false,
+            tie_embeddings: false,
         }
     }
 
@@ -160,6 +170,9 @@ impl ModelConfig {
         Ok(())
     }
 
+    /// Parameters the model trains, which is one table fewer when the token table is tied: the
+    /// head is then a copy of the embedding and owns no weights of its own. The buffers for it
+    /// still exist, so this counts distinct weights, not allocated floats.
     pub fn total_parameters(&self) -> usize {
         let embedding_params = self.vocab_size * self.hidden_dim;
         let per_layer = (self.hidden_dim) // attn_norm
@@ -169,7 +182,7 @@ impl ModelConfig {
             + (self.hidden_dim * self.intermediate_dim * 2) // fused gate_up projection
             + (self.intermediate_dim * self.hidden_dim); // down projection
         let final_norm_params = self.hidden_dim;
-        let lm_head_params = self.hidden_dim * self.vocab_size;
+        let lm_head_params = if self.tie_embeddings { 0 } else { self.hidden_dim * self.vocab_size };
 
         embedding_params + (self.num_layers * per_layer) + final_norm_params + lm_head_params
     }

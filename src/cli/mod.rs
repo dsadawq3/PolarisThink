@@ -211,6 +211,12 @@ pub struct TrainArgs {
     #[arg(long)]
     pub depth_mix: bool,
 
+    /// Tie the input embedding and the output projection to one matrix: the LM head is
+    /// `transpose(embed)`, refreshed after every update and never optimised on its own
+    /// (`[model] tie_embeddings`, default false)
+    #[arg(long)]
+    pub tie_embeddings: bool,
+
     /// Evaluate held-out loss every N steps, 0 disables (`[data] eval_every`, default 0)
     #[arg(long)]
     pub eval_every: Option<usize>,

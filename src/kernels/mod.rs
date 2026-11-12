@@ -15,6 +15,7 @@ mod optim;
 mod registry;
 mod rope;
 mod swiglu;
+mod transpose;
 
 pub use common::dispatch_1d_safe;
 pub use gemm::GemmVariant;

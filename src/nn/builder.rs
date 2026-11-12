@@ -794,6 +794,40 @@ fn prebake_global(
         &[&u_embed_bwd, &tensors.input_buf.buffer, &tensors.d_x.buffer, &tensors.embed.grad.buffer],
     );
 
+    // 9. Weight tying. The head stays a parameter with its own buffers, so every node above is
+    //    untouched; these two passes are what keeps it equal to `transpose(embed)`. The shapes
+    //    are the model's own: a `vocab x d` master read as a `d x vocab` head, and the head's
+    //    `d x vocab` gradient folded back into the master's `vocab x d` one.
+    let (tie_refresh, tie_fold) = if ctx.config.tie_embeddings {
+        let u_refresh = make_uniform_buf(dev, "u_tie_refresh", &TransposeUniforms {
+            rows: vocab as u32,
+            cols: d as u32,
+            _pad0: 0,
+            _pad1: 0,
+        });
+        let refresh = make_bind_group(
+            dev,
+            &kernels.transpose_pipeline.get_bind_group_layout(0),
+            "tie_refresh_bg",
+            &[&u_refresh, &tensors.embed.val.buffer, &tensors.lm_head.val.buffer],
+        );
+        let u_fold = make_uniform_buf(dev, "u_tie_fold", &TransposeUniforms {
+            rows: d as u32,
+            cols: vocab as u32,
+            _pad0: 0,
+            _pad1: 0,
+        });
+        let fold = make_bind_group(
+            dev,
+            &kernels.transpose_add_pipeline.get_bind_group_layout(0),
+            "tie_fold_bg",
+            &[&u_fold, &tensors.lm_head.grad.buffer, &tensors.embed.grad.buffer],
+        );
+        (Some(refresh), Some(fold))
+    } else {
+        (None, None)
+    };
+
     GlobalBindGroups {
         embed_fwd,
         final_norm_fwd,
@@ -804,6 +838,8 @@ fn prebake_global(
         final_norm_bwd,
         final_norm_gamma_sum,
         embed_bwd,
+        tie_refresh,
+        tie_fold,
     }
 }
 
@@ -858,8 +894,17 @@ impl PolarisTransformer {
         //    unit-scale embeddings, 0.5/sqrt(fan_in) for input projections, and zero for
         //    every projection that writes into the residual stream (and the LM head), so
         //    each block starts as an identity and the first loss is ln(vocab).
+        //    A tied head is the same numbers as the embedding, read the other way, so it can
+        //    never start at zero. The first layer's RMSNorm renormalises the token vector to
+        //    unit RMS, so the head's dot with its own row is exactly `hidden_dim * std` — the
+        //    diagonal logit that decides the first loss. `1 / hidden_dim` puts that diagonal at
+        //    one nat, which leaves the initial loss on the uniform baseline (7.607 against
+        //    ln 2048 = 7.625). A unit-scale table starts with a 187-nat loss at d = 192, and
+        //    even 1/sqrt(d) measured 13.5: neither can start uniform. The draws are the same
+        //    stream either way, only scaled.
+        let embed_std = if config.tie_embeddings { 1.0 / d as f32 } else { 1.0 };
         let grad_sq = engine.create_buffer("grad_sq_sum", 1);
-        let embed = Parameter::rand_normal(engine, kernels, &grad_sq, "embed", vocab, d, 1.0);
+        let embed = Parameter::rand_normal(engine, kernels, &grad_sq, "embed", vocab, d, embed_std);
 
         // Depth-mixing scalars: identity init means layer l reads only the output of block
         // l-1, so the mixed graph starts out exactly equal to the plain residual chain.
@@ -957,6 +1002,17 @@ impl PolarisTransformer {
 
         // 9. Muon state for the hidden matrices
         let (muon_scratch, muon) = build_muon(engine, kernels, &grad_sq, &layers, &config);
+
+        // 10. Tying starts with the head as a faithful transpose of the master, so the very first
+        //     forward reads the table it is about to train. Submitted, not waited on: the queue
+        //     keeps the order and the first forward is submitted after this one.
+        if let Some(bg) = &global_bind_groups.tie_refresh {
+            let mut encoder = engine.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Tied LM Head Init"),
+            });
+            kernels.dispatch_transpose(&mut encoder, "Tied LM Head Init", bg, vocab as u32, d as u32);
+            engine.queue.submit(std::iter::once(encoder.finish()));
+        }
 
         Ok(Self {
             config,

@@ -168,7 +168,10 @@ pub async fn preflight(
         // The builder always creates the head at zero, and a zero head gives zero logits, so the
         // first forward is exactly uniform. A non-zero head therefore means these weights came
         // from a checkpoint or from a run that has already stepped, which is what the loss check
-        // below has to know before it can judge a number.
+        // below has to know before it can judge a number. A tied head is the exception: it is
+        // the transposed embedding and never zero, so it reads as "already stepped" whether the
+        // run is fresh or resumed. The ceiling still catches the failure that matters, a head
+        // that does not point at this vocabulary.
         let fresh = head.iter().all(|value| *value == 0.0);
 
         let detail = match offender {
@@ -181,6 +184,9 @@ pub async fn preflight(
                 embed.len() + head.len(),
                 if fresh {
                     "lm_head is still all zero, so this is a fresh init"
+                } else if model.config.tie_embeddings {
+                    "lm_head is the transposed embedding (weights tied), so it carries no freshness \
+                     signal of its own"
                 } else {
                     "lm_head is non-zero, so these weights are a checkpoint or a stepped run"
                 }

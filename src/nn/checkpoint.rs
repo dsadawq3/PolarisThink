@@ -1,5 +1,6 @@
 use super::model::PolarisTransformer;
 use super::param::Parameter;
+use crate::kernels::KernelRegistry;
 use crate::vulkan::{GpuBuffer, VulkanEngine};
 use anyhow::Result;
 
@@ -38,7 +39,16 @@ impl PolarisTransformer {
     /// tail. A file longer than the model is accepted and its tail is ignored, so a
     /// checkpoint written before depth mixing existed still loads; a shorter one is an
     /// error, and the message carries both counts and the cause to look at.
-    pub fn load_checkpoint(&mut self, engine: &VulkanEngine, path: &std::path::Path) -> Result<()> {
+    ///
+    /// The head slot is still read when the token table is tied. It is then rebuilt from the
+    /// embedding (see the end of this function), so a tied run does not depend on the head the
+    /// file happens to carry, and the layout stays the one every existing checkpoint has.
+    pub fn load_checkpoint(
+        &mut self,
+        engine: &VulkanEngine,
+        kernels: &KernelRegistry,
+        path: &std::path::Path,
+    ) -> Result<()> {
         let bytes = std::fs::read(path)?;
 
         // bytemuck::cast_slice would panic on a partial float, and a partial float is exactly
@@ -86,6 +96,20 @@ impl PolarisTransformer {
                 }
                 return Err(err);
             }
+        }
+
+        // Weight tying: the head slot was read above like every other tensor, and is now replaced
+        // by the transpose of the master. Rebuilding beats trusting the file, because "the head is
+        // the embedding" is the one invariant the whole training run leans on: a head that is one
+        // update stale, hand-edited, or carried over from an untied run would answer the forward
+        // while the embedding is what the next update moves. The rebuild is submitted here, so it
+        // is ordered before anything the caller records next.
+        if self.global_bind_groups.tie_refresh.is_some() {
+            let mut encoder = engine.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Tied LM Head Load"),
+            });
+            self.refresh_tied_head(kernels, &mut encoder);
+            engine.queue.submit(std::iter::once(encoder.finish()));
         }
 
         println!("  💾 Checkpoint successfully loaded into VRAM from: {}", path.display());

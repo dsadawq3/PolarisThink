@@ -19,6 +19,12 @@ seq_len = 256
 qk_norm = true            # per-head RMS on Q and K; false for old checkpoints
 depth_mix = false         # learn the weights over all previous block outputs
 
+# Share one matrix between the token lookup and the output projection: -11.4% parameters and a
+# lower held-out loss at every evaluation step (PERF.md section 9). Off by default only because
+# a checkpoint written before the flag existed has an independently trained head, and loading it
+# with tying on would discard that head.
+tie_embeddings = true
+
 [optim]
 lr = 2e-3
 lr_min = 1e-4

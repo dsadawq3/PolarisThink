@@ -480,3 +480,64 @@ reduce pass and the grid rule are in place, and `split_k_backward_b_matches_cpu_
 reproduces a completely wrong tile at `1024x64x64` (`rel err 1.0`, i.e. the output is never
 written). A training path may not run on a kernel whose own test fails, so `db_split_factor`
 returns `None` unless `POLARIS_SPLIT_K=1`; the measured ceiling for it is −3.6 to −6.1 ms.
+
+## 9. Weight tying (measured; off by default)
+
+`--tie-embeddings` (`[model] tie_embeddings`) makes `lm_head` the transpose of `embed`: one
+393,216-weight table read in both roles instead of two trained independently. The head keeps its
+own buffers, its `Parameter` and every bind group it always had, so no kernel, dispatch or
+checkpoint slot changed. What changed:
+
+- `params_with_decay` drops the head, so AdamW and the gradient-sq-norm pass skip it: 3,443,136 ->
+  3,049,920 parameters, **-11.4%**.
+- `lm_head.val = transpose(embed.val)` after every optimizer step, after a checkpoint load and at
+  build (`TRANSPOSE_WGSL`, 16x16 tiled, LDS-skewed).
+- `embed.grad += transpose(lm_head.grad)` at the start of `step_optimizer`, before clipping reads
+  the norm (`TRANSPOSE_ADD_WGSL`). The head's own gradient is then cleared, so a second optimizer
+  step over the same backward cannot fold it twice.
+
+One non-obvious consequence: a tied head cannot start at zero, and the first layer's RMSNorm
+renormalises the token vector to unit RMS, so the head's dot with its own row is exactly
+`hidden_dim * std`. That diagonal logit is the initial loss: a unit-scale table measured
+`loss 187.63`, and even `1/sqrt(hidden_dim)` measured `13.48`. The tied build therefore draws the
+shared table at `1 / hidden_dim` (a one-nat diagonal), which puts step 0 at `loss 7.607` against
+`ln(2048) = 7.625` — the uniform baseline the untied zero head starts from. The draw stream is the
+same either way, only scaled.
+
+### Result: identical flags, 1500 steps, three seeds, paired by seed
+
+Held-out loss (`--eval-batches 16` from `data_val_2048.bin`):
+
+| seed | arm | 250 | 500 | 750 | 1000 | 1250 | 1500 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 1 | untied | 4.31636 | 3.80330 | 3.52218 | 3.37202 | 3.28302 | 3.20257 |
+| 1 | tied | **4.11079** | **3.65261** | **3.41734** | **3.28591** | **3.21828** | **3.15698** |
+| 2 | untied | 4.28878 | 3.77899 | 3.50099 | 3.34306 | 3.24831 | 3.16224 |
+| 2 | tied | **4.10154** | **3.63376** | **3.41866** | **3.29149** | **3.20612** | **3.12115** |
+| 3 | untied | 4.26748 | 3.75629 | 3.51088 | 3.34687 | 3.24435 | 3.17130 |
+| 3 | tied | **4.11710** | **3.61645** | **3.43037** | **3.28169** | **3.19395** | **3.12619** |
+
+Tied wins every one of the 18 eval points. Gap in nats (untied − tied): seed 1 −0.205/−0.151/
+−0.105/−0.086/−0.065/−0.046, seed 2 −0.187/−0.145/−0.082/−0.052/−0.042/−0.041, seed 3 −0.150/
+−0.140/−0.081/−0.065/−0.050/−0.045. The advantage is largest early and narrows to ~0.04 nats by
+step 1500, where the seed-to-seed spread of the untied arm alone is 0.04 — so the size at 1500 is
+at the resolution of one run, but the sign is not: 3 of 3 seeds, 6 of 6 eval points each.
+
+Training loss at the logged steps, seed 1: untied 4.2076 / 3.6338 / 3.3320 / 3.2517 / 3.0108 /
+2.9929, tied 4.0008 / 3.4910 / 3.2413 / 3.1740 / 2.9537 / 2.9645.
+
+Cost: **none measurable.** Mean step over the 18 logged steps of each arm, 3 seeds: 81.0 ms untied
+against 81.3 ms tied, and the LM head's `dB` GEMM still runs in both arms (it writes the head
+gradient the fold consumes), so tying removes only its AdamW and sq-norm passes. The two
+transposes move 1.5 MB each, once per step.
+
+Caveat on the comparison: the tied arm is not only tied, it is tied *and* drawn at `1/d` for the
+reason above. RMSNorm erases the embedding's scale for everything downstream, so the init change
+reaches the loss only through the head diagonal (one nat at step 0, and the untied arm starts at
+exactly ln V), which is a handicap on the tied side, not a help.
+
+Kept off by default: the flag changes the model, and an untied run must build the graph it always
+built. `cargo test --release --bin PolarisThink` covers both graphs with the same finite-difference
+check (`gradients_match_finite_differences`, `tied_gradients_match_finite_differences`); the tied
+one skips the head (it is derived, not independent) and checks the embedding, which is the tensor
+that now carries both roles.

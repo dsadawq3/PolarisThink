@@ -93,7 +93,7 @@ impl<'a> Trainer<'a> {
             None
         };
 
-        self.model.load_checkpoint(self.engine, &weights)?;
+        self.model.load_checkpoint(self.engine, self.kernels, &weights)?;
 
         let opt_path = moments_path(&weights);
         let optimizer_state = opt_path.exists();
@@ -153,7 +153,7 @@ impl<'a> Trainer<'a> {
                 weights.display()
             )
         })?;
-        self.model.load_checkpoint(self.engine, weights)?;
+        self.model.load_checkpoint(self.engine, self.kernels, weights)?;
 
         let opt_path = moments_path(weights);
         if opt_path.exists() {

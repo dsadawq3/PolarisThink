@@ -23,7 +23,12 @@ impl PolarisTransformer {
             out.push((&layer.w_down, 1.0, true));
         }
         out.push((&self.final_norm, 0.0, false));
-        out.push((&self.lm_head, 1.0, false));
+        // A tied head is `transpose(embed)`, refreshed after every update: giving it its own AdamW
+        // state would train a copy that is thrown away before the next forward, and clip its
+        // gradient twice once the fold has put it on the embedding.
+        if !self.config.tie_embeddings {
+            out.push((&self.lm_head, 1.0, false));
+        }
         out
     }
 
@@ -46,6 +51,11 @@ impl PolarisTransformer {
     ) {
         // beta2 = 0.95 is the usual LLM setting: 0.999 reacts too slowly to loss spikes
         let (beta1, beta2, eps) = (self.optim.beta1, self.optim.beta2, self.optim.eps);
+
+        // The tied head's gradient belongs to the embedding, and the clipping pass below reads
+        // `embed.grad`: fold it in first, or the update would see only the token-lookup half.
+        self.fold_tied_gradient(kernels, encoder);
+
         let params = self.params_with_decay();
 
         encoder.clear_buffer(&self.grad_sq.buffer, 0, None);
@@ -91,5 +101,48 @@ impl PolarisTransformer {
                 m.step(engine, kernels, encoder, muon_lr, weight_decay, max_grad_norm);
             }
         }
+
+        // Last, so the head the next forward reads is the transposed master the step just wrote.
+        self.refresh_tied_head(kernels, encoder);
+    }
+
+    /// Weight tying: `lm_head.val = transpose(embed.val)`. A no-op unless the two are tied.
+    ///
+    /// The head is derived state, never optimised, so this runs after every update in
+    /// `step_optimizer`, once at build and once after a checkpoint load. Everything that reads
+    /// `lm_head.val` (the forward GEMM, the `dA` GEMM of its backward) therefore sees a table that
+    /// is exactly the master, and none of those nodes changed shape or binding.
+    pub fn refresh_tied_head(&self, kernels: &KernelRegistry, encoder: &mut CommandEncoder) {
+        let Some(bg) = &self.global_bind_groups.tie_refresh else {
+            return;
+        };
+        kernels.dispatch_transpose(
+            encoder,
+            "Tied LM Head Refresh",
+            bg,
+            self.config.vocab_size as u32,
+            self.config.hidden_dim as u32,
+        );
+    }
+
+    /// Weight tying: `embed.grad += transpose(lm_head.grad)`, then the head's gradient is cleared.
+    ///
+    /// The LM head backward writes `lm_head.grad` for the head as it stood in the forward, i.e.
+    /// `transpose(embed)`; one `transpose_add` puts it where the master's update reads. The clear
+    /// keeps the fold once-per-backward: a second optimizer step recorded over the same backward
+    /// would otherwise add the same gradient to the embedding twice, and the next backward
+    /// overwrites `lm_head.grad` anyway (the `dB` kernel stores, it does not accumulate).
+    pub fn fold_tied_gradient(&self, kernels: &KernelRegistry, encoder: &mut CommandEncoder) {
+        let Some(bg) = &self.global_bind_groups.tie_fold else {
+            return;
+        };
+        kernels.dispatch_transpose_add(
+            encoder,
+            "Tied LM Head dEmbedding",
+            bg,
+            self.config.hidden_dim as u32,
+            self.config.vocab_size as u32,
+        );
+        encoder.clear_buffer(&self.lm_head.grad.buffer, 0, None);
     }
 }

@@ -17,6 +17,7 @@ pub struct ModelSpec {
     pub seq_len: usize,
     pub qk_norm: bool,
     pub depth_mix: bool,
+    pub tie_embeddings: bool,
 }
 
 impl Default for ModelSpec {
@@ -31,6 +32,7 @@ impl Default for ModelSpec {
             seq_len: 64,
             qk_norm: true,
             depth_mix: false,
+            tie_embeddings: false,
         }
     }
 }
@@ -59,6 +61,7 @@ impl ModelSpec {
             eps: 1e-5,
             qk_norm: self.qk_norm,
             train_depth_mix: self.depth_mix,
+            tie_embeddings: self.tie_embeddings,
         };
         probe.validate()
     }
@@ -75,6 +78,7 @@ impl ModelSpec {
         );
         config.qk_norm = self.qk_norm;
         config.train_depth_mix = self.depth_mix;
+        config.tie_embeddings = self.tie_embeddings;
         config
     }
 }
