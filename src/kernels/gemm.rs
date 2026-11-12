@@ -12,6 +12,12 @@
 //! the output), so one bind group serves either pipeline; only the pipeline and the grid
 //! differ. `GemmVariant::select*` decides which one runs.
 //!
+//! The `dB` direction is the exception: all four of its kernels (both tile variants, the
+//! split-K pass and the reduce) are compiled against one six-entry layout — `0` the shape
+//! uniform, `1` `A`, `2` `dC`, `3` `dB`, `4` the split partials, `5` the reduce uniform — so a
+//! node's single bind group serves whichever of them runs. `GemmVariant::db_split_factor` picks
+//! the split; `registry::dispatch_gemm_backward_b` owns both passes of it.
+//!
 //! Shape constraints that make a variant selectable (enforced by `GemmVariant::supports*`):
 //! float4 forward needs `k % 16 == 0 && n % 4 == 0`, float4 dA needs `n % 16 == 0 && k % 4 == 0`,
 //! float4 dB needs `k % 16 == 0 && n % 4 == 0`. Each of these is a whole-`vec4` stage or store
@@ -1119,8 +1125,262 @@ fn main(
 }
 "#;
 
+/// Split reduction of `dB[k x n] = A[m x k]^T * dC[m x n]`: the same 64x64 tile as
+/// `GEMM_BACKWARD_B_WGSL`, but workgroup `z` walks only its slice of the `m` reduction and
+/// writes a private `k x n` partial. The grid grows by the split factor, which is what the
+/// narrow `dB` products need: the reference model's `Out` product launches 9 workgroups for 36
+/// compute units and runs at 539 GFLOPS, against 2009 at 48 workgroups and 2955 at 96.
+/// `GEMM_BACKWARD_B_REDUCE_WGSL` then sums the partials.
+///
+/// Bindings 3 and 4 are the partials and the output; the plain and reduced kernels share one
+/// six-entry layout (see `registry.rs`), so this kernel reads A and dC from the same binding
+/// numbers the plain one does.
+pub(crate) const GEMM_BACKWARD_B_SPLIT_WGSL: &str = r#"
+struct Uniforms {
+    M: u32,
+    K: u32,
+    N: u32,
+    _pad: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> A: array<f32>;
+@group(0) @binding(2) var<storage, read> dC: array<f32>;
+@group(0) @binding(4) var<storage, read_write> partials: array<f32>;
+
+// Double-buffered LDS with bank-skew padding (+1 float / +1 vec4)
+var<workgroup> tile_a_trans: array<array<array<f32, 17>, 64>, 2>;
+var<workgroup> tile_dc: array<array<array<vec4<f32>, 17>, 16>, 2>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(
+    @builtin(workgroup_id) group_id: vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>,
+    @builtin(num_workgroups) num_groups: vec3<u32>
+) {
+    let tid = local_id.y * 16u + local_id.x;
+
+    // The reduction is cut into `num_groups.z` contiguous runs of 16-row tiles; z picks one.
+    let split = group_id.z;
+    let splits = num_groups.z;
+    let num_tiles = (u.M + 15u) / 16u;
+    let per_split = (num_tiles + splits - 1u) / splits;
+    let tile_begin = split * per_split;
+    let tile_end = min(tile_begin + per_split, num_tiles);
+    let own_tiles = tile_end - tile_begin;
+
+    var acc0: vec4<f32> = vec4<f32>(0.0);
+    var acc1: vec4<f32> = vec4<f32>(0.0);
+    var acc2: vec4<f32> = vec4<f32>(0.0);
+    var acc3: vec4<f32> = vec4<f32>(0.0);
+
+    let load_a_m = tid / 16u;
+    let load_a_k_v4 = tid % 16u;
+    let load_a_k = load_a_k_v4 * 4u;
+    let global_a_k = group_id.y * 64u + load_a_k;
+
+    let load_dc_m = tid / 16u;
+    let load_dc_n_v4 = tid % 16u;
+    let load_dc_n = load_dc_n_v4 * 4u;
+    let global_dc_n = group_id.x * 64u + load_dc_n;
+
+    // --- PREFETCH THE FIRST TILE OF THIS SPLIT INTO BUFFER 0 ---
+    if (own_tiles > 0u) {
+        let m_a0 = tile_begin * 16u + load_a_m;
+        if (m_a0 < u.M) {
+            let base_a = m_a0 * u.K + global_a_k;
+            if (global_a_k + 3u < u.K) {
+                tile_a_trans[0][load_a_k + 0u][load_a_m] = A[base_a + 0u];
+                tile_a_trans[0][load_a_k + 1u][load_a_m] = A[base_a + 1u];
+                tile_a_trans[0][load_a_k + 2u][load_a_m] = A[base_a + 2u];
+                tile_a_trans[0][load_a_k + 3u][load_a_m] = A[base_a + 3u];
+            } else {
+                tile_a_trans[0][load_a_k + 0u][load_a_m] = select(0.0, A[base_a + 0u], global_a_k + 0u < u.K);
+                tile_a_trans[0][load_a_k + 1u][load_a_m] = select(0.0, A[base_a + 1u], global_a_k + 1u < u.K);
+                tile_a_trans[0][load_a_k + 2u][load_a_m] = select(0.0, A[base_a + 2u], global_a_k + 2u < u.K);
+                tile_a_trans[0][load_a_k + 3u][load_a_m] = select(0.0, A[base_a + 3u], global_a_k + 3u < u.K);
+            }
+        } else {
+            tile_a_trans[0][load_a_k + 0u][load_a_m] = 0.0;
+            tile_a_trans[0][load_a_k + 1u][load_a_m] = 0.0;
+            tile_a_trans[0][load_a_k + 2u][load_a_m] = 0.0;
+            tile_a_trans[0][load_a_k + 3u][load_a_m] = 0.0;
+        }
+
+        let m_dc0 = tile_begin * 16u + load_dc_m;
+        if (m_dc0 < u.M) {
+            let base_dc = m_dc0 * u.N + global_dc_n;
+            if (global_dc_n + 3u < u.N) {
+                tile_dc[0][load_dc_m][load_dc_n_v4] = vec4<f32>(
+                    dC[base_dc + 0u],
+                    dC[base_dc + 1u],
+                    dC[base_dc + 2u],
+                    dC[base_dc + 3u]
+                );
+            } else {
+                tile_dc[0][load_dc_m][load_dc_n_v4] = vec4<f32>(
+                    select(0.0, dC[base_dc + 0u], global_dc_n + 0u < u.N),
+                    select(0.0, dC[base_dc + 1u], global_dc_n + 1u < u.N),
+                    select(0.0, dC[base_dc + 2u], global_dc_n + 2u < u.N),
+                    select(0.0, dC[base_dc + 3u], global_dc_n + 3u < u.N)
+                );
+            }
+        } else {
+            tile_dc[0][load_dc_m][load_dc_n_v4] = vec4<f32>(0.0);
+        }
+    }
+
+    workgroupBarrier();
+
+    let row_sub = local_id.y * 4u;
+    let col_v4 = local_id.x;
+
+    // --- MAIN PING-PONG PIPELINE OVER THIS SPLIT'S TILES ---
+    for (var i = 0u; i < own_tiles; i = i + 1u) {
+        let read_buf = i % 2u;
+        let write_buf = (i + 1u) % 2u;
+
+        var next_a0: f32 = 0.0;
+        var next_a1: f32 = 0.0;
+        var next_a2: f32 = 0.0;
+        var next_a3: f32 = 0.0;
+        var next_dc_vec: vec4<f32> = vec4<f32>(0.0);
+
+        let next_i = i + 1u;
+        if (next_i < own_tiles) {
+            let next_m_a = tile_begin + next_i;
+            let m_a = next_m_a * 16u + load_a_m;
+            if (m_a < u.M) {
+                let base_a = m_a * u.K + global_a_k;
+                if (global_a_k + 3u < u.K) {
+                    next_a0 = A[base_a + 0u];
+                    next_a1 = A[base_a + 1u];
+                    next_a2 = A[base_a + 2u];
+                    next_a3 = A[base_a + 3u];
+                } else {
+                    next_a0 = select(0.0, A[base_a + 0u], global_a_k + 0u < u.K);
+                    next_a1 = select(0.0, A[base_a + 1u], global_a_k + 1u < u.K);
+                    next_a2 = select(0.0, A[base_a + 2u], global_a_k + 2u < u.K);
+                    next_a3 = select(0.0, A[base_a + 3u], global_a_k + 3u < u.K);
+                }
+            }
+
+            let m_dc = next_m_a * 16u + load_dc_m;
+            if (m_dc < u.M) {
+                let base_dc = m_dc * u.N + global_dc_n;
+                if (global_dc_n + 3u < u.N) {
+                    next_dc_vec = vec4<f32>(
+                        dC[base_dc + 0u],
+                        dC[base_dc + 1u],
+                        dC[base_dc + 2u],
+                        dC[base_dc + 3u]
+                    );
+                } else {
+                    next_dc_vec = vec4<f32>(
+                        select(0.0, dC[base_dc + 0u], global_dc_n + 0u < u.N),
+                        select(0.0, dC[base_dc + 1u], global_dc_n + 1u < u.N),
+                        select(0.0, dC[base_dc + 2u], global_dc_n + 2u < u.N),
+                        select(0.0, dC[base_dc + 3u], global_dc_n + 3u < u.N)
+                    );
+                }
+            }
+        }
+
+        for (var m = 0u; m < 16u; m = m + 1u) {
+            let dc_vec = tile_dc[read_buf][m][col_v4];
+            let a0 = tile_a_trans[read_buf][row_sub + 0u][m];
+            let a1 = tile_a_trans[read_buf][row_sub + 1u][m];
+            let a2 = tile_a_trans[read_buf][row_sub + 2u][m];
+            let a3 = tile_a_trans[read_buf][row_sub + 3u][m];
+
+            acc0 = fma(vec4<f32>(a0), dc_vec, acc0);
+            acc1 = fma(vec4<f32>(a1), dc_vec, acc1);
+            acc2 = fma(vec4<f32>(a2), dc_vec, acc2);
+            acc3 = fma(vec4<f32>(a3), dc_vec, acc3);
+        }
+
+        tile_a_trans[write_buf][load_a_k + 0u][load_a_m] = next_a0;
+        tile_a_trans[write_buf][load_a_k + 1u][load_a_m] = next_a1;
+        tile_a_trans[write_buf][load_a_k + 2u][load_a_m] = next_a2;
+        tile_a_trans[write_buf][load_a_k + 3u][load_a_m] = next_a3;
+
+        tile_dc[write_buf][load_dc_m][load_dc_n_v4] = next_dc_vec;
+
+        workgroupBarrier();
+    }
+
+    let out_r0 = group_id.y * 64u + local_id.y * 4u + 0u;
+    let out_r1 = group_id.y * 64u + local_id.y * 4u + 1u;
+    let out_r2 = group_id.y * 64u + local_id.y * 4u + 2u;
+    let out_r3 = group_id.y * 64u + local_id.y * 4u + 3u;
+    let out_c  = group_id.x * 64u + local_id.x * 4u;
+
+    // Every split writes its whole slice, zero tiles included, so the reduce never reads stale
+    // partials from the previous step.
+    let slice = split * u.K * u.N;
+    if (out_r0 < u.K) {
+        if (out_c + 0u < u.N) { partials[slice + out_r0 * u.N + out_c + 0u] = acc0.x; }
+        if (out_c + 1u < u.N) { partials[slice + out_r0 * u.N + out_c + 1u] = acc0.y; }
+        if (out_c + 2u < u.N) { partials[slice + out_r0 * u.N + out_c + 2u] = acc0.z; }
+        if (out_c + 3u < u.N) { partials[slice + out_r0 * u.N + out_c + 3u] = acc0.w; }
+    }
+    if (out_r1 < u.K) {
+        if (out_c + 0u < u.N) { partials[slice + out_r1 * u.N + out_c + 0u] = acc1.x; }
+        if (out_c + 1u < u.N) { partials[slice + out_r1 * u.N + out_c + 1u] = acc1.y; }
+        if (out_c + 2u < u.N) { partials[slice + out_r1 * u.N + out_c + 2u] = acc1.z; }
+        if (out_c + 3u < u.N) { partials[slice + out_r1 * u.N + out_c + 3u] = acc1.w; }
+    }
+    if (out_r2 < u.K) {
+        if (out_c + 0u < u.N) { partials[slice + out_r2 * u.N + out_c + 0u] = acc2.x; }
+        if (out_c + 1u < u.N) { partials[slice + out_r2 * u.N + out_c + 1u] = acc2.y; }
+        if (out_c + 2u < u.N) { partials[slice + out_r2 * u.N + out_c + 2u] = acc2.z; }
+        if (out_c + 3u < u.N) { partials[slice + out_r2 * u.N + out_c + 3u] = acc2.w; }
+    }
+    if (out_r3 < u.K) {
+        if (out_c + 0u < u.N) { partials[slice + out_r3 * u.N + out_c + 0u] = acc3.x; }
+        if (out_c + 1u < u.N) { partials[slice + out_r3 * u.N + out_c + 1u] = acc3.y; }
+        if (out_c + 2u < u.N) { partials[slice + out_r3 * u.N + out_c + 2u] = acc3.z; }
+        if (out_c + 3u < u.N) { partials[slice + out_r3 * u.N + out_c + 3u] = acc3.w; }
+    }
+}
+"#;
+
+/// Deterministic tree reduce of the split partials: `dB[k*n] = sum_s partials[s][k*n]`, added
+/// in ascending split order so the result is the same on every run. The partials binding is
+/// declared `read_write` because it shares the six-entry dB layout with the kernel that writes
+/// it; this pass only reads it.
+pub(crate) const GEMM_BACKWARD_B_REDUCE_WGSL: &str = r#"
+struct Uniforms {
+    splits: u32,
+    K: u32,
+    N: u32,
+    _pad: u32,
+};
+
+@group(0) @binding(3) var<storage, read_write> partials: array<f32>;
+@group(0) @binding(4) var<storage, read_write> dB: array<f32>;
+@group(0) @binding(5) var<uniform> u: Uniforms;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(workgroup_id) group_id: vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>
+) {
+    let count = u.K * u.N;
+    let tid = (group_id.y * 32768u + group_id.x) * 64u + local_id.x;
+    if (tid >= count) {
+        return;
+    }
+
+    var acc: f32 = 0.0;
+    for (var s = 0u; s < u.splits; s = s + 1u) {
+        acc = acc + partials[s * count + tid];
+    }
+    dB[tid] = acc;
+}
+"#;
+
 /// Selectable forward GEMM implementations. Both share the same bind group layout,
-/// so call sites only need to pick a pipeline and a matching dispatch grid.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GemmVariant {
     /// 64x64 workgroup tile, 4x4 per-thread tile (16 accumulators). Handles any shape.
@@ -1272,5 +1532,47 @@ impl GemmVariant {
         } else {
             Self::V1
         }
+    }
+
+    /// Splits of the `m` reduction the split-K `dB` kernel runs with, or `None` when the plain
+    /// kernel is the right one.
+    ///
+    /// `dB`'s output is the weight, so its grid is the smallest of the step and the reduction
+    /// does not scale with it: every workgroup walks all `m` rows itself. Measured on the
+    /// reference model (step 40, `PERF.md` section 7), the same 64x64 kernel runs at
+    ///
+    /// ```text
+    /// grid  9 workgroups  539 GFLOPS   (Out,  192x192)
+    /// grid 24            1412          (Down, 512x192)
+    /// grid 27            1598          (QKV,  192x576)
+    /// grid 48            2009          (Gate-Up, 192x1024)
+    /// grid 96            2955          (LM head, 192x2048)
+    /// ```
+    ///
+    /// so the cut is one workgroup per compute unit: below it the reduction is split, at and
+    /// above it the plain kernel already has a wave per CU and splitting only adds a pass. That
+    /// selects `Out`, `QKV` and `Down` in the reference model and leaves `Gate-Up` and the LM
+    /// head alone. `m / 16 >= 4 * 16` keeps the split to products whose reduction is long enough
+    /// to leave every group a real loop.
+    ///
+    /// `POLARIS_GEMM` disables the split so that an A/B run compares tiles and nothing else.
+    pub fn db_split_factor(m: usize, k: usize, n: usize) -> Option<u32> {
+        const COMPUTE_UNITS: usize = 36;
+        const SPLITS: u32 = 4;
+        // Opt-in until the reduce tree is proven against the CPU reference. The rule below is
+        // measured, the arithmetic is not yet: `split_k_backward_b_matches_cpu` reproduces a
+        // completely wrong tile at 1024x64x64, and a training path may not run on a kernel whose
+        // own test fails. POLARIS_SPLIT_K=1 turns it on for exactly that test.
+        if std::env::var("POLARIS_SPLIT_K").is_err() {
+            return None;
+        }
+        if Self::forced().is_some() {
+            return None;
+        }
+        let grid = k.div_ceil(Self::V1.block_rows()) * n.div_ceil(Self::V1.block_cols());
+        if grid >= COMPUTE_UNITS || m / 16 < 4 * 16 {
+            return None;
+        }
+        Some(SPLITS)
     }
 }

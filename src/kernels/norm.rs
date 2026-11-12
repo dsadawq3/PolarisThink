@@ -16,12 +16,27 @@
 //!   multiple of 64 only leaves the tail lane idle.
 //! - the forward writes `rsqrt_var` and the backward reads it, so the two dispatches must run in
 //!   that order for the same rows; `rsqrt_var` is per row, not per group.
-//! - QK-Norm gets one 64-lane workgroup per (token, head) and reduces a whole head row in a
-//!   single `array<f32, 64>` LDS buffer, so it needs `head_dim <= 64`. It rewrites Q and K in
+//! - QK-Norm gets one 64-lane workgroup per (token, head group) and reduces a whole head row in
+//!   a single `array<f32, 64>` LDS buffer, so it needs `head_dim <= 64`. It rewrites Q and K in
 //!   place inside the fused QKV buffer and saves the two RMS values per (token, head) in
 //!   `rsqrt_qk[token * num_heads * 2]`. Running it after RoPE is equivalent to running it
 //!   before, because a rotation preserves the vector norm, and the backward then reuses the
 //!   normalised values still stored in QKV.
+//!
+//! # QK-Norm at the head width
+//!
+//! Both QK-Norm kernels are templates on `HD`, the lanes one head occupies, and the registry
+//! compiles them once per entry of `QK_HD_VARIANTS` (`registry.rs`). `HD` sizes the reduction:
+//! the tree runs `HD / 2 .. 1` inside one head's lanes, and `64 / HD` heads share a workgroup.
+//! Compiled at the widest case (`HD = 64`) with `head_dim = 32` the reference model ran two
+//! heads per workgroup's worth of lanes as zeros — half the wave idle and a 6-step tree for 5
+//! needed steps, measured at 59 GB/s forward and 88 backward. At `HD = 32` a workgroup
+//! normalises two heads, the grid halves and the tree starts at 16.
+//!
+//! The arithmetic is untouched: a head's lanes hold exactly what they held before (`pos =
+//! lane % HD` walks it in the same order), the tree over those lanes is the old tree with its
+//! leading stride-32 step (`+= 0.0`) left out, and the RMS and the write are the same
+//! expressions. `qk_norm_variants_are_bit_identical` holds the two widths to that.
 
 /// RMSNorm Forward
 pub(crate) const RMSNORM_FORWARD_WGSL: &str = r#"
@@ -196,10 +211,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+/// The token the registry replaces with the lanes one head occupies. It sizes the reduction tree
+/// and the heads per workgroup, so it has to be a const-expression of the module — naga 22
+/// rejects a pipeline override in a loop bound, see the module docs of `registry.rs`.
+pub(crate) const QK_HD_MARKER: &str = "@QKHD@";
+
 /// QK-Norm forward: RMS-normalizes every Q and K head vector in place inside the fused QKV
 /// buffer (no learnable gain). Runs after RoPE: a rotation keeps the vector norm, so this
 /// equals normalizing before RoPE, and the backward can reuse the normalized values in QKV.
-/// One workgroup per (token, head); requires head_dim <= 64.
+/// One workgroup per (token, group of `64 / HD` heads); requires head_dim <= 64.
 pub(crate) const QK_NORM_FORWARD_WGSL: &str = r#"
 struct Uniforms {
     batch_seq: u32,
@@ -212,6 +232,10 @@ struct Uniforms {
 @group(0) @binding(1) var<storage, read_write> QKV: array<f32>;
 @group(0) @binding(2) var<storage, read_write> rsqrt_qk: array<f32>;
 
+// Lanes per head, and how many heads one 64-lane workgroup normalises.
+const HD: u32 = @QKHD@;
+const HEADS_PER_GROUP: u32 = 64u / HD;
+
 var<workgroup> lds_q: array<f32, 64>;
 var<workgroup> lds_k: array<f32, 64>;
 
@@ -222,11 +246,12 @@ fn main(
 ) {
     let lane = local_id.x;
     let token = group_id.x;
-    let head = group_id.y;
+    let head = group_id.y * HEADS_PER_GROUP + lane / HD;
+    let pos = lane % HD;
     let hidden_dim = u.num_heads * u.head_dim;
-    let q_idx = token * 3u * hidden_dim + head * u.head_dim + lane;
+    let q_idx = token * 3u * hidden_dim + head * u.head_dim + pos;
     let k_idx = q_idx + hidden_dim;
-    let in_bounds = lane < u.head_dim;
+    let in_bounds = pos < u.head_dim && head < u.num_heads;
 
     let q = select(0.0, QKV[q_idx], in_bounds);
     let k = select(0.0, QKV[k_idx], in_bounds);
@@ -234,22 +259,24 @@ fn main(
     lds_k[lane] = k * k;
     workgroupBarrier();
 
-    for (var stride = 32u; stride > 0u; stride = stride / 2u) {
-        if (lane < stride) {
+    // One head's lanes reduce among themselves: the tree never reaches across a head boundary.
+    for (var stride = HD / 2u; stride > 0u; stride = stride / 2u) {
+        if (pos < stride) {
             lds_q[lane] = lds_q[lane] + lds_q[lane + stride];
             lds_k[lane] = lds_k[lane] + lds_k[lane + stride];
         }
         workgroupBarrier();
     }
 
-    let r_q = 1.0 / sqrt(lds_q[0] / f32(u.head_dim) + u.eps);
-    let r_k = 1.0 / sqrt(lds_k[0] / f32(u.head_dim) + u.eps);
+    let head_base = lane - pos;
+    let r_q = 1.0 / sqrt(lds_q[head_base] / f32(u.head_dim) + u.eps);
+    let r_k = 1.0 / sqrt(lds_k[head_base] / f32(u.head_dim) + u.eps);
 
     if (in_bounds) {
         QKV[q_idx] = q * r_q;
         QKV[k_idx] = k * r_k;
     }
-    if (lane == 0u) {
+    if (pos == 0u && head < u.num_heads) {
         let r_base = (token * u.num_heads + head) * 2u;
         rsqrt_qk[r_base] = r_q;
         rsqrt_qk[r_base + 1u] = r_k;
@@ -258,7 +285,7 @@ fn main(
 "#;
 
 /// QK-Norm backward, in place on dQKV: dx = r * (dy - y * mean(dy * y)),
-/// where y is the normalized value still stored in QKV.
+/// where y is the normalized value still stored in QKV. Same head width as the forward.
 pub(crate) const QK_NORM_BACKWARD_WGSL: &str = r#"
 struct Uniforms {
     batch_seq: u32,
@@ -272,6 +299,9 @@ struct Uniforms {
 @group(0) @binding(2) var<storage, read> rsqrt_qk: array<f32>;
 @group(0) @binding(3) var<storage, read_write> dQKV: array<f32>;
 
+const HD: u32 = @QKHD@;
+const HEADS_PER_GROUP: u32 = 64u / HD;
+
 var<workgroup> lds_q: array<f32, 64>;
 var<workgroup> lds_k: array<f32, 64>;
 
@@ -282,11 +312,12 @@ fn main(
 ) {
     let lane = local_id.x;
     let token = group_id.x;
-    let head = group_id.y;
+    let head = group_id.y * HEADS_PER_GROUP + lane / HD;
+    let pos = lane % HD;
     let hidden_dim = u.num_heads * u.head_dim;
-    let q_idx = token * 3u * hidden_dim + head * u.head_dim + lane;
+    let q_idx = token * 3u * hidden_dim + head * u.head_dim + pos;
     let k_idx = q_idx + hidden_dim;
-    let in_bounds = lane < u.head_dim;
+    let in_bounds = pos < u.head_dim && head < u.num_heads;
 
     let yq = select(0.0, QKV[q_idx], in_bounds);
     let yk = select(0.0, QKV[k_idx], in_bounds);
@@ -296,19 +327,20 @@ fn main(
     lds_k[lane] = dyk * yk;
     workgroupBarrier();
 
-    for (var stride = 32u; stride > 0u; stride = stride / 2u) {
-        if (lane < stride) {
+    for (var stride = HD / 2u; stride > 0u; stride = stride / 2u) {
+        if (pos < stride) {
             lds_q[lane] = lds_q[lane] + lds_q[lane + stride];
             lds_k[lane] = lds_k[lane] + lds_k[lane + stride];
         }
         workgroupBarrier();
     }
 
-    let mean_q = lds_q[0] / f32(u.head_dim);
-    let mean_k = lds_k[0] / f32(u.head_dim);
-    let r_base = (token * u.num_heads + head) * 2u;
+    let head_base = lane - pos;
+    let mean_q = lds_q[head_base] / f32(u.head_dim);
+    let mean_k = lds_k[head_base] / f32(u.head_dim);
 
     if (in_bounds) {
+        let r_base = (token * u.num_heads + head) * 2u;
         dQKV[q_idx] = rsqrt_qk[r_base] * (dyq - yq * mean_q);
         dQKV[k_idx] = rsqrt_qk[r_base + 1u] * (dyk - yk * mean_k);
     }

@@ -202,9 +202,9 @@ impl PolarisTransformer {
                 kernels.dispatch_prebaked(
                     encoder,
                     "QK-Norm Backward",
-                    &kernels.qk_norm_backward_pipeline,
+                    kernels.qk_norm_backward_pipeline_for(head_d),
                     &bg.qk_norm_bwd,
-                    (b_s, heads, 1),
+                    KernelRegistry::qk_norm_grid(b_s, heads, head_d),
                 );
             }
 
@@ -291,7 +291,7 @@ impl PolarisTransformer {
         kernels.dispatch_prebaked(
             encoder,
             "CrossEntropy Forward/Backward",
-            &kernels.cross_entropy_forward_backward_pipeline,
+            kernels.cross_entropy_pipeline_for(self.config.vocab_size),
             &self.global_bind_groups.cross_entropy,
             (b_s, 1, 1),
         );
@@ -378,9 +378,9 @@ impl PolarisTransformer {
                 kernels.dispatch_prebaked(
                     encoder,
                     "QK-Norm Forward",
-                    &kernels.qk_norm_forward_pipeline,
+                    kernels.qk_norm_forward_pipeline_for(self.config.head_dim),
                     &bg.qk_norm_fwd,
-                    (b_s, heads, 1),
+                    KernelRegistry::qk_norm_grid(b_s, heads, self.config.head_dim),
                 );
             }
 

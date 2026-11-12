@@ -22,6 +22,8 @@ struct Prebake<'a> {
     grad_sq: &'a GpuBuffer,
     /// RMSNorm backward writes one dgamma partial per row group; every norm reuses this
     norm_partials: GpuBuffer,
+    /// The split-K `dB` partials, shared by every `dB` node that splits.
+    db_split_scratch: &'a GpuBuffer,
     gamma_sum_uniform: wgpu::Buffer,
 }
 
@@ -117,6 +119,11 @@ impl<'a> Prebake<'a> {
 
     /// `dB[k x n] = A[b_s x k]^T * dC[b_s x n]`, the weight-gradient GEMM: `a` is the forward
     /// input of the projection and `dc` the gradient flowing out of it.
+    ///
+    /// A shape the split reduction applies to binds two more entries: the shared partial buffer
+    /// at 4 and, at 5, the uniform that tells the tree reduce how many slices to add. Both the
+    /// node's bind group and the dispatch helper read the rule from
+    /// `KernelRegistry::db_split_factor`, so the layout and the pipeline always agree.
     fn gemm_bwd_b_bg(
         &self,
         node: &str,
@@ -127,7 +134,17 @@ impl<'a> Prebake<'a> {
         db: &wgpu::Buffer,
     ) -> BindGroup {
         let u = self.uniform(node, &self.gemm_uniforms(k, n));
-        self.bind(node, &self.kernels.gemm_backward_b_layout(k, n), &[&u, a, dc, db])
+        let layout = self.kernels.gemm_backward_b_layout(self.b_s, k, n);
+        match KernelRegistry::db_split_factor(self.b_s, k, n) {
+            Some(splits) => {
+                let u_reduce = self.uniform(
+                    &format!("{node}_reduce"),
+                    &GemmUniforms { m: splits, k: k as u32, n: n as u32, _pad: 0 },
+                );
+                self.bind(node, &layout, &[&u, a, dc, db, &self.db_split_scratch.buffer, &u_reduce])
+            }
+            None => self.bind(node, &layout, &[&u, a, dc, db]),
+        }
     }
 
     /// `m` is always the token count, `k` the reduction length and `n` the output width.
@@ -316,13 +333,13 @@ fn prebake_layer(
     });
     let qk_norm_fwd = make_bind_group(
         dev,
-        &kernels.qk_norm_forward_pipeline.get_bind_group_layout(0),
+        &kernels.qk_norm_forward_pipeline_for(head_d).get_bind_group_layout(0),
         "qk_norm_fwd_bg",
         &[&u_qk_norm, &acts.qkv.buffer, &acts.rsqrt_qk.buffer],
     );
     let qk_norm_bwd = make_bind_group(
         dev,
-        &kernels.qk_norm_backward_pipeline.get_bind_group_layout(0),
+        &kernels.qk_norm_backward_pipeline_for(head_d).get_bind_group_layout(0),
         "qk_norm_bwd_bg",
         &[&u_qk_norm, &acts.qkv.buffer, &acts.rsqrt_qk.buffer, &acts.d_qkv.buffer],
     );
@@ -726,7 +743,7 @@ fn prebake_global(
     });
     let cross_entropy = make_bind_group(
         dev,
-        &kernels.cross_entropy_forward_backward_pipeline.get_bind_group_layout(0),
+        &kernels.cross_entropy_layout(vocab),
         "cross_entropy_bg",
         &[&u_ce, &tensors.logits.buffer, &tensors.target_buf.buffer, &tensors.d_logits.buffer, &tensors.loss_scalar.buffer],
     );
@@ -877,6 +894,15 @@ impl PolarisTransformer {
 
         // 5. Context for the pre-bake helpers: shared scratch and the model dimensions
         let norm_groups = b_s.div_ceil(RMSNORM_BWD_ROWS);
+        // The split-K `dB` partials: one `k x n` slice per split, shared by every node that
+        // splits — the passes are ordered, so no two are ever in flight. `db_split_factor` is
+        // the rule the dispatcher applies, so this always covers the split that runs.
+        let db_partials = [(d, 3 * d), (d, d), (d, 2 * config.intermediate_dim), (config.intermediate_dim, d), (d, vocab)]
+            .iter()
+            .filter_map(|&(k, n)| KernelRegistry::db_split_factor(b_s, k, n).map(|s| s as usize * k * n))
+            .max()
+            .unwrap_or(1);
+        let db_split_scratch = engine.create_buffer("db_split_partials", db_partials);
         let ctx = Prebake {
             engine,
             kernels,
@@ -885,6 +911,7 @@ impl PolarisTransformer {
             b_s,
             grad_sq: &grad_sq,
             norm_partials: engine.create_buffer("norm_dgamma_partials", norm_groups * d),
+            db_split_scratch: &db_split_scratch,
             gamma_sum_uniform: make_uniform_buf(&engine.device, "u_gamma_sum", &ColumnSumUniforms {
                 rows: norm_groups as u32,
                 cols: d as u32,

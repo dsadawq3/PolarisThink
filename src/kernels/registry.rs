@@ -3,17 +3,17 @@
 //!
 //! # Pipeline families
 //!
-//! The registry holds 38 compute pipelines in six groups, each compiled by one private
+//! The registry holds 44 compute pipelines in six groups, each compiled by one private
 //! helper in `KernelRegistry::new`:
 //!
 //! | group | count | what it computes |
 //! |---|---|---|
-//! | `GemmPipelines` | 6 | `C = A * B` forward, `dA = dC * B^T` and `dB = A^T * dC`, in two tile variants |
+//! | `GemmPipelines` | 8 | `C = A * B` forward and `dA = dC * B^T` in two tile variants, `dB = A^T * dC` in two tile variants plus a split reduction and its tree reduce |
 //! | `EmbedPipelines` | 2 | token lookup into the embedding table, and its scatter-add gradient |
-//! | `NormPipelines` | 5 | RMSNorm forward/backward, QK-Norm forward/backward, dgamma column sum |
+//! | `NormPipelines` | 7 | RMSNorm forward/backward, QK-Norm forward/backward at two head widths, dgamma column sum |
 //! | `AttnPipelines` | 10 | causal flash-attention forward plus the dQ, dK and dV passes and the cached single-row decode pass, at two head widths |
 //! | `OptimPipelines` | 5 | AdamW, the three Muon passes, and the Newton-Schulz `axpby` term |
-//! | `ElementwisePipelines` | 10 | RoPE (batched and at an explicit position), the KV-cache append, SwiGLU forward/backward, cross-entropy, residual add, grad-sq-norm, depth-mix axpby and dot |
+//! | `ElementwisePipelines` | 12 | RoPE (batched and at an explicit position), the KV-cache append, SwiGLU forward/backward, cross-entropy (streaming and two register widths), residual add, grad-sq-norm, depth-mix axpby and dot |
 //!
 //! Compilation order inside `new` is the order of these calls; the pipelines do not depend on
 //! each other, so the order only affects which shader the driver reports first in a log.
@@ -39,8 +39,21 @@
 //! `PipelineLayout` built from that same object. A bind group baked for one width therefore binds
 //! to all of them, which is what lets `nn/builder.rs` keep one bind group per node.
 //!
-//! # Why the scalar and the float4 GEMM both exist
+//! QK-Norm is specialised the same way and for the same class of waste, on `QK_HD_VARIANTS`: at
+//! `head_dim = 32` the fixed 64-lane kernel reduced 32 real values and 32 zeros in a 6-step
+//! tree, with half the wave idle. The narrow variant reduces one head per 32-lane group, two
+//! heads per workgroup, in a 5-step tree, and `qk_norm_grid` halves the grid to match.
 //!
+//! # Why cross-entropy is compiled per row width
+//!
+//! The register cross-entropy keeps a whole logits row in `CE_VC_VARIANTS[i]` registers per lane
+//! and takes the max, the sum of `exp` and the gradient from them, so `VC` sizes a register
+//! array and is substituted into the template for the same reason `HD4` is: an array length
+//! cannot be a pipeline override on naga 22. A vocabulary wider than every variant streams the
+//! row three times with the plain kernel; `cross_entropy_pipeline_for(vocab_size)` is the only
+//! place that decides, and every variant shares the streaming kernel's bind group layout.
+//!
+//! # Why the scalar and the float4 GEMM both exist
 //! Both forward kernels share one bind group layout byte for byte (`M, K, N` uniform, then
 //! `A`, `B`, `C` as storage buffers), so a bind group built for one is valid for the other and
 //! only the pipeline and the dispatch grid change.
@@ -81,11 +94,13 @@ use super::attention::{
 use super::common::dispatch_1d_safe;
 use super::embed::{EMBEDDING_BACKWARD_WGSL, EMBEDDING_FORWARD_WGSL};
 use super::gemm::*;
-use super::loss::{CROSS_ENTROPY_WGSL, GRAD_SQNORM_WGSL};
+use super::loss::{
+    CE_VC_MARKER, CROSS_ENTROPY_REGISTER_WGSL, CROSS_ENTROPY_WGSL, GRAD_SQNORM_WGSL,
+};
 use super::mix::{ADD_TENSORS_WGSL, MIX_AXPBY_WGSL, MIX_DOT_WGSL};
 use super::norm::{
-    COLUMN_SUM_WGSL, QK_NORM_BACKWARD_WGSL, QK_NORM_FORWARD_WGSL, RMSNORM_BACKWARD_WGSL,
-    RMSNORM_FORWARD_WGSL,
+    COLUMN_SUM_WGSL, QK_HD_MARKER, QK_NORM_BACKWARD_WGSL, QK_NORM_FORWARD_WGSL,
+    RMSNORM_BACKWARD_WGSL, RMSNORM_FORWARD_WGSL,
 };
 use super::optim::{
     ADAMW_WGSL, AXPBY_WGSL, MUON_MOMENTUM_WGSL, MUON_UPDATE_WGSL, SCALE_BY_INV_NORM_WGSL,
@@ -104,6 +119,10 @@ pub struct KernelRegistry {
     pub gemm_backward_b_pipeline: ComputePipeline,
     pub gemm_backward_a_v3_pipeline: ComputePipeline,
     pub gemm_backward_b_v3_pipeline: ComputePipeline,
+    /// The split reduction of the narrow `dB` products and the tree reduce that folds its
+    /// partials; both are dispatched by `dispatch_gemm_backward_b`.
+    gemm_backward_b_split_pipeline: ComputePipeline,
+    gemm_reduce_pipeline: ComputePipeline,
     pub embedding_forward_pipeline: ComputePipeline,
     pub embedding_backward_pipeline: ComputePipeline,
     pub rmsnorm_forward_pipeline: ComputePipeline,
@@ -112,6 +131,9 @@ pub struct KernelRegistry {
     pub swiglu_forward_pipeline: ComputePipeline,
     pub swiglu_backward_pipeline: ComputePipeline,
     pub cross_entropy_forward_backward_pipeline: ComputePipeline,
+    /// The same cross-entropy with the logits row in registers, one pipeline per entry of
+    /// [`CE_VC_VARIANTS`]. Reach it through `cross_entropy_pipeline_for(vocab_size)`.
+    cross_entropy_register: Vec<ComputePipeline>,
     pub adamw_pipeline: ComputePipeline,
     pub add_tensors_pipeline: ComputePipeline,
     pub attn_forward_pipeline: ComputePipeline,
@@ -127,6 +149,9 @@ pub struct KernelRegistry {
     pub attn_decode_pipeline: ComputePipeline,
     pub qk_norm_forward_pipeline: ComputePipeline,
     pub qk_norm_backward_pipeline: ComputePipeline,
+    /// The two QK-Norm kernels compiled for the narrow head width; the plain fields above hold
+    /// the widest. Reach both through `qk_norm_*_pipeline_for(head_dim)`.
+    qk_norm_narrow: QkNormPipelines,
     pub grad_sqnorm_pipeline: ComputePipeline,
     pub column_sum_pipeline: ComputePipeline,
     pub muon_momentum_pipeline: ComputePipeline,
@@ -154,6 +179,11 @@ struct GpuProfiler {
 
 const PROFILER_MAX_PASSES: u32 = 2048;
 
+/// The profiler label of the tree reduce that folds a split `dB` into the weight gradient. One
+/// label for every product, so the pass table shows the reduce of the whole step in one row; the
+/// split pass that precedes it carries the node's own label.
+const DB_SPLIT_REDUCE_LABEL: &str = "dB Split-K Reduce";
+
 /// The head widths, in vec4 units (`head_dim / 4`), that every attention kernel is compiled for,
 /// narrowest first. `head_dim = 32`, the reference model, is the narrow one; a model whose
 /// `head_dim / 4` falls between two entries runs on the next wider one and leaves its tail lanes
@@ -163,6 +193,84 @@ pub const ATTN_HD4_VARIANTS: [u32; 2] = [8, 16];
 /// The width the plain `attn_*_pipeline` fields hold: the widest, so every caller that does not
 /// know the model's head width keeps the kernel that works for any `head_dim` up to 64.
 const ATTN_HD4_WIDEST: u32 = ATTN_HD4_VARIANTS[ATTN_HD4_VARIANTS.len() - 1];
+
+/// The values per lane every cross-entropy register variant is compiled for, narrowest first.
+/// A row wider than `64 * vc` runs the streaming kernel instead: at `vc = 32` a lane holds the
+/// 32 floats of a 2048-row vocabulary, which is the reference model's table, and `vc = 64`
+/// covers 4096. Both are compiled once at startup; the choice is per model, by vocabulary.
+pub const CE_VC_VARIANTS: [u32; 2] = [32, 64];
+
+/// The head widths, in floats, that both QK-Norm kernels are compiled for, narrowest first.
+/// `head_dim = 32`, the reference model, is the narrow one: a 64-lane workgroup normalises two
+/// heads at that width. A model whose width falls between two entries runs on the next wider
+/// one, whose workgroup normalises fewer heads and leaves that head's tail lanes at zero — the
+/// same arithmetic the single fixed kernel did, for any width up to 64.
+pub const QK_HD_VARIANTS: [u32; 2] = [32, 64];
+
+/// The width the plain `qk_norm_*_pipeline` fields hold: the widest, so one workgroup is one
+/// head and every caller that does not know the model's head width keeps working.
+const QK_HD_WIDEST: u32 = QK_HD_VARIANTS[QK_HD_VARIANTS.len() - 1];
+
+impl KernelRegistry {
+    /// The narrowest cross-entropy variant whose register row still holds the whole vocabulary,
+    /// or `None` when the table is wider than every variant and the row has to be streamed.
+    /// `vocab_size` is a multiple of 4 (`ModelConfig::validate`), not of 64, so the last lane
+    /// of a variant's row may be partly empty.
+    fn ce_variant(vocab_size: usize) -> Option<usize> {
+        let vc_needed = (vocab_size as u32).div_ceil(64);
+        CE_VC_VARIANTS.iter().position(|&vc| vc >= vc_needed)
+    }
+
+    /// The cross-entropy kernel for a vocabulary of `vocab_size` rows of logits: the register
+    /// variant when one holds the row, the three-read streaming kernel otherwise. Both declare
+    /// the same five bindings, so the model's bind group works for either.
+    pub fn cross_entropy_pipeline_for(&self, vocab_size: usize) -> &ComputePipeline {
+        match Self::ce_variant(vocab_size) {
+            Some(i) => &self.cross_entropy_register[i],
+            None => &self.cross_entropy_forward_backward_pipeline,
+        }
+    }
+
+    /// Bind group layout of the cross-entropy kernel that `cross_entropy_pipeline_for` will
+    /// pick. All variants were compiled against this one layout object.
+    pub fn cross_entropy_layout(&self, vocab_size: usize) -> BindGroupLayout {
+        self.cross_entropy_pipeline_for(vocab_size).get_bind_group_layout(0)
+    }
+
+    /// The QK-Norm variant a model with `head_dim` runs: the narrowest width that still holds a
+    /// head. `ModelConfig` has already rejected `head_dim > 64`; a width above every variant
+    /// falls back to the widest, which is the kernel that works for any width up to 64.
+    fn qk_variant(head_dim: usize) -> usize {
+        QK_HD_VARIANTS
+            .iter()
+            .position(|&v| v as usize >= head_dim)
+            .unwrap_or(QK_HD_VARIANTS.len() - 1)
+    }
+
+    /// The QK-Norm forward kernel for a model with `head_dim` (see [`QK_HD_VARIANTS`]).
+    pub fn qk_norm_forward_pipeline_for(&self, head_dim: usize) -> &ComputePipeline {
+        match Self::qk_variant(head_dim) {
+            0 => &self.qk_norm_narrow.forward,
+            _ => &self.qk_norm_forward_pipeline,
+        }
+    }
+
+    /// The QK-Norm backward kernel for a model with `head_dim`.
+    pub fn qk_norm_backward_pipeline_for(&self, head_dim: usize) -> &ComputePipeline {
+        match Self::qk_variant(head_dim) {
+            0 => &self.qk_norm_narrow.backward,
+            _ => &self.qk_norm_backward_pipeline,
+        }
+    }
+
+    /// Dispatch grid for both QK-Norm directions: one workgroup per `(token, head group)`, where
+    /// a group is `64 / HD` heads of the variant the model runs. `x` is the token, so the grid
+    /// is the same shape the old one-head-per-workgroup kernel took with `y = num_heads`.
+    pub fn qk_norm_grid(b_s: u32, num_heads: u32, head_dim: usize) -> (u32, u32, u32) {
+        let lanes_per_head = QK_HD_VARIANTS[Self::qk_variant(head_dim)];
+        (b_s, num_heads.div_ceil(64 / lanes_per_head), 1)
+    }
+}
 
 impl KernelRegistry {
     /// The entry of [`ATTN_HD4_VARIANTS`] a model with `head_dim` runs: the narrowest variant that
@@ -275,9 +383,22 @@ impl KernelRegistry {
         self.gemm_backward_a_pipeline_for(GemmVariant::select_backward_a(k, n)).get_bind_group_layout(0)
     }
 
-    /// Bind group layout of the dB kernel that `dispatch_gemm_backward_b` will pick.
-    pub fn gemm_backward_b_layout(&self, k: usize, n: usize) -> BindGroupLayout {
-        self.gemm_backward_b_pipeline_for(GemmVariant::select_backward_b(k, n)).get_bind_group_layout(0)
+    /// Bind group layout of the `dB` kernel that `dispatch_gemm_backward_b` will pick: the
+    /// six-entry split layout (partials at binding 4, the reduce uniform at 5) for a shape the
+    /// split applies to, otherwise the plain tile kernel's four-entry layout.
+    pub fn gemm_backward_b_layout(&self, m: usize, k: usize, n: usize) -> BindGroupLayout {
+        if Self::db_split_factor(m, k, n).is_some() {
+            self.gemm_backward_b_split_pipeline.get_bind_group_layout(0)
+        } else {
+            self.gemm_backward_b_pipeline_for(GemmVariant::select_backward_b(k, n))
+                .get_bind_group_layout(0)
+        }
+    }
+
+    /// The split of the `dB` reduction `dispatch_gemm_backward_b` runs for this shape, or `None`
+    /// when the plain kernel is the right one. See `GemmVariant::db_split_factor` for the rule.
+    pub fn db_split_factor(m: usize, k: usize, n: usize) -> Option<u32> {
+        GemmVariant::db_split_factor(m, k, n)
     }
 
     /// Dispatch grid for a `rows x cols` output.
@@ -309,17 +430,40 @@ impl KernelRegistry {
         );
     }
 
-    /// Dispatches `dB[k x n] = A[m x k]^T * dC[m x n]`. `m` is the reduction length and does not
-    /// affect the dispatch grid.
+    /// Dispatches `dB[k x n] = A[m x k]^T * dC[m x n]`. `m` is the reduction length.
+    ///
+    /// When the plain kernel's grid would be smaller than one workgroup per compute unit
+    /// (`GemmVariant::db_split_factor`) the reduction is cut in four: the split pass writes one
+    /// `k x n` partial per group and a second pass adds them in ascending split order. That is a
+    /// different summation order, so `dB` is not bit-identical to the unsplit kernel — the three
+    /// products it applies to are listed, with their measured reason, next to the rule.
     pub fn dispatch_gemm_backward_b(
         &self,
         encoder: &mut CommandEncoder,
         label: &str,
         bind_group: &BindGroup,
-        _m: u32,
+        m: u32,
         k: u32,
         n: u32,
     ) {
+        if let Some(splits) = GemmVariant::db_split_factor(m as usize, k as usize, n as usize) {
+            let grid = Self::gemm_backward_grid(GemmVariant::V1, k as usize, n as usize);
+            self.dispatch_prebaked(
+                encoder,
+                label,
+                &self.gemm_backward_b_split_pipeline,
+                bind_group,
+                (grid.0, grid.1, splits),
+            );
+            self.dispatch_prebaked_1d(
+                encoder,
+                DB_SPLIT_REDUCE_LABEL,
+                &self.gemm_reduce_pipeline,
+                bind_group,
+                (k * n) as usize,
+            );
+            return;
+        }
         let variant = GemmVariant::select_backward_b(k as usize, n as usize);
         self.dispatch_prebaked(
             encoder,
@@ -339,6 +483,8 @@ struct GemmPipelines {
     backward_b: ComputePipeline,
     backward_a_v3: ComputePipeline,
     backward_b_v3: ComputePipeline,
+    backward_b_split: ComputePipeline,
+    backward_b_reduce: ComputePipeline,
 }
 
 /// Token lookup into the embedding table and its scatter-add gradient.
@@ -354,7 +500,16 @@ struct NormPipelines {
     backward: ComputePipeline,
     qk_forward: ComputePipeline,
     qk_backward: ComputePipeline,
+    /// The same two QK-Norm kernels at the narrow head width; `qk_forward`/`qk_backward` hold
+    /// the widest.
+    qk_narrow: QkNormPipelines,
     column_sum: ComputePipeline,
+}
+
+/// One QK-Norm pair at one head width.
+struct QkNormPipelines {
+    forward: ComputePipeline,
+    backward: ComputePipeline,
 }
 
 /// Causal flash attention: the forward pass and the three backward passes it needs, for one head
@@ -384,11 +539,86 @@ fn specialise_attn(template: &str, hd4: u32) -> String {
     template.replace(ATTN_HD4_MARKER, &format!("{hd4}u"))
 }
 
-fn attn_layout(device: &Device, label: &str, layout: &BindGroupLayout) -> PipelineLayout {
+/// Fills one row width into the cross-entropy template. `VC` sizes the register row, so it has
+/// to be a const-expression of the module for the same reason `HD4` does.
+fn specialise_ce(template: &str, vc: u32) -> String {
+    template.replace(CE_VC_MARKER, &format!("{vc}u"))
+}
+
+/// Compiles one GEMM kernel against an explicit layout. Only the `dB` family needs one: its four
+/// kernels share the six-entry bind group layout that lets a node keep a single bind group.
+fn gemm_pipeline(device: &Device, label: &str, source: &str, layout: &PipelineLayout) -> ComputePipeline {
+    let module = device.create_shader_module(ShaderModuleDescriptor {
+        label: Some(label),
+        source: ShaderSource::Wgsl(source.into()),
+    });
+    device.create_compute_pipeline(&ComputePipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        module: &module,
+        entry_point: "main",
+        compilation_options: PipelineCompilationOptions::default(),
+        cache: None,
+    })
+}
+
+/// A pipeline layout over one bind group layout, for the variant families whose other members
+/// are compiled against an explicitly shared layout instead of a reflected one.
+fn pipeline_layout_for(device: &Device, label: &str, layout: &BindGroupLayout) -> PipelineLayout {
     device.create_pipeline_layout(&PipelineLayoutDescriptor {
         label: Some(label),
         bind_group_layouts: &[layout],
         push_constant_ranges: &[],
+    })
+}
+
+/// Fills one head width into a QK-Norm template. `HD` sizes the reduction tree and the heads
+/// per workgroup, so it has to be a const-expression of the module for the same reason `HD4`
+/// does.
+fn specialise_qk(template: &str, hd: u32) -> String {
+    template.replace(QK_HD_MARKER, &format!("{hd}u"))
+}
+
+/// Compiles one QK-Norm kernel for `hd` lanes per head. `layout` is the pipeline layout shared
+/// by every width of that kernel; `None` reflects one from the shader, which only the widest
+/// width does.
+fn qk_norm_pipeline(
+    device: &Device,
+    label: &str,
+    template: &str,
+    hd: u32,
+    layout: Option<&PipelineLayout>,
+) -> ComputePipeline {
+    let label = format!("{label} hd={hd}");
+    let module = device.create_shader_module(ShaderModuleDescriptor {
+        label: Some(&label),
+        source: ShaderSource::Wgsl(specialise_qk(template, hd).into()),
+    });
+    device.create_compute_pipeline(&ComputePipelineDescriptor {
+        label: Some(&label),
+        layout,
+        module: &module,
+        entry_point: "main",
+        compilation_options: PipelineCompilationOptions::default(),
+        cache: None,
+    })
+}
+
+/// Compiles one cross-entropy register variant against the layout the streaming kernel
+/// reflected, so one bind group per model is valid for every variant.
+fn ce_pipeline(device: &Device, template: &str, vc: u32, layout: &PipelineLayout) -> ComputePipeline {
+    let label = format!("CrossEntropy rows={vc}");
+    let module = device.create_shader_module(ShaderModuleDescriptor {
+        label: Some(&label),
+        source: ShaderSource::Wgsl(specialise_ce(template, vc).into()),
+    });
+    device.create_compute_pipeline(&ComputePipelineDescriptor {
+        label: Some(&label),
+        layout: Some(layout),
+        module: &module,
+        entry_point: "main",
+        compilation_options: PipelineCompilationOptions::default(),
+        cache: None,
     })
 }
 
@@ -434,6 +664,8 @@ struct ElementwisePipelines {
     swiglu_forward: ComputePipeline,
     swiglu_backward: ComputePipeline,
     cross_entropy: ComputePipeline,
+    /// The register cross-entropy, one per [`CE_VC_VARIANTS`] entry, widest last.
+    cross_entropy_rows: Vec<ComputePipeline>,
     add_tensors: ComputePipeline,
     grad_sqnorm: ComputePipeline,
     mix_axpby: ComputePipeline,
@@ -441,7 +673,48 @@ struct ElementwisePipelines {
 }
 
 impl KernelRegistry {
+    /// The layout every `dB` kernel is compiled against: `0` the shape uniform, `1` `A`, `2`
+    /// `dC`, `3` `dB`, `4` the split partials, `5` the reduce uniform. The plain and split tile
+    /// kernels use 0-3 and 0-4, the reduce uses 3-5; that is what lets one bind group per node
+    /// serve whichever of the four runs.
+    fn backward_b_bind_layout(device: &Device) -> BindGroupLayout {
+        let uniform = |binding| BindGroupLayoutEntry {
+            binding,
+            visibility: ShaderStages::COMPUTE,
+            ty: BindingType::Buffer {
+                ty: BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let storage = |binding, read_only| BindGroupLayoutEntry {
+            binding,
+            visibility: ShaderStages::COMPUTE,
+            ty: BindingType::Buffer {
+                ty: BufferBindingType::Storage { read_only },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("GEMM Backward B Layout"),
+            entries: &[
+                uniform(0),
+                storage(1, true),
+                storage(2, true),
+                storage(3, false),
+                storage(4, false),
+                uniform(5),
+            ],
+        })
+    }
+
     fn gemm_pipelines(engine: &VulkanEngine) -> Result<GemmPipelines> {
+        let device = &engine.device;
+        let backward_b_layout = Self::backward_b_bind_layout(device);
+        let db_layout = pipeline_layout_for(device, "GEMM Backward B Pipeline Layout", &backward_b_layout);
         Ok(GemmPipelines {
             forward: engine.create_compute_pipeline("GEMM Forward", GEMM_FORWARD_WGSL, "main")?,
             forward_v3: engine.create_compute_pipeline("GEMM Forward v3", GEMM_FORWARD_V3_WGSL, "main")?,
@@ -449,6 +722,8 @@ impl KernelRegistry {
             backward_b: engine.create_compute_pipeline("GEMM Backward B", GEMM_BACKWARD_B_WGSL, "main")?,
             backward_a_v3: engine.create_compute_pipeline("GEMM Backward A v3", GEMM_BACKWARD_A_V3_WGSL, "main")?,
             backward_b_v3: engine.create_compute_pipeline("GEMM Backward B v3", GEMM_BACKWARD_B_V3_WGSL, "main")?,
+            backward_b_split: gemm_pipeline(device, "GEMM Backward B split-K", GEMM_BACKWARD_B_SPLIT_WGSL, &db_layout),
+            backward_b_reduce: gemm_pipeline(device, "GEMM Backward B reduce", GEMM_BACKWARD_B_REDUCE_WGSL, &db_layout),
         })
     }
 
@@ -460,11 +735,24 @@ impl KernelRegistry {
     }
 
     fn norm_pipelines(engine: &VulkanEngine) -> Result<NormPipelines> {
+        let device = &engine.device;
+        // The widest width goes first with a reflected bind group layout; the narrow width is
+        // then compiled against those exact layout objects, so one bind group per QK-Norm node
+        // serves either width.
+        let qk_forward = qk_norm_pipeline(device, "QK-Norm Forward", QK_NORM_FORWARD_WGSL, QK_HD_WIDEST, None);
+        let qk_backward = qk_norm_pipeline(device, "QK-Norm Backward", QK_NORM_BACKWARD_WGSL, QK_HD_WIDEST, None);
+        let forward_layout = pipeline_layout_for(device, "QK-Norm Forward Layout", &qk_forward.get_bind_group_layout(0));
+        let backward_layout = pipeline_layout_for(device, "QK-Norm Backward Layout", &qk_backward.get_bind_group_layout(0));
+        let qk_narrow = QkNormPipelines {
+            forward: qk_norm_pipeline(device, "QK-Norm Forward", QK_NORM_FORWARD_WGSL, QK_HD_VARIANTS[0], Some(&forward_layout)),
+            backward: qk_norm_pipeline(device, "QK-Norm Backward", QK_NORM_BACKWARD_WGSL, QK_HD_VARIANTS[0], Some(&backward_layout)),
+        };
         Ok(NormPipelines {
             forward: engine.create_compute_pipeline("RMSNorm Forward", RMSNORM_FORWARD_WGSL, "main")?,
             backward: engine.create_compute_pipeline("RMSNorm Backward", RMSNORM_BACKWARD_WGSL, "main")?,
-            qk_forward: engine.create_compute_pipeline("QK-Norm Forward", QK_NORM_FORWARD_WGSL, "main")?,
-            qk_backward: engine.create_compute_pipeline("QK-Norm Backward", QK_NORM_BACKWARD_WGSL, "main")?,
+            qk_forward,
+            qk_backward,
+            qk_narrow,
             column_sum: engine.create_compute_pipeline("Column Sum", COLUMN_SUM_WGSL, "main")?,
         })
     }
@@ -480,11 +768,11 @@ impl KernelRegistry {
         let backward_dv = attn_pipeline(device, "Attn Backward dV", CAUSAL_ATTN_BACKWARD_DV_WGSL, ATTN_HD4_WIDEST, None);
         let decode = attn_pipeline(device, "Attn Decode", CAUSAL_ATTN_DECODE_WGSL, ATTN_HD4_WIDEST, None);
         let layouts = AttnLayouts {
-            forward: attn_layout(device, "Attn Forward Layout", &forward.get_bind_group_layout(0)),
+            forward: pipeline_layout_for(device, "Attn Forward Layout", &forward.get_bind_group_layout(0)),
             // dQ and dK declare the same six bindings, so they share one layout as well.
-            backward_qk: attn_layout(device, "Attn Backward QK Layout", &backward_dq.get_bind_group_layout(0)),
-            backward_v: attn_layout(device, "Attn Backward V Layout", &backward_dv.get_bind_group_layout(0)),
-            decode: attn_layout(device, "Attn Decode Layout", &decode.get_bind_group_layout(0)),
+            backward_qk: pipeline_layout_for(device, "Attn Backward QK Layout", &backward_dq.get_bind_group_layout(0)),
+            backward_v: pipeline_layout_for(device, "Attn Backward V Layout", &backward_dv.get_bind_group_layout(0)),
+            decode: pipeline_layout_for(device, "Attn Decode Layout", &decode.get_bind_group_layout(0)),
         };
         let backward_dk = attn_pipeline(device, "Attn Backward dK", CAUSAL_ATTN_BACKWARD_DK_WGSL, ATTN_HD4_WIDEST, Some(&layouts.backward_qk));
         let widest = AttnPipelines { forward, backward_dq, backward_dk, backward_dv, decode };
@@ -511,13 +799,27 @@ impl KernelRegistry {
     }
 
     fn elementwise_pipelines(engine: &VulkanEngine) -> Result<ElementwisePipelines> {
+        let cross_entropy = engine.create_compute_pipeline("CrossEntropy", CROSS_ENTROPY_WGSL, "main")?;
+        // The streaming kernel goes first and reflects the layout; every register variant is
+        // compiled against that same layout object, so the model's one cross-entropy bind group
+        // binds to whichever of them `cross_entropy_pipeline_for` picks.
+        let ce_layout = pipeline_layout_for(
+            &engine.device,
+            "CrossEntropy Layout",
+            &cross_entropy.get_bind_group_layout(0),
+        );
+        let cross_entropy_rows = CE_VC_VARIANTS
+            .iter()
+            .map(|&vc| ce_pipeline(&engine.device, CROSS_ENTROPY_REGISTER_WGSL, vc, &ce_layout))
+            .collect();
         Ok(ElementwisePipelines {
             rope: engine.create_compute_pipeline("RoPE", ROPE_WGSL, "main")?,
             rope_at: engine.create_compute_pipeline("RoPE At Position", ROPE_AT_WGSL, "main")?,
             kv_append: engine.create_compute_pipeline("KV Cache Append", KV_APPEND_WGSL, "main")?,
             swiglu_forward: engine.create_compute_pipeline("SwiGLU Forward", SWIGLU_FORWARD_WGSL, "main")?,
             swiglu_backward: engine.create_compute_pipeline("SwiGLU Backward", SWIGLU_BACKWARD_WGSL, "main")?,
-            cross_entropy: engine.create_compute_pipeline("CrossEntropy", CROSS_ENTROPY_WGSL, "main")?,
+            cross_entropy,
+            cross_entropy_rows,
             add_tensors: engine.create_compute_pipeline("Add Tensors", ADD_TENSORS_WGSL, "main")?,
             grad_sqnorm: engine.create_compute_pipeline("Grad SqNorm", GRAD_SQNORM_WGSL, "main")?,
             mix_axpby: engine.create_compute_pipeline("Mix AXPBY", MIX_AXPBY_WGSL, "main")?,
@@ -545,6 +847,8 @@ impl KernelRegistry {
             gemm_backward_b_pipeline: gemm.backward_b,
             gemm_backward_a_v3_pipeline: gemm.backward_a_v3,
             gemm_backward_b_v3_pipeline: gemm.backward_b_v3,
+            gemm_backward_b_split_pipeline: gemm.backward_b_split,
+            gemm_reduce_pipeline: gemm.backward_b_reduce,
             embedding_forward_pipeline: embed.forward,
             embedding_backward_pipeline: embed.backward,
             rmsnorm_forward_pipeline: norm.forward,
@@ -553,6 +857,7 @@ impl KernelRegistry {
             swiglu_forward_pipeline: elementwise.swiglu_forward,
             swiglu_backward_pipeline: elementwise.swiglu_backward,
             cross_entropy_forward_backward_pipeline: elementwise.cross_entropy,
+            cross_entropy_register: elementwise.cross_entropy_rows,
             adamw_pipeline: optim.adamw,
             add_tensors_pipeline: elementwise.add_tensors,
             attn_forward_pipeline: attn.forward,
@@ -563,6 +868,7 @@ impl KernelRegistry {
             attn_narrow,
             qk_norm_forward_pipeline: norm.qk_forward,
             qk_norm_backward_pipeline: norm.qk_backward,
+            qk_norm_narrow: norm.qk_narrow,
             grad_sqnorm_pipeline: elementwise.grad_sqnorm,
             column_sum_pipeline: norm.column_sum,
             muon_momentum_pipeline: optim.muon_momentum,
@@ -749,6 +1055,286 @@ mod tests {
         assert!(decode.contains("i < HD4"), "decode: no inner loop is bounded by HD4");
     }
 
+    /// The cross-entropy template sizes its register row from `VC`: a marker left in place would
+    /// compile one row width for every variant and read the row three times anyway, i.e. the
+    /// streaming kernel under a faster name.
+    #[test]
+    fn every_cross_entropy_template_carries_the_row_width() {
+        for &vc in CE_VC_VARIANTS.iter() {
+            let source = specialise_ce(CROSS_ENTROPY_REGISTER_WGSL, vc);
+            assert!(!source.contains(CE_VC_MARKER), "vc={vc}: marker left in the specialised source");
+            assert!(source.contains(&format!("const VC: u32 = {vc}u;")), "vc={vc}: the width did not reach the constant");
+            assert!(source.contains("array<f32, VC>;"), "vc={vc}: no register row is sized by VC");
+            assert!(source.contains("j < VC"), "vc={vc}: no walk over the row is bounded by VC");
+            // Each of the three values the row is walked for has to come from the registers.
+            assert_eq!(source.matches("vals[j]").count(), 3, "vc={vc}: not every pass reads the register row");
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    struct CeUniforms {
+        batch_seq: u32,
+        vocab_size: u32,
+        _pad0: u32,
+        _pad1: u32,
+    }
+
+    /// One cross-entropy dispatch: `(d_logits, loss)`.
+    fn run_cross_entropy(
+        engine: &VulkanEngine,
+        kernels: &KernelRegistry,
+        pipeline: &wgpu::ComputePipeline,
+        rows: usize,
+        vocab: usize,
+        logits: &[f32],
+        targets: &[u32],
+    ) -> (Vec<f32>, f32) {
+        let logits_buf = engine.create_buffer_init("ce_logits", logits);
+        let targets_buf = engine.create_u32_buffer_init("ce_targets", targets);
+        let d_logits = engine.create_buffer("ce_d_logits", rows * vocab);
+        let loss = engine.create_buffer("ce_loss", 1);
+        let u = engine.device.create_buffer_init(&util::BufferInitDescriptor {
+            label: Some("ce_uniforms"),
+            contents: bytemuck::bytes_of(&CeUniforms { batch_seq: rows as u32, vocab_size: vocab as u32, _pad0: 0, _pad1: 0 }),
+            usage: BufferUsages::UNIFORM,
+        });
+        let bind_group = engine.device.create_bind_group(&BindGroupDescriptor {
+            label: Some("ce_bg"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                BindGroupEntry { binding: 0, resource: u.as_entire_binding() },
+                BindGroupEntry { binding: 1, resource: logits_buf.buffer.as_entire_binding() },
+                BindGroupEntry { binding: 2, resource: targets_buf.buffer.as_entire_binding() },
+                BindGroupEntry { binding: 3, resource: d_logits.buffer.as_entire_binding() },
+                BindGroupEntry { binding: 4, resource: loss.buffer.as_entire_binding() },
+            ],
+        });
+
+        let mut encoder = engine.device.create_command_encoder(&CommandEncoderDescriptor { label: None });
+        encoder.clear_buffer(&loss.buffer, 0, None);
+        kernels.dispatch_prebaked(&mut encoder, "test_ce", pipeline, &bind_group, (rows as u32, 1, 1));
+        engine.queue.submit(std::iter::once(encoder.finish()));
+        let d = pollster::block_on(engine.read_buffer(&d_logits)).expect("read back d_logits");
+        let l = pollster::block_on(engine.read_buffer(&loss)).expect("read back loss");
+        (d, l[0])
+    }
+
+    /// The register cross-entropy exists to remove two reads of the logits row, not to change a
+    /// sum: same per-lane index order, same LDS tree, so both kernels have to agree bit for bit.
+    #[test]
+    fn cross_entropy_register_kernel_is_bit_identical() {
+        let engine = pollster::block_on(VulkanEngine::new()).unwrap();
+        let kernels = KernelRegistry::new(&engine).unwrap();
+        let mut rng = rand::thread_rng();
+
+        // A multiple of 4 but not of 64, so the last lane of a variant's row is partly empty.
+        let (rows, vocab) = (5usize, 644usize);
+        let logits: Vec<f32> = (0..rows * vocab).map(|_| rng.gen_range(-9.0f32..9.0)).collect();
+        let targets: Vec<u32> = (0..rows).map(|_| rng.gen_range(0..vocab as u32)).collect();
+        let streamed = &kernels.cross_entropy_forward_backward_pipeline;
+
+        let (want, _) = run_cross_entropy(&engine, &kernels, streamed, rows, vocab, &logits, &targets);
+        for (i, &vc) in CE_VC_VARIANTS.iter().enumerate() {
+            assert!(vc as usize * 64 >= vocab, "vc={vc} cannot hold a {vocab} row");
+            let (got, _) = run_cross_entropy(&engine, &kernels, &kernels.cross_entropy_register[i], rows, vocab, &logits, &targets);
+            for (idx, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(
+                    g.to_bits(),
+                    w.to_bits(),
+                    "vc={vc}: d_logits[{idx}] (row {}, col {}) is {g} against {w}",
+                    idx / vocab,
+                    idx % vocab
+                );
+            }
+        }
+
+        // The loss leaves through one atomic add per row, and the order of those adds is the
+        // GPU's, so it is compared on a single row, where the atomic has exactly one term.
+        let (one_row_logits, one_row_target) = (&logits[..vocab], &targets[..1]);
+        let (_, want_loss) = run_cross_entropy(&engine, &kernels, streamed, 1, vocab, one_row_logits, one_row_target);
+        for (i, &vc) in CE_VC_VARIANTS.iter().enumerate() {
+            let (_, got_loss) = run_cross_entropy(&engine, &kernels, &kernels.cross_entropy_register[i], 1, vocab, one_row_logits, one_row_target);
+            assert_eq!(got_loss.to_bits(), want_loss.to_bits(), "vc={vc}: loss is {got_loss} against {want_loss}");
+        }
+    }
+
+    /// A QK-Norm template that lost its marker would compile every width at 64 lanes, i.e. the
+    /// padded tree and the half-idle wave this specialisation removes.
+    #[test]
+    fn every_qk_norm_template_carries_the_head_width() {
+        for (name, template) in [
+            ("forward", QK_NORM_FORWARD_WGSL),
+            ("backward", QK_NORM_BACKWARD_WGSL),
+        ] {
+            let narrow = specialise_qk(template, QK_HD_VARIANTS[0]);
+            assert!(!narrow.contains(QK_HD_MARKER), "{name}: marker left in the specialised source");
+            assert!(narrow.contains("const HD: u32 = 32u;"), "{name}: the width did not reach the constant");
+            assert!(narrow.contains("const HEADS_PER_GROUP: u32 = 64u / HD;"), "{name}: the heads per workgroup is not derived from the width");
+            assert!(narrow.contains("stride = HD / 2u"), "{name}: the tree does not start at the head width");
+            assert!(!narrow.contains("stride = 32u"), "{name}: the tree still starts at the widest width");
+            let widest = specialise_qk(template, QK_HD_WIDEST);
+            assert!(widest.contains("const HD: u32 = 64u;"), "{name}: the widest width did not substitute");
+        }
+
+        // The grid follows the grouping: two heads per workgroup at the narrow width, one at the
+        // widest, and an odd head count still rounds up.
+        assert_eq!(KernelRegistry::qk_norm_grid(7, 4, 32), (7, 2, 1));
+        assert_eq!(KernelRegistry::qk_norm_grid(7, 5, 32), (7, 3, 1));
+        assert_eq!(KernelRegistry::qk_norm_grid(7, 4, 64), (7, 4, 1));
+        assert_eq!(KernelRegistry::qk_norm_grid(7, 4, 20), (7, 2, 1));
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    struct QkUniforms {
+        batch_seq: u32,
+        num_heads: u32,
+        head_dim: u32,
+        eps: f32,
+    }
+
+    /// QK-Norm forward then backward at one head width: `(normalised qkv, rsqrt, dqkv)`.
+    fn run_qk_norm(
+        engine: &VulkanEngine,
+        kernels: &KernelRegistry,
+        forward: &wgpu::ComputePipeline,
+        backward: &wgpu::ComputePipeline,
+        grid: (u32, u32, u32),
+        head_dim: usize,
+        tokens: usize,
+        heads: usize,
+        qkv: &[f32],
+        rsqrt: &[f32],
+        dqkv: &[f32],
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let qkv_buf = engine.create_buffer_init("qk_qkv", qkv);
+        let rsqrt_buf = engine.create_buffer_init("qk_rsqrt", rsqrt);
+        let dqkv_buf = engine.create_buffer_init("qk_dqkv", dqkv);
+        let u = engine.device.create_buffer_init(&util::BufferInitDescriptor {
+            label: Some("qk_uniforms"),
+            contents: bytemuck::bytes_of(&QkUniforms {
+                batch_seq: tokens as u32,
+                num_heads: heads as u32,
+                head_dim: head_dim as u32,
+                eps: 1e-5,
+            }),
+            usage: BufferUsages::UNIFORM,
+        });
+        let fwd_bg = engine.device.create_bind_group(&BindGroupDescriptor {
+            label: Some("qk_fwd_bg"),
+            layout: &forward.get_bind_group_layout(0),
+            entries: &[
+                BindGroupEntry { binding: 0, resource: u.as_entire_binding() },
+                BindGroupEntry { binding: 1, resource: qkv_buf.buffer.as_entire_binding() },
+                BindGroupEntry { binding: 2, resource: rsqrt_buf.buffer.as_entire_binding() },
+            ],
+        });
+        let bwd_bg = engine.device.create_bind_group(&BindGroupDescriptor {
+            label: Some("qk_bwd_bg"),
+            layout: &backward.get_bind_group_layout(0),
+            entries: &[
+                BindGroupEntry { binding: 0, resource: u.as_entire_binding() },
+                BindGroupEntry { binding: 1, resource: qkv_buf.buffer.as_entire_binding() },
+                BindGroupEntry { binding: 2, resource: rsqrt_buf.buffer.as_entire_binding() },
+                BindGroupEntry { binding: 3, resource: dqkv_buf.buffer.as_entire_binding() },
+            ],
+        });
+
+        let mut encoder = engine.device.create_command_encoder(&CommandEncoderDescriptor { label: None });
+        kernels.dispatch_prebaked(&mut encoder, "test_qk_fwd", forward, &fwd_bg, grid);
+        kernels.dispatch_prebaked(&mut encoder, "test_qk_bwd", backward, &bwd_bg, grid);
+        engine.queue.submit(std::iter::once(encoder.finish()));
+        (
+            pollster::block_on(engine.read_buffer(&qkv_buf)).expect("read back qkv"),
+            pollster::block_on(engine.read_buffer(&rsqrt_buf)).expect("read back rsqrt"),
+            pollster::block_on(engine.read_buffer(&dqkv_buf)).expect("read back dqkv"),
+        )
+    }
+
+    /// The narrow QK-Norm kernel normalises two heads per workgroup with a shorter tree; every
+    /// head has to come out of it exactly as the one-head-per-workgroup kernel left it.
+    #[test]
+    fn qk_norm_variants_are_bit_identical() {
+        let engine = pollster::block_on(VulkanEngine::new()).unwrap();
+        let kernels = KernelRegistry::new(&engine).unwrap();
+        let mut rng = rand::thread_rng();
+
+        // 32 is the reference width; 20 and 16 exercise a head that does not fill the lanes a
+        // narrow group has, which is what a model between two variants runs.
+        for (tokens, heads, head_dim) in [(3usize, 6usize, 32usize), (2, 5, 32), (4, 3, 20), (2, 2, 16)] {
+            let n = tokens * 3 * heads * head_dim;
+            let qkv: Vec<f32> = (0..n).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+            let dqkv: Vec<f32> = (0..n).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+            let rsqrt = vec![0.0f32; tokens * heads * 2];
+            let label = format!("head_dim={head_dim} heads={heads} tokens={tokens}");
+
+            let (qkv_w, rsqrt_w, dqkv_w) = run_qk_norm(
+                &engine, &kernels,
+                &kernels.qk_norm_forward_pipeline, &kernels.qk_norm_backward_pipeline,
+                (tokens as u32, heads as u32, 1),
+                head_dim, tokens, heads, &qkv, &rsqrt, &dqkv,
+            );
+            let (qkv_n, rsqrt_n, dqkv_n) = run_qk_norm(
+                &engine, &kernels,
+                kernels.qk_norm_forward_pipeline_for(head_dim),
+                kernels.qk_norm_backward_pipeline_for(head_dim),
+                KernelRegistry::qk_norm_grid(tokens as u32, heads as u32, head_dim),
+                head_dim, tokens, heads, &qkv, &rsqrt, &dqkv,
+            );
+
+            for (idx, (a, b)) in qkv_w.iter().zip(&qkv_n).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "{label}: normalised QKV[{idx}] is {a} against {b}");
+            }
+            for (idx, (a, b)) in rsqrt_w.iter().zip(&rsqrt_n).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "{label}: rsqrt_qk[{idx}] is {a} against {b}");
+            }
+            for (idx, (a, b)) in dqkv_w.iter().zip(&dqkv_n).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "{label}: dqkv[{idx}] is {a} against {b}");
+            }
+        }
+    }
+
+    /// `head_dim = 64` is the one width with a single variant, so its tree and its head indexing
+    /// have no second width to be compared against: check the forward against an f64 reference.
+    #[test]
+    fn qk_norm_forward_matches_cpu_at_the_widest_width() {
+        let engine = pollster::block_on(VulkanEngine::new()).unwrap();
+        let kernels = KernelRegistry::new(&engine).unwrap();
+        let mut rng = rand::thread_rng();
+
+        let (tokens, heads, head_dim) = (2usize, 3usize, 64usize);
+        let hidden = heads * head_dim;
+        let n = tokens * 3 * hidden;
+        let qkv: Vec<f32> = (0..n).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+        let dqkv = vec![0.0f32; n];
+        let rsqrt = vec![0.0f32; tokens * heads * 2];
+
+        let (got, got_rsqrt, _) = run_qk_norm(
+            &engine, &kernels,
+            &kernels.qk_norm_forward_pipeline, &kernels.qk_norm_backward_pipeline,
+            (tokens as u32, heads as u32, 1),
+            head_dim, tokens, heads, &qkv, &rsqrt, &dqkv,
+        );
+
+        let mut worst = 0.0f64;
+        for token in 0..tokens {
+            for head in 0..heads {
+                // 0 is the Q block, 1 the K block: both are normalised the same way.
+                for half in 0..2usize {
+                    let base = token * 3 * hidden + half * hidden + head * head_dim;
+                    let sum_sq: f64 = (0..head_dim).map(|i| (qkv[base + i] as f64).powi(2)).sum();
+                    let r = 1.0 / (sum_sq / head_dim as f64 + 1e-5).sqrt();
+                    for i in 0..head_dim {
+                        worst = worst.max((got[base + i] as f64 - qkv[base + i] as f64 * r).abs());
+                    }
+                    worst = worst.max((got_rsqrt[(token * heads + head) * 2 + half] as f64 - r).abs());
+                }
+            }
+        }
+        assert!(worst < 1e-5, "head_dim=64: forward differs from the f64 reference by {worst:.3e}");
+    }
+
     fn cpu_gemm(m: usize, k: usize, n: usize, a: &[f32], b: &[f32]) -> Vec<f64> {
         let mut c = vec![0.0f64; m * n];
         for row in 0..m {
@@ -926,6 +1512,87 @@ mod tests {
                     assert!(worst < 3e-5, "dB {} {}x{}x{}: rel err {:.3e}", variant.label(), m, k, n, worst);
                 }
             }
+        }
+    }
+
+    /// The split reduction and the grid rule that selects it: the reference model's three
+    /// narrow `dB` products split, the two wide ones keep their plain kernel.
+    #[test]
+    fn split_k_backward_b_matches_cpu_and_follows_the_grid_rule() {
+        let engine = pollster::block_on(VulkanEngine::new()).unwrap();
+        let kernels = KernelRegistry::new(&engine).unwrap();
+        let mut rng = rand::thread_rng();
+
+        // The rule is stated in workgroups of the 64x64 tile against 36 compute units, with a
+        // reduction long enough to leave every split a real loop.
+        for (m, k, n, want) in [
+            (4096usize, 192usize, 192usize, Some(4u32)), // Out, 9 workgroups
+            (4096, 512, 192, Some(4)),                   // Down, 24
+            (4096, 192, 576, Some(4)),                   // QKV, 27
+            (4096, 192, 1024, None),                     // Gate-Up, 48
+            (4096, 192, 2048, None),                     // LM head, 96
+            (512, 192, 192, None),                       // reduction too short to split
+        ] {
+            // POLARIS_GEMM forces an A/B run onto one tile, and then the split is off; the split
+            // itself is opt-in (POLARIS_SPLIT_K) until its reduction is proven.
+            let want = if std::env::var("POLARIS_GEMM").is_ok()
+                || std::env::var("POLARIS_SPLIT_K").is_err()
+            {
+                None
+            } else {
+                want
+            };
+            assert_eq!(KernelRegistry::db_split_factor(m, k, n), want, "dB rule on {m}x{k}x{n}");
+        }
+
+        // 1024 rows of reduction into one 64x64 tile is the class the split exists for: one
+        // workgroup of output, four groups over the reduction.
+        for (m, k, n) in [(1024usize, 64usize, 64usize), (2048, 128, 128)] {
+            let Some(splits) = KernelRegistry::db_split_factor(m, k, n) else {
+                // The split is opt-in; with it off there is nothing to compare against.
+                continue;
+            };
+            let a: Vec<f32> = (0..m * k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+            let dc: Vec<f32> = (0..m * n).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+
+            let a_buf = engine.create_buffer_init("split_a", &a);
+            let dc_buf = engine.create_buffer_init("split_dc", &dc);
+            let out_buf = engine.create_buffer("split_out", k * n);
+            let partials = engine.create_buffer("split_partials", splits as usize * k * n);
+            let shape = TestUniforms { m: m as u32, k: k as u32, n: n as u32, _pad: 0 };
+            let reduce = TestUniforms { m: splits, k: k as u32, n: n as u32, _pad: 0 };
+            let u_buf = engine.device.create_buffer_init(&util::BufferInitDescriptor {
+                label: Some("split_uniforms"),
+                contents: bytemuck::bytes_of(&shape),
+                usage: BufferUsages::UNIFORM,
+            });
+            let reduce_buf = engine.device.create_buffer_init(&util::BufferInitDescriptor {
+                label: Some("split_reduce_uniforms"),
+                contents: bytemuck::bytes_of(&reduce),
+                usage: BufferUsages::UNIFORM,
+            });
+            let bind_group = engine.device.create_bind_group(&BindGroupDescriptor {
+                label: Some("split_bg"),
+                layout: &kernels.gemm_backward_b_layout(m, k, n),
+                entries: &[
+                    BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
+                    BindGroupEntry { binding: 1, resource: a_buf.buffer.as_entire_binding() },
+                    BindGroupEntry { binding: 2, resource: dc_buf.buffer.as_entire_binding() },
+                    BindGroupEntry { binding: 3, resource: out_buf.buffer.as_entire_binding() },
+                    BindGroupEntry { binding: 4, resource: partials.buffer.as_entire_binding() },
+                    BindGroupEntry { binding: 5, resource: reduce_buf.as_entire_binding() },
+                ],
+            });
+
+            let mut encoder = engine.device.create_command_encoder(&CommandEncoderDescriptor { label: None });
+            kernels.dispatch_gemm_backward_b(&mut encoder, "test_dB_split", &bind_group, m as u32, k as u32, n as u32);
+            engine.queue.submit(std::iter::once(encoder.finish()));
+            let got = pollster::block_on(engine.read_buffer(&out_buf)).expect("read back split dB");
+
+            let reference = cpu_backward_b(m, k, n, &a, &dc);
+            let scale = reference.iter().fold(0.0f64, |acc, v| acc.max(v.abs())).max(1.0);
+            let worst = got.iter().zip(&reference).map(|(&g, &e)| (e - g as f64).abs()).fold(0.0f64, f64::max) / scale;
+            assert!(worst < 3e-5, "split-K dB {m}x{k}x{n}: rel err {worst:.3e}");
         }
     }
 

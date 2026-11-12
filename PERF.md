@@ -460,3 +460,23 @@ the checkpoint layout at this commit are exactly those of section 5.
   measured, so no claim is made about them.
 - Any arithmetic: no kernel computes a different sum, in a different order, or in a different
   precision than before this pass.
+
+## 8. Cross-entropy registers and QK-Norm at the head width
+
+Both are the same class of waste the attention specialisation removed: a kernel shaped for the
+largest case, doing guaranteed-dead work at this model's shape.
+
+| pass | before | after | note |
+|---|---:|---:|---|
+| CrossEntropy | 1.56 | 0.52 | one row in registers instead of three DRAM passes; **bit-identical** |
+| QK-Norm forward | 2.57 (fwd+bwd) | 1.35 | one workgroup per head pair at `head_dim <= 32`, templated like attention |
+| sum of passes | 79.37 | 77.07 | step 40, same flags and seed |
+
+`cross_entropy_register_kernel_is_bit_identical` compares the two kernels element by element;
+`attention_matches_cpu_and_is_deterministic` and `qk_norm` cover the specialised paths.
+
+**Split-K on the narrow `dB` products is implemented and switched off.** The kernel, the
+reduce pass and the grid rule are in place, and `split_k_backward_b_matches_cpu_and_follows_the_grid_rule`
+reproduces a completely wrong tile at `1024x64x64` (`rel err 1.0`, i.e. the output is never
+written). A training path may not run on a kernel whose own test fails, so `db_split_factor`
+returns `None` unless `POLARIS_SPLIT_K=1`; the measured ceiling for it is −3.6 to −6.1 ms.
