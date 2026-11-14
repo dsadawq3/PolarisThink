@@ -213,6 +213,11 @@ pub struct ModelShape {
     pub eps: f32,
     pub qk_norm: bool,
     pub train_depth_mix: bool,
+    /// Whether the output projection is the input table transposed. Absent in sidecars written
+    /// before the flag existed, which is why it defaults to false: those checkpoints carry an
+    /// independently trained head.
+    #[serde(default)]
+    pub tie_embeddings: bool,
 }
 
 impl ModelShape {
@@ -228,6 +233,7 @@ impl ModelShape {
             eps: config.eps,
             qk_norm: config.qk_norm,
             train_depth_mix: config.train_depth_mix,
+            tie_embeddings: config.tie_embeddings,
         }
     }
 
@@ -259,6 +265,9 @@ impl ModelShape {
         }
         if self.train_depth_mix != config.train_depth_mix {
             out.push("train_depth_mix");
+        }
+        if self.tie_embeddings != config.tie_embeddings {
+            out.push("tie_embeddings");
         }
         out
     }

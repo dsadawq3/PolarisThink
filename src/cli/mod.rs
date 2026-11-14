@@ -244,6 +244,11 @@ pub struct TrainArgs {
     #[arg(long)]
     pub muon_momentum: Option<f32>,
 
+    /// Rank of the fixed random subspace the hidden matrices may move in, 0 = unconstrained
+    /// (`[optim] subspace_rank`, default 0). Clamped to half of the narrowest hidden dimension
+    #[arg(long)]
+    pub subspace_rank: Option<usize>,
+
     /// AdamW second-moment decay (`[optim] beta2`, default 0.95)
     #[arg(long)]
     pub beta2: Option<f32>,

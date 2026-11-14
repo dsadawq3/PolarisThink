@@ -32,8 +32,14 @@ impl PolarisTransformer {
         out
     }
 
-    /// Global-norm gradient clipping (max_grad_norm <= 0 disables it), then AdamW for every
-    /// parameter, or, with `muon_lr`, Muon for the hidden matrices and AdamW for the rest.
+    /// The subspace projection of every constrained hidden matrix, then global-norm gradient
+    /// clipping (max_grad_norm <= 0 disables it), then AdamW for every parameter, or, with
+    /// `muon_lr`, Muon for the hidden matrices and AdamW for the rest.
+    ///
+    /// The projection has to be the first thing recorded: everything below reads the gradient
+    /// buffer, and clipping a gradient the optimizer will not step on would set the norm of a
+    /// different vector than the one that moves the weights. It rewrites the buffer in place, so
+    /// AdamW and Muon read it through the bind groups they already had.
     ///
     /// `step` is the 1-based count of optimizer updates, not a micro-batch index: AdamW
     /// bias-corrects with `beta^step`, so a group of accumulated micro-batches must pass
@@ -55,6 +61,10 @@ impl PolarisTransformer {
         // The tied head's gradient belongs to the embedding, and the clipping pass below reads
         // `embed.grad`: fold it in first, or the update would see only the token-lookup half.
         self.fold_tied_gradient(kernels, encoder);
+
+        if let Some(subspace) = &self.subspace {
+            subspace.apply(kernels, encoder);
+        }
 
         let params = self.params_with_decay();
 
@@ -144,5 +154,183 @@ impl PolarisTransformer {
             self.config.vocab_size as u32,
         );
         encoder.clear_buffer(&self.lm_head.grad.buffer, 0, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nn::ModelConfig;
+    use crate::rng;
+    use wgpu::CommandEncoderDescriptor;
+
+    /// The seeded stream decides both the weights and the basis, so two calls here build the
+    /// same model — which is what the rank-0 comparison below rests on.
+    fn build(engine: &VulkanEngine, kernels: &KernelRegistry) -> PolarisTransformer {
+        rng::seed(11);
+        PolarisTransformer::new(engine, kernels, ModelConfig::new(32, 32, 64, 1, 2, 9), 3).unwrap()
+    }
+
+    /// `P · Pᵀ · g` for a row-major `[rows, cols]` matrix, in f64: the tensor the pair of GEMMs
+    /// in `SubspaceParam::apply` is supposed to produce.
+    fn project(basis: &[f32], rank: usize, rows: usize, cols: usize, g: &[f32]) -> Vec<f64> {
+        let mut out = vec![0.0f64; rows * cols];
+        for j in 0..cols {
+            let mut reduced = vec![0.0f64; rank];
+            for i in 0..rank {
+                let mut sum = 0.0f64;
+                for a in 0..rows {
+                    sum += basis[i * rows + a] as f64 * g[a * cols + j] as f64;
+                }
+                reduced[i] = sum;
+            }
+            for a in 0..rows {
+                let mut sum = 0.0f64;
+                for i in 0..rank {
+                    sum += basis[i * rows + a] as f64 * reduced[i];
+                }
+                out[a * cols + j] = sum;
+            }
+        }
+        out
+    }
+
+    fn norm(v: &[f64]) -> f64 {
+        v.iter().map(|x| x * x).sum::<f64>().sqrt()
+    }
+
+    fn max_abs(v: &[f64]) -> f64 {
+        v.iter().fold(0.0f64, |m, &x| m.max(x.abs()))
+    }
+
+    /// Elementwise comparison against a scale, not a per-element ratio: the reference has
+    /// entries near zero by construction and a relative tolerance there measures nothing.
+    fn assert_close(what: &str, got: &[f32], want: &[f64], tol: f64) {
+        assert_eq!(got.len(), want.len(), "{what}: length");
+        let scale = max_abs(want).max(1e-6);
+        let worst = got
+            .iter()
+            .zip(want)
+            .map(|(&g, &w)| (g as f64 - w).abs())
+            .fold(0.0f64, f64::max);
+        assert!(worst <= tol * scale, "{what}: max abs error {worst:e}, scale {scale:e}");
+    }
+
+    /// One optimizer step over a known raw gradient, and the two facts that define the feature:
+    /// the tensor AdamW reads is exactly `P · Pᵀ · g`, and the weight moved by AdamW's formula
+    /// applied to *that* tensor rather than to the raw one.
+    ///
+    /// The constraint is asserted on the gradient and not on the step. AdamW divides the first
+    /// moment element by element by `sqrt(v̂)`, so the update leaves the span of `P` as soon as
+    /// the second moment is not uniform — `P · Pᵀ · Δw = Δw` is false for the real optimizer, and
+    /// the last check in this test states how far from the span the step lands.
+    #[test]
+    fn the_gradient_the_optimizer_reads_is_the_projection_of_the_raw_one() {
+        let engine = pollster::block_on(VulkanEngine::new()).unwrap();
+        let kernels = KernelRegistry::new(&engine).unwrap();
+        let (rows, cols) = (32usize, 32usize);
+
+        let mut model = build(&engine, &kernels);
+        assert_eq!(model.configure_subspace(&engine, &kernels, 8), 8);
+        let rank = model.subspace.as_ref().unwrap().rank;
+        // Build order inside `configure_subspace`: qkv, o, gate_up, down per layer.
+        let basis = model.subspace.as_ref().unwrap().param(1).basis_host().to_vec();
+        assert_eq!(basis.len(), rank * rows);
+
+        let raw: Vec<f32> = (0..rows * cols).map(|_| rng::next_f32() * 2.0 - 1.0).collect();
+        engine.write_buffer(&model.layers[0].w_o.grad, &raw);
+
+        let mut encoder = engine
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor { label: None });
+        // No decay and no clip: decay moves the weight along a direction the subspace does not
+        // cover, and clipping only rescales the vector the projection already produced.
+        model.step_optimizer(&engine, &kernels, &mut encoder, 1e-3, 0.0, 0.0, None, 1);
+        engine.queue.submit(std::iter::once(encoder.finish()));
+
+        let used = pollster::block_on(engine.read_buffer(&model.layers[0].w_o.grad)).unwrap();
+        let expected = project(&basis, rank, rows, cols, &raw);
+        assert_close("projected gradient", &used, &expected, 1e-5);
+        // The same statement in the operator's terms: the projection is idempotent on what the
+        // optimizer read, i.e. that tensor is already in the span of `P`.
+        let reprojected = project(&basis, rank, rows, cols, &used);
+        assert_close("projection idempotent", &used, &reprojected, 1e-5);
+
+        // The projection must actually have changed the gradient, or the check above would also
+        // hold for a `P` of full rank.
+        let raw64: Vec<f64> = raw.iter().map(|&v| v as f64).collect();
+        let residual = (0..rows * cols)
+            .map(|i| (used[i] as f64 - raw64[i]).powi(2))
+            .sum::<f64>()
+            .sqrt()
+            / norm(&raw64);
+        assert!(residual > 0.5, "rank {rank} of {rows} kept {residual:.3} of the raw gradient");
+
+        // AdamW at step 1 from zero moments: Δw = -lr · g/(|g| + eps), and w_o starts at zero,
+        // so the weight itself is the step.
+        let w = pollster::block_on(engine.read_buffer(&model.layers[0].w_o.val)).unwrap();
+        let lr = 1e-3f64;
+        let eps = model.optim.eps as f64;
+        let adamw: Vec<f64> = used.iter().map(|&g| -lr * g as f64 / (g.abs() as f64 + eps)).collect();
+        assert_close("AdamW step on the projected gradient", &w, &adamw, 1e-4);
+
+        // And here is the part the constraint does not reach: the step is not in the span.
+        let step = project(&basis, rank, rows, cols, &w);
+        let w64: Vec<f64> = w.iter().map(|&v| v as f64).collect();
+        let off_span = norm(&(0..rows * cols).map(|i| step[i] - w64[i]).collect::<Vec<f64>>()) / norm(&w64);
+        assert!(
+            off_span > 0.3,
+            "the step landed {off_span:.3} outside the span; the elementwise rescaling is \
+             expected to take it there, so this assertion is what keeps the test honest"
+        );
+    }
+
+    /// `--subspace-rank 0` has to be the model it was before the feature existed: same graph,
+    /// same dispatch order, bit-identical weights after an update with decay on.
+    ///
+    /// Clipping is off here on purpose. `grad_sq` is an atomic float reduction whose summation
+    /// order the driver decides, so its last bits move under load; a clipped step would compare
+    /// that noise instead of the graph, and the two arms of the A/B above inherit the same noise
+    /// whether the feature is on or not.
+    #[test]
+    fn rank_zero_is_bit_identical_to_no_subspace_at_all() {
+        let engine = pollster::block_on(VulkanEngine::new()).unwrap();
+        let kernels = KernelRegistry::new(&engine).unwrap();
+
+        let mut off = build(&engine, &kernels);
+        assert_eq!(off.configure_subspace(&engine, &kernels, 0), 0);
+        assert!(off.subspace.is_none());
+        let mut plain = build(&engine, &kernels);
+        assert!(plain.subspace.is_none());
+
+        // A deterministic gradient on the two matrices with different shapes.
+        let gradient = |n: usize| -> Vec<f32> {
+            (0..n).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect()
+        };
+        let (o, qkv) = (gradient(32 * 32), gradient(32 * 96));
+        for model in [&mut off, &mut plain] {
+            engine.write_buffer(&model.layers[0].w_o.grad, &o);
+            engine.write_buffer(&model.layers[0].w_qkv.grad, &qkv);
+        }
+
+        for model in [&mut off, &mut plain] {
+            let mut encoder = engine
+                .device
+                .create_command_encoder(&CommandEncoderDescriptor { label: None });
+            model.step_optimizer(&engine, &kernels, &mut encoder, 1e-3, 0.1, 0.0, None, 3);
+            engine.queue.submit(std::iter::once(encoder.finish()));
+        }
+
+        let pairs = [
+            (&off.layers[0].w_o.val, &plain.layers[0].w_o.val),
+            (&off.layers[0].w_qkv.val, &plain.layers[0].w_qkv.val),
+        ];
+        for (i, (a, b)) in pairs.iter().enumerate() {
+            let a = pollster::block_on(engine.read_buffer(a)).unwrap();
+            let b = pollster::block_on(engine.read_buffer(b)).unwrap();
+            let a: Vec<u32> = a.iter().map(|v| v.to_bits()).collect();
+            let b: Vec<u32> = b.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(a, b, "matrix {i} differs between rank 0 and no subspace at all");
+        }
     }
 }

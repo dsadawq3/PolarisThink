@@ -104,6 +104,11 @@ pub fn resolve(raw: &TrainArgs, file: &FileConfig) -> Result<ResolvedTrain> {
             optim_file.and_then(|s| s.muon_momentum),
             optim_default.muon_momentum,
         ),
+        subspace_rank: pick(
+            raw.subspace_rank,
+            optim_file.and_then(|s| s.subspace_rank),
+            optim_default.subspace_rank,
+        ),
     };
 
     let data_file = file.data.as_ref();

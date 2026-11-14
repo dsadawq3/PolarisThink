@@ -13,6 +13,7 @@ mod model;
 mod muon;
 mod optim;
 mod param;
+mod subspace;
 mod uniforms;
 
 pub use config::ModelConfig;

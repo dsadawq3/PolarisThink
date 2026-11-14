@@ -332,6 +332,30 @@ pub async fn run_training(
         ..Default::default()
     };
 
+    // Baked after the weights, so the rank picks the subspace and not the initial model: two
+    // runs that differ only in this value are paired. The basis comes out of the seeded stream,
+    // so `--seed` and the rank together decide it.
+    model.configure_subspace(engine, kernels, optim.subspace_rank);
+    if let Some(subspace) = &model.subspace {
+        let narrowest = model.config.hidden_dim.min(model.config.intermediate_dim);
+        let clamp = if subspace.rank < optim.subspace_rank {
+            format!(
+                " (clamped from {}: the rank stays below half of the narrowest row count, {})",
+                optim.subspace_rank, narrowest
+            )
+        } else {
+            String::new()
+        };
+        println!(
+            "  🧭 Subspace: rank {} of {} rows on {} hidden matrices, {:.0} KB of basis and scratch{}",
+            subspace.rank,
+            narrowest,
+            subspace.params.len(),
+            subspace.device_bytes() as f64 / 1024.0,
+            clamp
+        );
+    }
+
     let training_args = TrainingArgs {
         max_steps: run.steps,
         batch_size: data.batch_size,

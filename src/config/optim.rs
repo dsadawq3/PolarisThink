@@ -16,6 +16,10 @@ pub struct OptimSpec {
     pub adam_eps: f32,
     pub muon_lr: f32,
     pub muon_momentum: f32,
+    /// Rank of the random subspace the hidden matrices may move in; 0 disables the constraint.
+    /// A positive rank is clamped to half of the narrowest hidden dimension when the model is
+    /// built, so nothing here has to be checked against the model shape.
+    pub subspace_rank: usize,
 }
 
 impl Default for OptimSpec {
@@ -30,6 +34,7 @@ impl Default for OptimSpec {
             adam_eps: 1e-8,
             muon_lr: 0.0,
             muon_momentum: 0.95,
+            subspace_rank: 0,
         }
     }
 }
@@ -86,7 +91,6 @@ impl OptimSpec {
             "--muon-momentum must be in [0, 1): got {}",
             self.muon_momentum
         );
-
         // --warmup-steps is deliberately not compared with --steps: a warmup longer than the
         // run is a single ramp from 0 to lr, which `schedule.rs` produces without a special
         // case, and a one-shot ramp is a legitimate experiment.

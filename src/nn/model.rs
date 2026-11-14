@@ -1,6 +1,7 @@
 use super::config::ModelConfig;
 use super::muon::{MuonParam, MuonScratch};
 use super::param::Parameter;
+use super::subspace::SubspaceState;
 use crate::vulkan::GpuBuffer;
 use wgpu::BindGroup;
 
@@ -149,6 +150,10 @@ pub struct PolarisTransformer {
     // Muon state for the 4 hidden matrices of every layer: qkv, o, gate_up, down
     pub muon_scratch: MuonScratch,
     pub muon: Vec<MuonParam>,
+    /// The subspace constraint on those same matrices, `None` until `configure_subspace` bakes
+    /// it and for every run that leaves the rank at 0. Independent of `muon`: with both set the
+    /// gradient is projected first and Muon orthogonalises the projected tensor.
+    pub subspace: Option<SubspaceState>,
 
     // Pre-Baked BindGroups for Zero-CPU-Allocation Dispatch
     pub layer_bind_groups: Vec<LayerBindGroups>,

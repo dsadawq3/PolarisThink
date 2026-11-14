@@ -85,6 +85,9 @@ pub struct OptimSection {
     pub muon_lr: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub muon_momentum: Option<f32>,
+    /// 0 = off
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subspace_rank: Option<usize>,
 }
 
 #[derive(Debug, Default, Clone, serde::Deserialize, serde::Serialize)]
@@ -234,6 +237,7 @@ pub fn to_toml_string(resolved: &ResolvedTrain) -> Result<String> {
             adam_eps: Some(resolved.optim.adam_eps),
             muon_lr: Some(resolved.optim.muon_lr),
             muon_momentum: Some(resolved.optim.muon_momentum),
+            subspace_rank: Some(resolved.optim.subspace_rank),
         }),
         data: Some(DataSection {
             train_file: resolved.data.train_file.clone(),

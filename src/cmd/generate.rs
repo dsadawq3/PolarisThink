@@ -33,6 +33,8 @@ struct SidecarArch {
     num_heads: usize,
     seq_len: usize,
     qk_norm: bool,
+    depth_mix: bool,
+    tie_embeddings: bool,
 }
 
 fn read_sidecar(checkpoint: &Path) -> Option<SidecarArch> {
@@ -48,6 +50,8 @@ fn read_sidecar(checkpoint: &Path) -> Option<SidecarArch> {
         num_heads: num("num_heads")?,
         seq_len: num("seq_len")?,
         qk_norm: c.get("qk_norm").and_then(|v| v.as_bool()).unwrap_or(true),
+        depth_mix: c.get("train_depth_mix").and_then(|v| v.as_bool()).unwrap_or(false),
+        tie_embeddings: c.get("tie_embeddings").and_then(|v| v.as_bool()).unwrap_or(false),
     })
 }
 
@@ -184,6 +188,11 @@ pub async fn run_generation(
     // A checkpoint trained without QK-Norm needs the matching forward pass, or the attention
     // reads differently shaped Q/K than it was trained with.
     let no_qk_norm = args.no_qk_norm || arch.as_ref().map(|a| !a.qk_norm).unwrap_or(false);
+    // Both of these change the graph, not just a hyperparameter: a tied checkpoint decoded with
+    // a free head has an untrained projection, and a depth-mixed one decoded without the mix
+    // reads the wrong residual stream. The sidecar is the record of what the weights are.
+    let tie_embeddings = arch.as_ref().map(|a| a.tie_embeddings).unwrap_or(false);
+    let depth_mix = arch.as_ref().map(|a| a.depth_mix).unwrap_or(false);
     let batch_size = 1;
 
     if let Some(ref bp) = bpe_path {
@@ -200,6 +209,10 @@ pub async fn run_generation(
             seq_len,
         );
         config.qk_norm = !no_qk_norm;
+    config.tie_embeddings = tie_embeddings;
+    config.train_depth_mix = depth_mix;
+        config.tie_embeddings = tie_embeddings;
+        config.train_depth_mix = depth_mix;
 
         let mut model = PolarisTransformer::new(engine, kernels, config, batch_size)?;
         model.load_checkpoint(engine, kernels, &args.checkpoint)?;

@@ -1038,6 +1038,7 @@ impl PolarisTransformer {
             grad_sq,
             muon_scratch,
             muon,
+            subspace: None,
             layer_bind_groups,
             mix_fwd_bg,
             mix_bwd_bg,
