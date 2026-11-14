@@ -14,7 +14,8 @@
 //! needs the whole text in memory anyway, and those paths exist for small corpora and quick
 //! experiments, not for a billion-token pre-tokenized stream.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -65,36 +66,79 @@ impl BpeTokenizer {
     }
 
     pub fn encode(&self, text: &str) -> Vec<u32> {
-        let mut tokens: Vec<u32> = text
-            .as_bytes()
-            .iter()
-            .map(|&b| self.byte_to_id[b as usize])
-            .collect();
+        // The merge order is "lowest rank first, leftmost occurrence first", which is what the
+        // rank table defines. Applying it with a heap and a linked list of live positions is
+        // O(n log n); rescanning the whole sequence for the best pair, which this used to do,
+        // is O(n^2) and turns a 300 KB book into a minute of work and a 100 MB corpus into a
+        // run that never ends. The output is the same sequence of ids: a rank is unique to its
+        // pair, so ties can only be two occurrences of the same merge, and merging either of
+        // them first produces the same tokens.
+        let bytes = text.as_bytes();
+        if bytes.is_empty() {
+            return Vec::new();
+        }
+        assert!(
+            bytes.len() <= u32::MAX as usize,
+            "a text longer than 4 GiB cannot be encoded in one BPE pass"
+        );
+        let n = bytes.len() as u32;
+        let mut tokens: Vec<u32> = bytes.iter().map(|&b| self.byte_to_id[b as usize]).collect();
+        let mut next: Vec<u32> = (1..=n).collect();
+        let mut prev: Vec<u32> = (0..n).map(|i| i.wrapping_sub(1)).collect();
+        let mut dead = vec![false; n as usize];
 
-        while tokens.len() >= 2 {
-            let mut best_rank = u32::MAX;
-            let mut best_idx = None;
-            let mut best_new_id = None;
-
-            for i in 0..tokens.len() - 1 {
-                let pair = (tokens[i], tokens[i + 1]);
-                if let Some(&(rank, new_id)) = self.merge_rules.get(&pair) {
-                    if rank < best_rank {
-                        best_rank = rank;
-                        best_idx = Some(i);
-                        best_new_id = Some(new_id);
-                    }
-                }
-            }
-
-            if let (Some(idx), Some(new_id)) = (best_idx, best_new_id) {
-                tokens.splice(idx..=idx + 1, std::iter::once(new_id));
-            } else {
-                break;
+        let mut heap: BinaryHeap<Reverse<(u32, u32, u32, u32)>> = BinaryHeap::new();
+        for left in 0..n - 1 {
+            let (a, b) = (tokens[left as usize], tokens[left as usize + 1]);
+            if let Some(&(rank, _)) = self.merge_rules.get(&(a, b)) {
+                heap.push(Reverse((rank, left, a, b)));
             }
         }
 
-        tokens
+        while let Some(Reverse((_, left, a, b))) = heap.pop() {
+            // Entries written before their position changed are stale; the pair has to still be
+            // adjacent and still be the pair the entry named.
+            if dead[left as usize] {
+                continue;
+            }
+            let right = next[left as usize];
+            if right >= n || dead[right as usize] {
+                continue;
+            }
+            if tokens[left as usize] != a || tokens[right as usize] != b {
+                continue;
+            }
+            let Some(&(_, merged)) = self.merge_rules.get(&(a, b)) else {
+                continue;
+            };
+
+            tokens[left as usize] = merged;
+            dead[right as usize] = true;
+            let after = next[right as usize];
+            next[left as usize] = after;
+            if after < n {
+                prev[after as usize] = left;
+                let forward = tokens[after as usize];
+                if let Some(&(rank, _)) = self.merge_rules.get(&(merged, forward)) {
+                    heap.push(Reverse((rank, left, merged, forward)));
+                }
+            }
+            let before = prev[left as usize];
+            if before != u32::MAX {
+                let previous = tokens[before as usize];
+                if let Some(&(rank, _)) = self.merge_rules.get(&(previous, merged)) {
+                    heap.push(Reverse((rank, before, previous, merged)));
+                }
+            }
+        }
+
+        let mut output = Vec::with_capacity(n as usize / 2);
+        let mut index = 0u32;
+        while index < n {
+            output.push(tokens[index as usize]);
+            index = next[index as usize];
+        }
+        output
     }
 
     pub fn encode_prompt(&self, text: &str) -> Vec<u32> {

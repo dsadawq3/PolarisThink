@@ -70,6 +70,10 @@ pub fn resolve(raw: &TrainArgs, file: &FileConfig) -> Result<ResolvedTrain> {
         // direction and is off unless one of the two asks for it.
         tie_embeddings: raw.tie_embeddings
             || model_file.and_then(|s| s.tie_embeddings).unwrap_or(model_default.tie_embeddings),
+        attention_mscale: raw.attention_mscale
+            || model_file
+                .and_then(|s| s.attention_mscale)
+                .unwrap_or(model_default.attention_mscale),
     };
 
     let optim_file = file.optim.as_ref();

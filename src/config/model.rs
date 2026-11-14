@@ -18,6 +18,7 @@ pub struct ModelSpec {
     pub qk_norm: bool,
     pub depth_mix: bool,
     pub tie_embeddings: bool,
+    pub attention_mscale: bool,
 }
 
 impl Default for ModelSpec {
@@ -33,6 +34,7 @@ impl Default for ModelSpec {
             qk_norm: true,
             depth_mix: false,
             tie_embeddings: false,
+            attention_mscale: false,
         }
     }
 }
@@ -62,6 +64,7 @@ impl ModelSpec {
             qk_norm: self.qk_norm,
             train_depth_mix: self.depth_mix,
             tie_embeddings: self.tie_embeddings,
+            attention_mscale: self.attention_mscale,
         };
         probe.validate()
     }
@@ -79,6 +82,7 @@ impl ModelSpec {
         config.qk_norm = self.qk_norm;
         config.train_depth_mix = self.depth_mix;
         config.tie_embeddings = self.tie_embeddings;
+        config.attention_mscale = self.attention_mscale;
         config
     }
 }

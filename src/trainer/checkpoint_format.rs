@@ -218,6 +218,12 @@ pub struct ModelShape {
     /// independently trained head.
     #[serde(default)]
     pub tie_embeddings: bool,
+    /// Multi-scale attention. `#[serde(default)]` for the same reason as `tie_embeddings`: a
+    /// sidecar written before the flag existed decodes with the standard attention, which is the
+    /// graph those weights were trained on, so an old checkpoint still loads and generates the
+    /// text it always did.
+    #[serde(default)]
+    pub attention_mscale: bool,
 }
 
 impl ModelShape {
@@ -234,6 +240,7 @@ impl ModelShape {
             qk_norm: config.qk_norm,
             train_depth_mix: config.train_depth_mix,
             tie_embeddings: config.tie_embeddings,
+            attention_mscale: config.attention_mscale,
         }
     }
 
@@ -268,6 +275,9 @@ impl ModelShape {
         }
         if self.tie_embeddings != config.tie_embeddings {
             out.push("tie_embeddings");
+        }
+        if self.attention_mscale != config.attention_mscale {
+            out.push("attention_mscale");
         }
         out
     }
@@ -590,4 +600,41 @@ pub fn read_moments(path: &Path, sizes: &[usize], momentum_sizes: &[usize]) -> R
     }
 
     Ok(MomentsData { moments, momentum })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ModelShape;
+
+    /// The 451k-parameter reference model's sidecar, written before the multi-scale flag existed:
+    /// no `attention_mscale` key. It has to keep loading, and it has to decode with the standard
+    /// attention, because that is the graph those weights were trained on.
+    const WITHOUT_THE_FLAG: &str = r#"{
+        "vocab_size": 2048,
+        "hidden_dim": 64,
+        "intermediate_dim": 192,
+        "num_layers": 6,
+        "num_heads": 8,
+        "head_dim": 8,
+        "seq_len": 256,
+        "eps": 1e-5,
+        "qk_norm": true,
+        "train_depth_mix": false,
+        "tie_embeddings": true
+    }"#;
+
+    #[test]
+    fn a_sidecar_without_the_mscale_key_decodes_with_standard_attention() {
+        let shape: ModelShape = serde_json::from_str(WITHOUT_THE_FLAG).unwrap();
+        assert!(!shape.attention_mscale, "an old sidecar must default to the standard attention");
+    }
+
+    #[test]
+    fn the_mscale_key_round_trips() {
+        let json = WITHOUT_THE_FLAG.replace("\"tie_embeddings\": true", "\"tie_embeddings\": true, \"attention_mscale\": true");
+        let shape: ModelShape = serde_json::from_str(&json).unwrap();
+        assert!(shape.attention_mscale);
+        let written = serde_json::to_string(&shape).unwrap();
+        assert_eq!(serde_json::from_str::<ModelShape>(&written).unwrap(), shape);
+    }
 }

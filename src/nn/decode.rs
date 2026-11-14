@@ -50,7 +50,9 @@ use wgpu::{BindGroup, CommandEncoder};
 /// cache shape never force a rebind.
 ///
 /// `pos` is the position of the token being appended, `capacity` the cache depth, `scale` the
-/// softmax scale `1 / sqrt(head_dim)` — the same expression the batched path bakes.
+/// softmax scale `1 / sqrt(head_dim)` — the same expression the batched path bakes. `window` and
+/// `mscale` are the multi-scale attention switch (`ModelConfig::attention_mscale`), which the
+/// decoder copies from the checkpoint's sidecar.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct DecodeUniforms {
@@ -59,9 +61,9 @@ struct DecodeUniforms {
     num_heads: u32,
     head_dim: u32,
     scale: f32,
+    window: u32,
+    mscale: u32,
     _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
 }
 
 /// The single-row activations of one block. Every one of them is a row of the matching buffer in
@@ -121,6 +123,10 @@ pub struct Decoder {
     head_dim: usize,
     seq_len: usize,
     qk_norm: bool,
+    /// The multi-scale attention switch as the two integers the decode kernels read, and the key
+    /// window it implies. Constants of the graph, like `qk_norm`.
+    attention_mscale: u32,
+    attention_window: u32,
 
     tokens: GpuBuffer,
     /// the per-step uniform shared by RoPE-at-`pos`, the cache append and the decode attention
@@ -151,6 +157,8 @@ impl Decoder {
         let seq_len = model.config.seq_len;
         let eps = model.config.eps;
         let qk_norm = model.config.qk_norm;
+        let attention_mscale = model.config.attention_mscale as u32;
+        let attention_window = model.config.attention_window() as u32;
 
         let device = &engine.device;
         let vec4 = (d / 4) as u32;
@@ -167,9 +175,9 @@ impl Decoder {
                 num_heads: heads as u32,
                 head_dim: head_dim as u32,
                 scale: 1.0 / (head_dim as f32).sqrt(),
+                window: attention_window,
+                mscale: attention_mscale,
                 _pad0: 0,
-                _pad1: 0,
-                _pad2: 0,
             },
         );
 
@@ -467,6 +475,8 @@ impl Decoder {
             head_dim,
             seq_len,
             qk_norm,
+            attention_mscale,
+            attention_window,
             tokens,
             uniform,
             x_embed,
@@ -524,9 +534,9 @@ impl Decoder {
             num_heads: heads,
             head_dim: self.head_dim as u32,
             scale: 1.0 / (self.head_dim as f32).sqrt(),
+            window: self.attention_window,
+            mscale: self.attention_mscale,
             _pad0: 0,
-            _pad1: 0,
-            _pad2: 0,
         };
         engine.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&shape));
 

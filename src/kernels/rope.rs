@@ -3,11 +3,20 @@
 //! Memory layout: `QKV[batch_seq x 3 x hidden_dim]` with `hidden_dim = num_heads * head_dim`,
 //! i.e. per token a contiguous `[Q | K | V]` of `hidden_dim` floats each. One thread rotates
 //! one (token, head, pair) — a pair being two adjacent floats — with
-//! `theta^(-2i/head_dim)`, `theta = 10000`, and the position taken as `row % seq_len`. The
-//! stride between Q and K is `hidden_dim` inside the token, and V is never touched.
+//! `base^(-2i/head_dim)` and the position taken as `row % seq_len`. The stride between Q and K is
+//! `hidden_dim` inside the token, and V is never touched.
+//!
+//! `base` is `10000` for the whole model unless `mscale` is set, in which case head `h` of `H`
+//! gets `10^(2 + 4h/(H-1))`: `1e2` on the first head (fast rotation, so position is resolved
+//! sharply and neighbours dominate) and `1e6` on the last (slow rotation, so a position barely
+//! moves the vector and the head can look far). The wavelength spread is what gives the heads
+//! different views at an unchanged parameter count, and it is why the same kernel can serve the
+//! local half of `nn/attention.rs` as well as the global half.
 //!
 //! `sign = 1.0` rotates (`q0 c - q1 s`, `q0 s + q1 c`), `sign = -1.0` is the inverse rotation
-//! the backward applies in place, which is why one pipeline serves both directions.
+//! the backward applies in place, which is why one pipeline serves both directions. Because the
+//! inverse is the same rotation of the same head's frequency, the backward needs nothing new for
+//! the multi-scale case.
 //!
 //! Constraints: `head_dim` must be even (pairs are adjacent floats) and the launch is
 //! `batch_seq * num_heads * head_dim / 2` elements on the flat 2D grid.
@@ -21,9 +30,9 @@ struct RoPEUniforms {
     head_dim: u32,
     seq_len: u32,
     sign: f32,
+    mscale: u32,
     _pad0: u32,
     _pad1: u32,
-    _pad2: u32,
 };
 
 @group(0) @binding(0) var<uniform> u: RoPEUniforms;
@@ -47,7 +56,15 @@ fn main(
     let bs_idx = head_and_seq / u.num_heads;
     let pos = bs_idx % u.seq_len;
 
-    let freq = 1.0 / pow(10000.0, f32(2u * pair_idx) / f32(u.head_dim));
+    // The uniform plain path is spelled out exactly as it was before the per-head bases existed,
+    // so a model with the flag off rotates bit for bit as it used to.
+    var freq: f32;
+    if (u.mscale != 0u) {
+        let base = pow(10.0, 2.0 + 4.0 * f32(head_idx) / f32(max(u.num_heads, 2u) - 1u));
+        freq = 1.0 / pow(base, f32(2u * pair_idx) / f32(u.head_dim));
+    } else {
+        freq = 1.0 / pow(10000.0, f32(2u * pair_idx) / f32(u.head_dim));
+    }
     let angle = f32(pos) * freq * u.sign;
     let cos_val = cos(angle);
     let sin_val = sin(angle);

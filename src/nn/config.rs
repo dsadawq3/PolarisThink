@@ -67,6 +67,20 @@ pub struct ModelConfig {
     /// the checkpoint the weights came from: a tied run resumes a tied checkpoint, and the master
     /// is refreshed at load, but an untied run would then train the head independently again.
     pub tie_embeddings: bool,
+    /// Multi-scale attention: the fast-rotation half of the heads is local, the slow half global,
+    /// and each head rotates at its own base. Costs no parameter and no checkpoint byte.
+    ///
+    /// The pairings are deliberate. `rope::ROPE_WGSL` gives head `h` of `H` the base
+    /// `10^(2 + 4h/(H-1))`, `1e2` on head 0 up to `1e6` on the last, and the window goes to the
+    /// heads whose base is below the middle of that range — the same half, `h < H/2`. A head with
+    /// a short wavelength resolves order finely and is the one that benefits from a local view;
+    /// giving the short window to the slow heads instead would pair the two mechanisms against
+    /// each other, since a long-wavelength head is the only one that can still tell positions far
+    /// apart.
+    ///
+    /// A checkpoint whose sidecar predates the flag decodes with the standard attention: see
+    /// `trainer::checkpoint_format::ModelShape::attention_mscale`.
+    pub attention_mscale: bool,
 }
 
 impl ModelConfig {
@@ -101,7 +115,15 @@ impl ModelConfig {
             qk_norm: true,
             train_depth_mix: false,
             tie_embeddings: false,
+            attention_mscale: false,
         }
+    }
+
+    /// The keys a local head may see: a quarter of the context, but never fewer than 16. A
+    /// shorter window would leave the local half summarising nothing the global half cannot also
+    /// see, and 16 is the shortest span that still holds a phrase at this vocabulary.
+    pub fn attention_window(&self) -> usize {
+        (self.seq_len / 4).max(16)
     }
 
     /// Check the dimensions the kernels assume, for a config that came from the command line
@@ -185,5 +207,23 @@ impl ModelConfig {
         let lm_head_params = if self.tie_embeddings { 0 } else { self.hidden_dim * self.vocab_size };
 
         embedding_params + (self.num_layers * per_layer) + final_norm_params + lm_head_params
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ModelConfig;
+
+    /// The local window is a quarter of the context but never under 16 positions, and it is
+    /// derived from the config rather than stored, so the trainer and the decoder cannot disagree
+    /// about it.
+    #[test]
+    fn the_window_is_a_quarter_of_the_context_with_a_floor() {
+        let window = |seq_len| ModelConfig::new(4, 32, 64, 1, 2, seq_len).attention_window();
+        assert_eq!(window(256), 64);
+        assert_eq!(window(128), 32);
+        assert_eq!(window(64), 16);
+        assert_eq!(window(32), 16);
+        assert_eq!(window(8), 16);
     }
 }

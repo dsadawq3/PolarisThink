@@ -313,9 +313,9 @@ fn prebake_layer(
         head_dim: head_d as u32,
         seq_len: seq as u32,
         sign: 1.0,
+        mscale: ctx.config.attention_mscale as u32,
         _pad0: 0,
         _pad1: 0,
-        _pad2: 0,
     });
     let rope_fwd = make_bind_group(
         dev,
@@ -345,15 +345,17 @@ fn prebake_layer(
     );
 
     // 4. Attention Forward
+    let mscale = ctx.config.attention_mscale as u32;
+    let window = ctx.config.attention_window() as u32;
     let u_attn_fwd = make_uniform_buf(dev, "u_attn_fwd", &AttnUniforms {
         batch_size: batch_size as u32,
         seq_len: seq as u32,
         num_heads: heads as u32,
         head_dim: head_d as u32,
         scale: 1.0 / (head_d as f32).sqrt(),
+        window,
+        mscale,
         _pad0: 0,
-        _pad1: 0,
-        _pad2: 0,
     });
     let attn_fwd = make_bind_group(
         dev,
@@ -520,9 +522,11 @@ fn prebake_layer(
         num_heads: heads as u32,
         head_dim: head_d as u32,
         scale: 1.0 / (head_d as f32).sqrt(),
+        // dQ, dK and dV read the same window the forward read: one mask in one uniform, so the
+        // gradient cannot disagree with the function it is the gradient of.
+        window,
+        mscale,
         _pad0: 0,
-        _pad1: 0,
-        _pad2: 0,
     });
     let attn_bwd_q = make_bind_group(
         dev,
@@ -550,9 +554,11 @@ fn prebake_layer(
         head_dim: head_d as u32,
         seq_len: seq as u32,
         sign: -1.0,
+        // The per-head bases are part of the rotation, so the inverse has to use the same ones:
+        // `sign` flips the angle, it does not change which frequency a head rotates at.
+        mscale: ctx.config.attention_mscale as u32,
         _pad0: 0,
         _pad1: 0,
-        _pad2: 0,
     });
     let rope_bwd = make_bind_group(
         dev,

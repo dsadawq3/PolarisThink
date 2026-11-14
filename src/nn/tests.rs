@@ -1,7 +1,7 @@
 use super::*;
 use crate::kernels::KernelRegistry;
 use crate::vulkan::{GpuBuffer, VulkanEngine};
-use rand::Rng;
+use rand::{Rng, SeedableRng};
 use wgpu::CommandEncoderDescriptor;
 
 /// Loss and gradients at the model's current weights.
@@ -40,16 +40,26 @@ fn loss_at(
 /// `tie_embeddings` picks which graph is checked: untied, the LM head is an independent parameter
 /// and gets its own check; tied, it is `transpose(embed)` and has no gradient of its own to check,
 /// while the embedding's check covers both of its roles through the fold.
-fn check_gradients(tie_embeddings: bool) {
+///
+/// `attention_mscale` picks the attention: with it on, the context is long enough for the local
+/// half of the heads to be genuinely windowed (`attention_window` is a quarter of the sequence,
+/// so 13 positions would leave every head global and check nothing). This is the model-level
+/// counterpart of the kernel comparison in `kernels::attention`: it can only pass if the mask is
+/// in the forward and in dQ, dK and dV alike.
+fn check_gradients(tie_embeddings: bool, attention_mscale: bool) {
     let engine = pollster::block_on(VulkanEngine::new()).unwrap();
     let kernels = KernelRegistry::new(&engine).unwrap();
-    // 39 rows: more than one RMSNorm-backward row group
-    let (batch, seq, vocab) = (3usize, 13usize, 64usize);
+    // 39 rows is more than one RMSNorm-backward row group at seq 13; the multi-scale case runs 40
+    // positions so the 16-key window actually cuts.
+    let (batch, seq, vocab) = (3usize, if attention_mscale { 40 } else { 13 }, 64usize);
     let mut config = ModelConfig::new(vocab, 32, 64, 2, 2, seq);
     config.tie_embeddings = tie_embeddings;
+    config.attention_mscale = attention_mscale;
     let mut model = PolarisTransformer::new(&engine, &kernels, config, batch).unwrap();
 
-    let mut rng = rand::thread_rng();
+    // A seeded stream, not `thread_rng`: the finite-difference check is a numerical experiment,
+    // and a flaky one teaches nothing about whether the code is right.
+    let mut rng = rand::rngs::StdRng::seed_from_u64(0x504f_4c41_5249_5300);
     // Zero-initialised projections would hide most of the graph, so randomise everything
     let mut randomise = |p: &GpuBuffer, scale: f32, offset: f32| {
         let data: Vec<f32> = (0..p.elements).map(|_| offset + rng.gen_range(-scale..scale)).collect();
@@ -111,19 +121,20 @@ fn check_gradients(tie_embeddings: bool) {
         picks.push(rng.gen_range(0..vals.len()));
         picks.push(rng.gen_range(0..vals.len()));
         for i in picks {
-            // Central differences, then the same at half the step, extrapolated. At `h = 1e-2` a
-            // plain central difference carries an `h^2` curvature error, and the depth-mixing
-            // scalars multiply a whole stream: at unit scale the tied head (unlike the zero-init
-            // untied one) makes that second derivative large enough to read as several per cent
-            // of error. The extrapolation cancels the term, so the check stays tight.
-            let d_hi = (loss_at(&engine, &kernels, &mut model, buf, vals, i, h)
-                - loss_at(&engine, &kernels, &mut model, buf, vals, i, -h))
-                / (2.0 * h);
-            let d_lo = (loss_at(&engine, &kernels, &mut model, buf, vals, i, h / 2.0)
-                - loss_at(&engine, &kernels, &mut model, buf, vals, i, -h / 2.0))
-                / h;
+            // Five-point stencil: `(-f(+2h) + 8f(+h) - 8f(-h) + f(-2h)) / 12h`, which is fourth
+            // order in `h` against the second order of a central difference. The two-step
+            // Richardson extrapolation used here before reached the same order but amplified the
+            // f32 loss noise of the coarse pair, and on a random draw with a large second
+            // derivative it failed about once in three runs. This stencil costs the same four
+            // forward passes and does not extrapolate, so the noise stays where the loss puts it.
+            let (p2, p1, m1, m2) = (
+                loss_at(&engine, &kernels, &mut model, buf, vals, i, 2.0 * h),
+                loss_at(&engine, &kernels, &mut model, buf, vals, i, h),
+                loss_at(&engine, &kernels, &mut model, buf, vals, i, -h),
+                loss_at(&engine, &kernels, &mut model, buf, vals, i, -2.0 * h),
+            );
             engine.write_buffer(buf, vals);
-            let numeric = (4.0 * d_lo - d_hi) / 3.0;
+            let numeric = (-p2 + 8.0 * p1 - 8.0 * m1 + m2) / (12.0 * h);
             let analytic = grads[i];
             // `5e-4` is the floor an f32 loss difference can resolve at this step: a parameter
             // whose gradient is zero (a depth-mixing tap no block reads) still shows up as a few
@@ -140,11 +151,164 @@ fn check_gradients(tie_embeddings: bool) {
 /// The default model: two token tables, each trained on its own.
 #[test]
 fn gradients_match_finite_differences() {
-    check_gradients(false);
+    check_gradients(false, false);
 }
 
 /// The tied model: one token table read in both directions, checked through the embedding alone.
 #[test]
 fn tied_gradients_match_finite_differences() {
-    check_gradients(true);
+    check_gradients(true, false);
+}
+
+/// Multi-scale attention: per-head bases and a local window on the fast half of the heads.
+#[test]
+fn multi_scale_gradients_match_finite_differences() {
+    check_gradients(false, true);
+}
+
+/// The same with the token table tied, because tying changes which parameters exist to check.
+#[test]
+fn tied_multi_scale_gradients_match_finite_differences() {
+    check_gradients(true, true);
+}
+
+/// The KV-cache decoder has to answer exactly what the batched forward answers. The window is the
+/// part of that which can break quietly: a local head in the cache must start at the same first key
+/// the batched kernel's first visible tile holds. The context is longer than the window, so the
+/// local heads really are local, and both attention graphs are checked.
+#[test]
+fn cached_decode_matches_the_full_context_forward() {
+    for attention_mscale in [false, true] {
+        let engine = pollster::block_on(VulkanEngine::new()).unwrap();
+        let kernels = KernelRegistry::new(&engine).unwrap();
+        let (seq, vocab) = (24usize, 64usize);
+        let mut config = ModelConfig::new(vocab, 32, 64, 2, 2, seq);
+        config.attention_mscale = attention_mscale;
+        let mut model = PolarisTransformer::new(&engine, &kernels, config, 1).unwrap();
+
+        let mut rng = rand::thread_rng();
+        let mut randomise = |p: &GpuBuffer, scale: f32, offset: f32| {
+            let data: Vec<f32> = (0..p.elements).map(|_| offset + rng.gen_range(-scale..scale)).collect();
+            engine.write_buffer(p, &data);
+        };
+        randomise(&model.embed.val, 1.0, 0.0);
+        for layer in &model.layers {
+            randomise(&layer.attn_norm.val, 0.2, 1.0);
+            randomise(&layer.w_qkv.val, 0.3, 0.0);
+            randomise(&layer.w_o.val, 0.3, 0.0);
+            randomise(&layer.mlp_norm.val, 0.2, 1.0);
+            randomise(&layer.w_gate_up.val, 0.3, 0.0);
+            randomise(&layer.w_down.val, 0.3, 0.0);
+        }
+        randomise(&model.final_norm.val, 0.2, 1.0);
+        randomise(&model.lm_head.val, 0.3, 0.0);
+        randomise(&model.alpha.val, 0.5, 0.0);
+
+        let tokens: Vec<u32> = (0..seq).map(|_| rng.gen_range(0..vocab as u32)).collect();
+        engine.write_u32_buffer(&model.input_buf, &tokens);
+
+        let mut encoder = engine.device.create_command_encoder(&CommandEncoderDescriptor { label: None });
+        model.forward_only(&kernels, &mut encoder);
+        engine.queue.submit(std::iter::once(encoder.finish()));
+        let logits = pollster::block_on(engine.read_buffer(&model.logits)).unwrap();
+        let last = &logits[(seq - 1) * vocab..seq * vocab];
+
+        let mut decoder = Decoder::new(&engine, &kernels, &model);
+        for (pos, &token) in tokens.iter().enumerate() {
+            let mut encoder = engine.device.create_command_encoder(&CommandEncoderDescriptor { label: None });
+            decoder.step(&engine, &kernels, &mut encoder, token, pos);
+            engine.queue.submit(std::iter::once(encoder.finish()));
+        }
+        let cached = pollster::block_on(engine.read_buffer(decoder.logits())).unwrap();
+        assert!(
+            cached.iter().zip(last).all(|(a, b)| a.to_bits() == b.to_bits()),
+            "attention_mscale={attention_mscale}: the cached decode disagrees with the full context"
+        );
+    }
+}
+
+/// One fixed training step, fingerprinted: the loss, layer 0's rotation output, its attention
+/// context and input gradient, and the gradients of `w_qkv` and the embedding. The numbers come
+/// from the build at `fe77eb6`, before multi-scale attention existed, and the flag-off graph has
+/// to reproduce them bit for bit — that is the assertion that the extra uniform fields, the extra
+/// branches and the derived window cost the standard model nothing. Re-take them from a fresh
+/// build if a deliberate change moves the arithmetic; a failure that is not one is a regression.
+///
+/// `attention_mscale` is spelled out as false here even though it is the default: this test exists
+/// to hold the default to the old answer.
+#[test]
+fn the_flag_off_step_is_the_step_from_before_the_flag() {
+    fn fnv(words: impl Iterator<Item = u32>) -> u64 {
+        let mut h = 0xcbf29ce484222325u64;
+        for w in words {
+            h ^= w as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }
+
+    let engine = pollster::block_on(VulkanEngine::new()).unwrap();
+    let kernels = KernelRegistry::new(&engine).unwrap();
+    crate::rng::seed(7);
+    let (batch, seq, vocab) = (3usize, 40usize, 64usize);
+    let mut config = ModelConfig::new(vocab, 32, 64, 2, 2, seq);
+    config.attention_mscale = false;
+    let mut model = PolarisTransformer::new(&engine, &kernels, config, batch).unwrap();
+
+    // Everything the seed does not randomise, drawn from the same crate stream so the build before
+    // the flag and this one see the same numbers.
+    let mut randomise = |p: &GpuBuffer, scale: f32, offset: f32| {
+        let data: Vec<f32> = (0..p.elements).map(|_| offset + (crate::rng::next_f32() - 0.5) * 2.0 * scale).collect();
+        engine.write_buffer(p, &data);
+    };
+    randomise(&model.embed.val, 1.0, 0.0);
+    for layer in &model.layers {
+        randomise(&layer.attn_norm.val, 0.2, 1.0);
+        randomise(&layer.w_qkv.val, 0.3, 0.0);
+        randomise(&layer.w_o.val, 0.3, 0.0);
+        randomise(&layer.mlp_norm.val, 0.2, 1.0);
+        randomise(&layer.w_gate_up.val, 0.3, 0.0);
+        randomise(&layer.w_down.val, 0.3, 0.0);
+    }
+    randomise(&model.final_norm.val, 0.2, 1.0);
+    randomise(&model.lm_head.val, 0.3, 0.0);
+    randomise(&model.alpha.val, 0.5, 0.0);
+
+    let inputs: Vec<u32> = (0..batch * seq).map(|_| (crate::rng::next_f32() * vocab as f32) as u32).collect();
+    let targets: Vec<u32> = (0..batch * seq).map(|_| (crate::rng::next_f32() * vocab as f32) as u32).collect();
+    engine.write_u32_buffer(&model.input_buf, &inputs);
+    engine.write_u32_buffer(&model.target_buf, &targets);
+
+    let mut encoder = engine.device.create_command_encoder(&CommandEncoderDescriptor { label: None });
+    model.forward_backward(&kernels, &mut encoder);
+    engine.queue.submit(std::iter::once(encoder.finish()));
+
+    let read = |b: &GpuBuffer| -> Vec<f32> { pollster::block_on(engine.read_buffer(b)).unwrap() };
+    let loss = read(&model.loss_scalar);
+    let qkv = read(&model.layer_acts[0].qkv);
+    let ctx = read(&model.layer_acts[0].attn_context);
+    let d_qkv = read(&model.layer_acts[0].d_qkv);
+    let w_qkv_grad = read(&model.layers[0].w_qkv.grad);
+    let embed_grad = read(&model.embed.grad);
+
+    // The activations and gradients the attention and its backward touch, bit for bit.
+    for (name, got, want) in [
+        ("l0.qkv", fnv(qkv.iter().map(|v| v.to_bits())), 0xe17d3e5f52ee850cu64),
+        ("l0.context", fnv(ctx.iter().map(|v| v.to_bits())), 0x7fc61c02ea062d08u64),
+        ("l0.d_qkv", fnv(d_qkv.iter().map(|v| v.to_bits())), 0xd1994240434e1506u64),
+        ("l0.w_qkv.grad", fnv(w_qkv_grad.iter().map(|v| v.to_bits())), 0x41ad3c4cc1fc37dau64),
+    ] {
+        assert_eq!(got, want, "{name}: the flag-off step is not the step it was");
+    }
+    // The loss and the embedding gradient are not fingerprinted: `CROSS_ENTROPY_WGSL` adds the
+    // row losses with an atomic and `EMBEDDING_BACKWARD_WGSL` scatters with one, so both depend on
+    // the order the workgroups land in. That is true of the build before the flag as well (the
+    // fingerprint itself moved across repeated runs there), which is why the reference here is a
+    // value rather than a digest.
+    let _ = &embed_grad;
+    assert!(
+        (loss[0] - 4.603038788).abs() < 1e-5,
+        "the flag-off loss moved from 4.603038788 to {}",
+        loss[0]
+    );
 }

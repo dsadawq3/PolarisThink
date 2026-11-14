@@ -35,6 +35,9 @@ struct SidecarArch {
     qk_norm: bool,
     depth_mix: bool,
     tie_embeddings: bool,
+    /// Absent in a sidecar written before the flag existed: the standard attention, which is
+    /// what those weights were trained on.
+    attention_mscale: bool,
 }
 
 fn read_sidecar(checkpoint: &Path) -> Option<SidecarArch> {
@@ -52,6 +55,7 @@ fn read_sidecar(checkpoint: &Path) -> Option<SidecarArch> {
         qk_norm: c.get("qk_norm").and_then(|v| v.as_bool()).unwrap_or(true),
         depth_mix: c.get("train_depth_mix").and_then(|v| v.as_bool()).unwrap_or(false),
         tie_embeddings: c.get("tie_embeddings").and_then(|v| v.as_bool()).unwrap_or(false),
+        attention_mscale: c.get("attention_mscale").and_then(|v| v.as_bool()).unwrap_or(false),
     })
 }
 
@@ -193,6 +197,9 @@ pub async fn run_generation(
     // reads the wrong residual stream. The sidecar is the record of what the weights are.
     let tie_embeddings = arch.as_ref().map(|a| a.tie_embeddings).unwrap_or(false);
     let depth_mix = arch.as_ref().map(|a| a.depth_mix).unwrap_or(false);
+    // A multi-scale checkpoint decoded with one frequency and one window is a different
+    // attention, so this one comes from the sidecar like the other two graph switches.
+    let attention_mscale = arch.as_ref().map(|a| a.attention_mscale).unwrap_or(false);
     let batch_size = 1;
 
     if let Some(ref bp) = bpe_path {
@@ -209,10 +216,9 @@ pub async fn run_generation(
             seq_len,
         );
         config.qk_norm = !no_qk_norm;
-    config.tie_embeddings = tie_embeddings;
-    config.train_depth_mix = depth_mix;
         config.tie_embeddings = tie_embeddings;
         config.train_depth_mix = depth_mix;
+        config.attention_mscale = attention_mscale;
 
         let mut model = PolarisTransformer::new(engine, kernels, config, batch_size)?;
         model.load_checkpoint(engine, kernels, &args.checkpoint)?;
@@ -326,7 +332,12 @@ pub async fn run_generation(
         num_heads,
         seq_len,
     );
+    // The byte path records the same three graph switches as the BPE one above: a checkpoint's
+    // architecture is in its sidecar, not in which tokenizer happened to be found next to it.
     config.qk_norm = !no_qk_norm;
+    config.tie_embeddings = tie_embeddings;
+    config.train_depth_mix = depth_mix;
+    config.attention_mscale = attention_mscale;
 
     let mut model = PolarisTransformer::new(engine, kernels, config, batch_size)?;
     model.load_checkpoint(engine, kernels, &args.checkpoint)?;

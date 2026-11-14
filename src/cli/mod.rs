@@ -47,6 +47,11 @@ pub enum Commands {
     /// Report a pre-tokenized corpus: token count, vocabulary fit, most frequent tokens (no GPU)
     Dataset(DatasetArgs),
 
+    /// Clean text files into one corpus and write the JSON report that proves the cleaning:
+    /// normalisation, junk filters, paragraph dedup by shingles, distinct 16-word shingle share
+    /// before and after (no GPU)
+    Corpus(CorpusArgs),
+
     /// Explain one training step: its stages in dispatch order, the kernel behind each, and
     /// the buffers it reads and writes (no GPU)
     Explain(ExplainArgs),
@@ -216,6 +221,12 @@ pub struct TrainArgs {
     /// (`[model] tie_embeddings`, default false)
     #[arg(long)]
     pub tie_embeddings: bool,
+
+    /// Multi-scale attention: per-head RoPE bases from 1e2 to 1e6 and a local window on the
+    /// fast-rotation half of the heads, at no extra parameter (`[model] attention_mscale`,
+    /// default false)
+    #[arg(long)]
+    pub attention_mscale: bool,
 
     /// Evaluate held-out loss every N steps, 0 disables (`[data] eval_every`, default 0)
     #[arg(long)]
@@ -560,6 +571,21 @@ pub struct DatasetArgs {
     /// Number of most frequent tokens to decode
     #[arg(long, value_name = "N", default_value_t = 20)]
     pub top: usize,
+}
+
+#[derive(Parser, Debug)]
+pub struct CorpusArgs {
+    /// Text file or directory scanned recursively for *.txt; repeat for several sources
+    #[arg(long, value_name = "PATH", required = true)]
+    pub input: Vec<PathBuf>,
+
+    /// Cleaned UTF-8 text destination
+    #[arg(long, value_name = "PATH")]
+    pub out: PathBuf,
+
+    /// JSON report destination: filter counts, paragraphs, distinct-shingle shares
+    #[arg(long, value_name = "PATH")]
+    pub report: PathBuf,
 }
 
 #[derive(Parser, Debug)]

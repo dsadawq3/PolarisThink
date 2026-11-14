@@ -18,8 +18,8 @@ use anyhow::Result;
 use clap::Parser;
 use cli::{Commands, PolarisCli};
 use cmd::{
-    prepare_training, run_benchmark, run_dataset, run_explain, run_generation, run_inspect,
-    run_tokenize, run_training,
+    prepare_training, run_benchmark, run_corpus, run_dataset, run_explain, run_generation,
+    run_inspect, run_tokenize, run_training,
 };
 use kernels::KernelRegistry;
 use telemetry::TelemetryLogger;
@@ -89,6 +89,9 @@ async fn async_main() -> Result<()> {
         Commands::Tokenize(tokenize_args) => run_tokenize(&tokenize_args)?,
 
         Commands::Dataset(dataset_args) => run_dataset(&dataset_args)?,
+
+        // Text in, text out: no device, and no tokenizer either, so it runs on any machine.
+        Commands::Corpus(corpus_args) => run_corpus(&corpus_args)?,
 
         // Reads nothing but its own table and PERF.md: a machine without a Vulkan driver must
         // be able to ask what a step is made of.

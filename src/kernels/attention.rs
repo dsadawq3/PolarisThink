@@ -7,6 +7,26 @@
 //! vectors in registers as HD4 x vec4 (so head_dim must be <= 64 and divisible by 4).
 //! Each thread owns its output rows, so there are no atomics and results are deterministic.
 //!
+//! # Multi-scale attention (`ModelConfig::attention_mscale`)
+//!
+//! With the flag set, the heads stop sharing one view, and nothing is added to the parameter
+//! count:
+//!
+//! - `rope::ROPE_WGSL` rotates head `h` of `H` with its own base, `10^(2 + 4h/(H-1))`, so the
+//!   raw position signal runs from a fast `1e2` to a slow `1e6`. The backward is the same kernel
+//!   with `sign = -1`, which is the inverse rotation *of that head's* frequency, so the spread
+//!   costs nothing on the way back.
+//! - The half of the heads with the fast bases attends only to the last `window` keys (the local
+//!   window lives here, in the four kernels that compute the scores and their gradients); the
+//!   slow half keeps the whole causal range. What falls out of the window is carried by the
+//!   global heads, so no head has to reconstruct a scale it cannot see.
+//!
+//! The mask is applied in the forward and in dQ, dK *and* dV. dK/dV own a key and walk the
+//! queries that attend to it, so there the test is on the query side (`query_end`, and the `end`
+//! clamp inside the tile) instead of on the key. A mask in the forward without the same mask in
+//! all three backward passes trains the gradient of a different function, which is why the CPU
+//! comparison in this file runs all four kernel families for every flag combination.
+//!
 //! # HD4
 //!
 //! `HD4` is the head width in vec4 units, `head_dim / 4`, and it sizes every register row and
@@ -43,9 +63,11 @@ struct AttnUniforms {
     num_heads: u32,
     head_dim: u32,
     scale: f32,
+    // Keys a local head may still reach back over; read only when `mscale` is 1.
+    window: u32,
+    // 0: every head sees the whole causal range. 1: the fast half of the heads is local.
+    mscale: u32,
     _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
 };
 
 @group(0) @binding(0) var<uniform> u: AttnUniforms;
@@ -90,9 +112,26 @@ fn main(
 
     var m: f32 = -1e30;
     var l: f32 = 0.0;
-    let block_end = min(block_start + 64u, u.seq_len);
 
-    for (var t0 = 0u; t0 < block_end; t0 = t0 + TILE) {
+    // Multi-scale attention: the fast-rotation half of the heads (`nn::config` says why that is
+    // the half below `num_heads / 2`) may only see the last `window` keys, so order and immediate
+    // syntax stay with them while the other half carries everything older. With the flag off
+    // `window_start` is 0 and every loop below runs the trip count it ran before.
+    var window_start = 0u;
+    if (u.mscale != 0u && head_idx * 2u < u.num_heads && q_pos + 1u > u.window) {
+        window_start = q_pos + 1u - u.window;
+    }
+
+    // The tile loop is workgroup-wide — every lane stages the same tile through LDS between two
+    // barriers — so its bounds may only depend on the block, never on the lane. `block_start` is
+    // the block's first query, and no query in the block can see a key below its own
+    // `q_pos + 1 - window`, so the block's own first query bounds the tiles from below.
+    let block_end = min(block_start + 64u, u.seq_len);
+    var tile_start = 0u;
+    if (u.mscale != 0u && head_idx * 2u < u.num_heads && block_start + 1u > u.window) {
+        tile_start = ((block_start + 1u - u.window) / TILE) * TILE;
+    }
+    for (var t0 = tile_start; t0 < block_end; t0 = t0 + TILE) {
         workgroupBarrier();
         // 32 staged rows x HD4 lanes, covered by 64 lanes in HD4 / 2 rounds.
         for (var r = 0u; r < (TILE * HD4) / 64u; r = r + 1u) {
@@ -112,12 +151,17 @@ fn main(
         }
         workgroupBarrier();
 
-        // keys t0 .. min(t0 + TILE, q_pos + 1) are visible to this query
+        // keys t0 .. min(t0 + TILE, q_pos + 1) are visible to this query, less the ones a local
+        // head's window has already left behind
         var n = 0u;
         if (q_valid && q_pos >= t0) {
             n = min(TILE, q_pos - t0 + 1u);
         }
-        for (var jj = 0u; jj < n; jj = jj + 1u) {
+        var jj0 = 0u;
+        if (window_start > t0) {
+            jj0 = window_start - t0;
+        }
+        for (var jj = jj0; jj < n; jj = jj + 1u) {
             var sv = vec4<f32>(0.0);
             for (var i = 0u; i < HD4; i = i + 1u) {
                 sv = fma(q[i], k_tile[jj][i], sv);
@@ -161,9 +205,11 @@ struct AttnUniforms {
     num_heads: u32,
     head_dim: u32,
     scale: f32,
+    // Keys a local head may still reach back over; read only when `mscale` is 1.
+    window: u32,
+    // 0: every head sees the whole causal range. 1: the fast half of the heads is local.
+    mscale: u32,
     _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
 };
 
 @group(0) @binding(0) var<uniform> u: AttnUniforms;
@@ -219,8 +265,19 @@ fn main(
         lse = LSE[head_batch * u.seq_len + q_pos];
     }
 
+    // The same window as the forward pass: a head that was evaluated local has a local gradient,
+    // otherwise dQ would be the gradient of a function the forward never computed.
+    var window_start = 0u;
+    if (u.mscale != 0u && head_idx * 2u < u.num_heads && q_pos + 1u > u.window) {
+        window_start = q_pos + 1u - u.window;
+    }
+
     let block_end = min(block_start + 64u, u.seq_len);
-    for (var t0 = 0u; t0 < block_end; t0 = t0 + TILE) {
+    var tile_start = 0u;
+    if (u.mscale != 0u && head_idx * 2u < u.num_heads && block_start + 1u > u.window) {
+        tile_start = ((block_start + 1u - u.window) / TILE) * TILE;
+    }
+    for (var t0 = tile_start; t0 < block_end; t0 = t0 + TILE) {
         workgroupBarrier();
         // 32 staged rows x HD4 lanes, covered by 64 lanes in HD4 / 2 rounds.
         for (var r = 0u; r < (TILE * HD4) / 64u; r = r + 1u) {
@@ -244,7 +301,11 @@ fn main(
         if (q_valid && q_pos >= t0) {
             n = min(TILE, q_pos - t0 + 1u);
         }
-        for (var jj = 0u; jj < n; jj = jj + 1u) {
+        var jj0 = 0u;
+        if (window_start > t0) {
+            jj0 = window_start - t0;
+        }
+        for (var jj = jj0; jj < n; jj = jj + 1u) {
             var sv = vec4<f32>(0.0);
             var dpv = vec4<f32>(0.0);
             for (var i = 0u; i < HD4; i = i + 1u) {
@@ -278,9 +339,11 @@ struct AttnUniforms {
     num_heads: u32,
     head_dim: u32,
     scale: f32,
+    // Keys a local head may still reach back over; read only when `mscale` is 1.
+    window: u32,
+    // 0: every head sees the whole causal range. 1: the fast half of the heads is local.
+    mscale: u32,
     _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
 };
 
 @group(0) @binding(0) var<uniform> u: AttnUniforms;
@@ -331,8 +394,20 @@ fn main(
         }
     }
 
-    // Only queries at or after the first key of this block can see it
-    for (var t0 = block_start; t0 < u.seq_len; t0 = t0 + TILE) {
+    // Only queries at or after the first key of this block can see it, and only the ones inside a
+    // local head's window: the window test belongs on the query side here, because this thread
+    // owns a key and walks the queries that attend to it.
+    //
+    // The tile loop itself stays workgroup-wide, because every lane stages the same tile through
+    // LDS between two barriers. `query_end` is per-lane and only clamps the inner loop; the loop
+    // bounds use the block's first key, which no lane in the block can differ on.
+    var query_end = u.seq_len;
+    var tile_end = u.seq_len;
+    if (u.mscale != 0u && head_idx * 2u < u.num_heads) {
+        query_end = min(u.seq_len, k_pos + u.window);
+        tile_end = min(u.seq_len, block_start + 64u + u.window);
+    }
+    for (var t0 = block_start; t0 < tile_end; t0 = t0 + TILE) {
         workgroupBarrier();
         // 32 staged rows x HD4 lanes, covered by 64 lanes in HD4 / 2 rounds.
         for (var r = 0u; r < (TILE * HD4) / 64u; r = r + 1u) {
@@ -372,7 +447,10 @@ fn main(
             if (k_pos > t0) {
                 start = k_pos - t0;
             }
-            let end = min(TILE, u.seq_len - t0);
+            var end = 0u;
+            if (t0 < query_end) {
+                end = min(min(TILE, u.seq_len - t0), query_end - t0);
+            }
             for (var ii = start; ii < end; ii = ii + 1u) {
                 var sv = vec4<f32>(0.0);
                 var dpv = vec4<f32>(0.0);
@@ -411,9 +489,11 @@ struct AttnUniforms {
     num_heads: u32,
     head_dim: u32,
     scale: f32,
+    // Keys a local head may still reach back over; read only when `mscale` is 1.
+    window: u32,
+    // 0: every head sees the whole causal range. 1: the fast half of the heads is local.
+    mscale: u32,
     _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
 };
 
 @group(0) @binding(0) var<uniform> u: AttnUniforms;
@@ -458,7 +538,15 @@ fn main(
         }
     }
 
-    for (var t0 = block_start; t0 < u.seq_len; t0 = t0 + TILE) {
+    // Same query-side window as the dK pass: a local head's key receives gradient only from the
+    // queries that could see it, and the tile loop stays workgroup-wide for the same reason.
+    var query_end = u.seq_len;
+    var tile_end = u.seq_len;
+    if (u.mscale != 0u && head_idx * 2u < u.num_heads) {
+        query_end = min(u.seq_len, k_pos + u.window);
+        tile_end = min(u.seq_len, block_start + 64u + u.window);
+    }
+    for (var t0 = block_start; t0 < tile_end; t0 = t0 + TILE) {
         workgroupBarrier();
         // 32 staged rows x HD4 lanes, covered by 64 lanes in HD4 / 2 rounds.
         for (var r = 0u; r < (TILE * HD4) / 64u; r = r + 1u) {
@@ -490,7 +578,10 @@ fn main(
             if (k_pos > t0) {
                 start = k_pos - t0;
             }
-            let end = min(TILE, u.seq_len - t0);
+            var end = 0u;
+            if (t0 < query_end) {
+                end = min(min(TILE, u.seq_len - t0), query_end - t0);
+            }
             for (var ii = start; ii < end; ii = ii + 1u) {
                 var sv = vec4<f32>(0.0);
                 for (var i = 0u; i < HD4; i = i + 1u) {
@@ -540,9 +631,9 @@ struct DecodeUniforms {
     num_heads: u32,
     head_dim: u32,
     scale: f32,
+    window: u32,
+    mscale: u32,
     _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
 };
 
 @group(0) @binding(0) var<uniform> u: DecodeUniforms;
@@ -563,7 +654,15 @@ fn main(
     let pair_idx = tid % half_dim;
     let head_idx = tid / half_dim;
 
-    let freq = 1.0 / pow(10000.0, f32(2u * pair_idx) / f32(u.head_dim));
+    // The per-head bases of `ROPE_WGSL`, from the same expression in the same order: a cached
+    // token and a batched one have to carry the identical rotation for the answer to agree.
+    var freq: f32;
+    if (u.mscale != 0u) {
+        let base = pow(10.0, 2.0 + 4.0 * f32(head_idx) / f32(max(u.num_heads, 2u) - 1u));
+        freq = 1.0 / pow(base, f32(2u * pair_idx) / f32(u.head_dim));
+    } else {
+        freq = 1.0 / pow(10000.0, f32(2u * pair_idx) / f32(u.head_dim));
+    }
     let angle = f32(u.pos) * freq;
     let cos_val = cos(angle);
     let sin_val = sin(angle);
@@ -595,9 +694,9 @@ struct DecodeUniforms {
     num_heads: u32,
     head_dim: u32,
     scale: f32,
+    window: u32,
+    mscale: u32,
     _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
 };
 
 @group(0) @binding(0) var<uniform> u: DecodeUniforms;
@@ -629,8 +728,9 @@ fn main(
 
 /// Decode attention: one lens per head, one query row, keys and values read from the cache.
 ///
-/// The key loop walks `0 ..= pos` in one thread, exactly as the tile loop of
-/// `CAUSAL_ATTN_FORWARD_WGSL` does for the block that holds the query, so the online-softmax
+/// The key loop walks `key_start ..= pos` in one thread, where `key_start` is 0 for a global
+/// head and `pos + 1 - window` for a local one — exactly as the tile loop of
+/// `CAUSAL_ATTN_FORWARD_WGSL` walks the block that holds the query, so the online-softmax
 /// `m`/`l`/`acc` sequence is the same sequence of roundings. One lane per head leaves the rest
 /// of the wave idle, which is the point: a second lane changing the reduction order would make
 /// the cache answer differently instead of faster.
@@ -641,9 +741,9 @@ struct DecodeUniforms {
     num_heads: u32,
     head_dim: u32,
     scale: f32,
+    window: u32,
+    mscale: u32,
     _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
 };
 
 @group(0) @binding(0) var<uniform> u: DecodeUniforms;
@@ -686,7 +786,14 @@ fn main(
     var l: f32 = 0.0;
     let n = u.pos + 1u;
 
-    for (var key = 0u; key < n; key = key + 1u) {
+    // A local head starts at the same first key the batched kernel's first visible tile holds,
+    // so the cache answer stays the batched answer: same keys, same order, same roundings.
+    var key_start = 0u;
+    if (u.mscale != 0u && head_idx * 2u < u.num_heads && n > u.window) {
+        key_start = n - u.window;
+    }
+
+    for (var key = key_start; key < n; key = key + 1u) {
         let row = cache_base + key * hd4;
         var sv = vec4<f32>(0.0);
         for (var i = 0u; i < HD4; i = i + 1u) {
@@ -761,35 +868,49 @@ mod tests {
         }
     }
 
-    /// f64 reference: returns (context, d_qkv)
-    fn cpu_attention(sh: Shape, qkv: &[f32], dout: &[f32]) -> (Vec<f64>, Vec<f64>) {
+    /// f64 reference: returns (context, d_qkv).
+    ///
+    /// `window` is the local range the fast half of the heads is restricted to, or `None` for the
+    /// standard all-heads-causal attention. The rule is the shader's, `h * 2 < num_heads`, and it
+    /// has to be: a mask in the forward that dK/dV do not apply would leave this comparison
+    /// passing while the gradients belonged to a different function.
+    fn cpu_attention(sh: Shape, qkv: &[f32], dout: &[f32], window: Option<usize>) -> (Vec<f64>, Vec<f64>) {
         let scale = 1.0 / (sh.hd as f64).sqrt();
         let x = |i: usize| qkv[i] as f64;
         let mut ctx = vec![0.0f64; sh.b * sh.s * sh.d()];
         let mut dqkv = vec![0.0f64; sh.b * sh.s * 3 * sh.d()];
         for b in 0..sh.b {
             for h in 0..sh.h {
+                let win = match window {
+                    Some(w) if h * 2 < sh.h => w,
+                    _ => sh.s,
+                };
                 for t in 0..sh.s {
-                    let scores: Vec<f64> = (0..=t)
-                        .map(|j| (0..sh.hd).map(|i| x(sh.q(b, t, h, i)) * x(sh.k(b, j, h, i))).sum::<f64>() * scale)
+                    let keys: Vec<usize> = (t.saturating_sub(win - 1)..=t).collect();
+                    let scores: Vec<f64> = keys
+                        .iter()
+                        .map(|&j| (0..sh.hd).map(|i| x(sh.q(b, t, h, i)) * x(sh.k(b, j, h, i))).sum::<f64>() * scale)
                         .collect();
                     let max = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
                     let exps: Vec<f64> = scores.iter().map(|s| (s - max).exp()).collect();
                     let sum: f64 = exps.iter().sum();
                     let w: Vec<f64> = exps.iter().map(|e| e / sum).collect();
                     for i in 0..sh.hd {
-                        ctx[sh.o(b, t, h, i)] = (0..=t).map(|j| w[j] * x(sh.v(b, j, h, i))).sum();
+                        ctx[sh.o(b, t, h, i)] = keys.iter().zip(&w).map(|(&j, &wj)| wj * x(sh.v(b, j, h, i))).sum();
                     }
 
                     let g = |i: usize| dout[sh.o(b, t, h, i)] as f64;
-                    let dw: Vec<f64> = (0..=t).map(|j| (0..sh.hd).map(|i| g(i) * x(sh.v(b, j, h, i))).sum()).collect();
-                    let sum_dw_w: f64 = (0..=t).map(|j| dw[j] * w[j]).sum();
-                    for j in 0..=t {
-                        let ds = w[j] * (dw[j] - sum_dw_w) * scale;
+                    let dw: Vec<f64> = keys
+                        .iter()
+                        .map(|&j| (0..sh.hd).map(|i| g(i) * x(sh.v(b, j, h, i))).sum())
+                        .collect();
+                    let sum_dw_w: f64 = dw.iter().zip(&w).map(|(&d, &wj)| d * wj).sum();
+                    for (idx, (&j, &wj)) in keys.iter().zip(&w).enumerate() {
+                        let ds = wj * (dw[idx] - sum_dw_w) * scale;
                         for i in 0..sh.hd {
                             dqkv[sh.q(b, t, h, i)] += ds * x(sh.k(b, j, h, i));
                             dqkv[sh.k(b, j, h, i)] += ds * x(sh.q(b, t, h, i));
-                            dqkv[sh.v(b, j, h, i)] += w[j] * g(i);
+                            dqkv[sh.v(b, j, h, i)] += wj * g(i);
                         }
                     }
                 }
@@ -822,16 +943,25 @@ mod tests {
         hd: usize,
     }
 
-    fn setup(engine: &VulkanEngine, kernels: &KernelRegistry, sh: Shape, qkv: &[f32], dout: &[f32], layout_from: usize) -> GpuAttention {
+    fn setup(
+        engine: &VulkanEngine,
+        kernels: &KernelRegistry,
+        sh: Shape,
+        qkv: &[f32],
+        dout: &[f32],
+        layout_from: usize,
+        window: u32,
+        mscale: u32,
+    ) -> GpuAttention {
         let u = AttnUniforms {
             batch_size: sh.b as u32,
             seq_len: sh.s as u32,
             num_heads: sh.h as u32,
             head_dim: sh.hd as u32,
             scale: 1.0 / (sh.hd as f32).sqrt(),
+            window,
+            mscale,
             _pad0: 0,
-            _pad1: 0,
-            _pad2: 0,
         };
         let u_buf = engine.device.create_buffer_init(&util::BufferInitDescriptor {
             label: None,
@@ -889,6 +1019,52 @@ mod tests {
             .fold(0.0, f64::max)
     }
 
+    /// The base `ROPE_WGSL` gives head `head` of `heads`, as the shader spells it. Duplicated here
+    /// on purpose: the test compares two independent implementations of one formula.
+    fn head_base(head: usize, heads: usize) -> f64 {
+        10f64.powf(2.0 + 4.0 * head as f64 / (heads.max(2) - 1) as f64)
+    }
+
+    /// Rotate the fused QKV of `sh` with `ROPE_WGSL` and read it back: the kernel the graph runs
+    /// between the QKV projection and attention, so the attention comparison below sees the same
+    /// vectors the model produces. `sign = 1` forward, `-1` the inverse.
+    fn rotate(
+        engine: &VulkanEngine,
+        kernels: &KernelRegistry,
+        sh: Shape,
+        qkv: &[f32],
+        mscale: u32,
+        sign: f32,
+    ) -> Vec<f32> {
+        let u = crate::nn::RoPEUniforms {
+            batch_seq: (sh.b * sh.s) as u32,
+            num_heads: sh.h as u32,
+            head_dim: sh.hd as u32,
+            seq_len: sh.s as u32,
+            sign,
+            mscale,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        let u_buf = engine.device.create_buffer_init(&util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::bytes_of(&u),
+            usage: BufferUsages::UNIFORM,
+        });
+        let qkv_b = engine.create_buffer_init("rope_qkv", qkv);
+        let bg = bind(engine, &kernels.rope_pipeline, &u_buf, &[&qkv_b]);
+        let mut e = engine.device.create_command_encoder(&CommandEncoderDescriptor { label: None });
+        kernels.dispatch_prebaked_1d(
+            &mut e,
+            "rope",
+            &kernels.rope_pipeline,
+            &bg,
+            sh.b * sh.s * sh.h * (sh.hd / 2),
+        );
+        engine.queue.submit(std::iter::once(e.finish()));
+        pollster::block_on(engine.read_buffer(&qkv_b)).unwrap()
+    }
+
     #[test]
     fn attention_matches_cpu_and_is_deterministic() {
         let engine = pollster::block_on(VulkanEngine::new()).unwrap();
@@ -905,31 +1081,184 @@ mod tests {
             Shape { b: 2, h: 4, s: 150, hd: 32 },
             Shape { b: 1, h: 3, s: 37, hd: 20 },
         ] {
-            let qkv: Vec<f32> = (0..sh.b * sh.s * 3 * sh.d()).map(|_| rng.gen_range(-1.0..1.0)).collect();
+            let qkv_plain: Vec<f32> = (0..sh.b * sh.s * 3 * sh.d()).map(|_| rng.gen_range(-1.0..1.0)).collect();
             let dout: Vec<f32> = (0..sh.b * sh.s * sh.d()).map(|_| rng.gen_range(-1.0..1.0)).collect();
+            let window = (sh.s / 4).max(16) as u32;
 
-            let (ctx_ref, dqkv_ref) = cpu_attention(sh, &qkv, &dout);
-            let a = setup(&engine, &kernels, sh, &qkv, &dout, sh.hd);
-            let (ctx, dqkv) = run(&engine, &kernels, &a);
+            // Every combination of the two halves of the flag: the unchanged kernel, the window
+            // on the standard frequencies, the per-head frequencies with the full range, and
+            // both. The window case must be in all four kernels — dQ, dK and dV included — or the
+            // gradient is the gradient of another function and this loop is what says so.
+            for (rope_mscale, attn_mscale) in [(0u32, 0u32), (0, 1), (1, 0), (1, 1)] {
+                let label = format!("S={} hd={} rope_mscale={rope_mscale} attn_mscale={attn_mscale}", sh.s, sh.hd);
+                let qkv = if rope_mscale == 1 {
+                    rotate(&engine, &kernels, sh, &qkv_plain, 1, 1.0)
+                } else {
+                    qkv_plain.clone()
+                };
+                let win = if attn_mscale == 1 { Some(window as usize) } else { None };
+                let (ctx_ref, dqkv_ref) = cpu_attention(sh, &qkv, &dout, win);
+                let a = setup(&engine, &kernels, sh, &qkv, &dout, sh.hd, window, attn_mscale);
+                let (ctx, dqkv) = run(&engine, &kernels, &a);
 
-            let ctx_err = max_err(&ctx_ref, &ctx);
-            let grad_err = max_err(&dqkv_ref, &dqkv);
-            assert!(ctx_err < 1e-4, "S={} hd={}: forward max abs err {ctx_err}", sh.s, sh.hd);
-            assert!(grad_err < 1e-4, "S={} hd={}: backward max abs err {grad_err}", sh.s, sh.hd);
+                let ctx_err = max_err(&ctx_ref, &ctx);
+                let grad_err = max_err(&dqkv_ref, &dqkv);
+                assert!(ctx_err < 1e-4, "{label}: forward max abs err {ctx_err}");
+                assert!(grad_err < 1e-4, "{label}: backward max abs err {grad_err}");
 
-            for _ in 0..3 {
-                let (_, again) = run(&engine, &kernels, &a);
-                assert!(again.iter().zip(&dqkv).all(|(x, y)| x.to_bits() == y.to_bits()), "attention backward is not deterministic");
+                for _ in 0..3 {
+                    let (_, again) = run(&engine, &kernels, &a);
+                    assert!(again.iter().zip(&dqkv).all(|(x, y)| x.to_bits() == y.to_bits()), "{label}: attention backward is not deterministic");
+                }
+
+                // The same shape whose bind groups were baked from the other head width's
+                // pipeline: one layout per kernel means this must bind and produce identical bytes.
+                let other = if sh.hd == 64 { 32 } else { 64 };
+                let b = setup(&engine, &kernels, sh, &qkv, &dout, other, window, attn_mscale);
+                let (ctx_b, dqkv_b) = run(&engine, &kernels, &b);
+                assert!(ctx_b.iter().zip(&ctx).all(|(x, y)| x.to_bits() == y.to_bits()), "{label}: a bind group of the hd={other} layout changed the forward");
+                assert!(dqkv_b.iter().zip(&dqkv).all(|(x, y)| x.to_bits() == y.to_bits()), "{label}: a bind group of the hd={other} layout changed the backward");
             }
-
-            // The same shape whose bind groups were baked from the other head width's pipeline:
-            // one layout per kernel means this must bind and produce the identical bytes.
-            let other = if sh.hd == 64 { 32 } else { 64 };
-            let b = setup(&engine, &kernels, sh, &qkv, &dout, other);
-            let (ctx_b, dqkv_b) = run(&engine, &kernels, &b);
-            assert!(ctx_b.iter().zip(&ctx).all(|(x, y)| x.to_bits() == y.to_bits()), "S={} hd={}: a bind group of the hd={other} layout changed the forward", sh.s, sh.hd);
-            assert!(dqkv_b.iter().zip(&dqkv).all(|(x, y)| x.to_bits() == y.to_bits()), "S={} hd={}: a bind group of the hd={other} layout changed the backward", sh.s, sh.hd);
         }
+    }
+
+    /// FNV-1a over the bits of a buffer, for the fingerprinted comparison below.
+    fn fnv(words: impl Iterator<Item = u32>) -> u64 {
+        let mut h = 0xcbf29ce484222325u64;
+        for w in words {
+            h ^= w as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }
+
+    /// The four attention kernels and the rotation, over fixed pseudo-random input, must still
+    /// produce the bytes they produced before the multi-scale flag existed. Those numbers were
+    /// taken from the build at `HEAD` before this change; the extra uniform fields and the extra
+    /// branches are allowed to cost instructions, not results.
+    #[test]
+    fn flag_off_reproduces_the_kernels_from_before_the_flag() {
+        let engine = pollster::block_on(VulkanEngine::new()).unwrap();
+        let kernels = KernelRegistry::new(&engine).unwrap();
+
+        // A plain LCG, not `rand`: the fingerprints below only mean anything if the input is
+        // reproduced bit for bit on every run and every machine.
+        let mut state = 0x12345678u32;
+        let mut next = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((state >> 8) as f32 / 16777216.0) * 2.0 - 1.0
+        };
+
+        for (sh, ctx_bits, dqkv_bits) in [
+            (Shape { b: 2, h: 3, s: 37, hd: 16 }, 0x4bf12a0189e43029u64, 0xe87b25935440a810u64),
+            (Shape { b: 1, h: 4, s: 150, hd: 32 }, 0xc7522a3949863055u64, 0xeecbf77227a501afu64),
+        ] {
+            let qkv: Vec<f32> = (0..sh.b * sh.s * 3 * sh.d()).map(|_| next()).collect();
+            let dout: Vec<f32> = (0..sh.b * sh.s * sh.d()).map(|_| next()).collect();
+            let a = setup(&engine, &kernels, sh, &qkv, &dout, sh.hd, 0, 0);
+            let (ctx, dqkv) = run(&engine, &kernels, &a);
+            assert_eq!(ctx.len(), sh.b * sh.s * sh.d());
+            assert_eq!(
+                fnv(ctx.iter().map(|v| v.to_bits())),
+                ctx_bits,
+                "S={} hd={}: the flag-off forward is not the kernel it was",
+                sh.s,
+                sh.hd
+            );
+            assert_eq!(
+                fnv(dqkv.iter().map(|v| v.to_bits())),
+                dqkv_bits,
+                "S={} hd={}: the flag-off backward is not the kernel it was",
+                sh.s,
+                sh.hd
+            );
+        }
+
+        // 6 rows of 3 heads x 16, i.e. `batch_seq = 6` over `seq_len = 3`, in both directions.
+        let sh = Shape { b: 2, h: 3, s: 3, hd: 16 };
+        let data: Vec<f32> = (0..sh.b * sh.s * 3 * sh.d()).map(|_| next()).collect();
+        for (sign, bits) in [(1.0f32, 0x7fb90adfd681b132u64), (-1.0f32, 0x3c112b19475e194cu64)] {
+            let out = rotate(&engine, &kernels, sh, &data, 0, sign);
+            assert_eq!(
+                fnv(out.iter().map(|v| v.to_bits())),
+                bits,
+                "sign={sign}: the flag-off rotation is not the kernel it was"
+            );
+        }
+    }
+
+    /// The rotation the flag turns on: one base per head, and the inverse that the backward gets
+    /// for free. The window is not involved — this is the input the attention kernels see.
+    #[test]
+    fn rope_spreads_one_base_per_head_and_the_inverse_undoes_it() {
+        let engine = pollster::block_on(VulkanEngine::new()).unwrap();
+        let kernels = KernelRegistry::new(&engine).unwrap();
+        let mut rng = rand::thread_rng();
+
+        let sh = Shape { b: 2, h: 4, s: 11, hd: 16 };
+        let qkv: Vec<f32> = (0..sh.b * sh.s * 3 * sh.d()).map(|_| rng.gen_range(-1.0..1.0)).collect();
+
+        // f64 reference for both rotations this kernel can apply. `per_head` selects the base
+        // table of the flag; `sign` flips the angle, exactly as the shader does.
+        let cpu_rope = |per_head: bool, sign: f64| -> Vec<f64> {
+            let mut out: Vec<f64> = qkv.iter().map(|&v| v as f64).collect();
+            let hidden = sh.h;
+            for bs in 0..sh.b * sh.s {
+                let pos = (bs % sh.s) as f64;
+                for head in 0..sh.h {
+                    let base = if per_head { head_base(head, sh.h) } else { 10000.0 };
+                    for pair in 0..sh.hd / 2 {
+                        let freq = 1.0 / base.powf(2.0 * pair as f64 / sh.hd as f64);
+                        let angle = pos * freq * sign;
+                        let (c, s) = (angle.cos(), angle.sin());
+                        let q = bs * 3 * hidden * sh.hd + head * sh.hd + pair * 2;
+                        let k = q + hidden * sh.hd;
+                        for at in [q, k] {
+                            let (a, b) = (out[at] as f64, out[at + 1] as f64);
+                            let (v0, v1) = (a * c - b * s, a * s + b * c);
+                            out[at] = v0;
+                            out[at + 1] = v1;
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        let plain = rotate(&engine, &kernels, sh, &qkv, 0, 1.0);
+        let spread = rotate(&engine, &kernels, sh, &qkv, 1, 1.0);
+        let plain_err = max_err(&cpu_rope(false, 1.0), &plain);
+        let spread_err = max_err(&cpu_rope(true, 1.0), &spread);
+        assert!(plain_err < 1e-6, "one base for every head: max abs err {plain_err}");
+        assert!(spread_err < 1e-6, "one base per head: max abs err {spread_err}");
+
+        // The bases have to reach the kernel: a head that rotated at 1e4 would match the plain
+        // buffer, and the two would be the same attention with two names.
+        let spread_delta = plain
+            .iter()
+            .zip(&spread)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(spread_delta > 1e-3, "the per-head bases changed nothing ({spread_delta})");
+        assert_eq!(head_base(0, sh.h), 100.0, "head 0 is the fast end of the range");
+        assert!((head_base(sh.h - 1, sh.h) - 1e6).abs() < 1e-3, "the last head is the slow end");
+
+        // V is never touched, and the inverse rotation the backward applies restores the input.
+        for bs in 0..sh.b * sh.s {
+            for head in 0..sh.h {
+                for i in 0..sh.hd {
+                    let v = bs * 3 * sh.h * sh.hd + 2 * sh.h * sh.hd + head * sh.hd + i;
+                    assert_eq!(spread[v].to_bits(), qkv[v].to_bits(), "V must not be rotated");
+                }
+            }
+        }
+        let back = rotate(&engine, &kernels, sh, &spread, 1, -1.0);
+        let round_trip = back
+            .iter()
+            .zip(&qkv)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(round_trip < 1e-5, "the inverse rotation left {round_trip} behind");
     }
 
     /// cargo test --release attention_bench -- --ignored --nocapture
@@ -942,7 +1271,7 @@ mod tests {
         let sh = Shape { b: 32, h: 4, s: 128, hd: 64 };
         let qkv: Vec<f32> = (0..sh.b * sh.s * 3 * sh.d()).map(|_| rng.gen_range(-1.0..1.0)).collect();
         let dout: Vec<f32> = (0..sh.b * sh.s * sh.d()).map(|_| rng.gen_range(-1.0..1.0)).collect();
-        let a = setup(&engine, &kernels, sh, &qkv, &dout, sh.hd);
+        let a = setup(&engine, &kernels, sh, &qkv, &dout, sh.hd, 0, 0);
 
         let time = |f: &dyn Fn(&mut CommandEncoder)| {
             let go = |n: usize| {

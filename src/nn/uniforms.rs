@@ -73,9 +73,10 @@ pub struct RoPEUniforms {
     pub head_dim: u32,
     pub seq_len: u32,
     pub sign: f32,
+    /// 0 = one base (10000) for every head, 1 = the per-head bases of `ROPE_WGSL`
+    pub mscale: u32,
     pub _pad0: u32,
     pub _pad1: u32,
-    pub _pad2: u32,
 }
 
 #[repr(C)]
@@ -86,9 +87,11 @@ pub struct AttnUniforms {
     pub num_heads: u32,
     pub head_dim: u32,
     pub scale: f32,
+    /// keys a local head may reach back over; 0 with `mscale` off
+    pub window: u32,
+    /// 0 = every head sees the whole causal range, 1 = the fast half is local
+    pub mscale: u32,
     pub _pad0: u32,
-    pub _pad1: u32,
-    pub _pad2: u32,
 }
 
 #[repr(C)]
