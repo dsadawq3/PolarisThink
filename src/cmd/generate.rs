@@ -14,7 +14,7 @@ use wgpu::CommandEncoderDescriptor;
 /// Candidate locations for a default BPE asset: the checkpoint's own directory first, then
 /// the current directory. Hard-coded absolute paths only work on the machine that trained the
 /// checkpoint, and on any other box the loader silently falls back to the byte tokenizer.
-fn resolve_default_asset(name: &str, near: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn resolve_default_asset(name: &str, near: Option<&Path>) -> Option<PathBuf> {
     let mut candidates = Vec::with_capacity(2);
     if let Some(dir) = near.and_then(|p| p.parent()).filter(|d| !d.as_os_str().is_empty()) {
         candidates.push(dir.join(name));
@@ -25,22 +25,23 @@ fn resolve_default_asset(name: &str, near: Option<&Path>) -> Option<PathBuf> {
 
 /// Architecture recorded next to a checkpoint by the trainer. Reading it back is what makes
 /// `generate` work without repeating five shape flags that must match the weights exactly.
-struct SidecarArch {
-    vocab_size: usize,
-    hidden_dim: usize,
-    intermediate_dim: usize,
-    num_layers: usize,
-    num_heads: usize,
-    seq_len: usize,
-    qk_norm: bool,
-    depth_mix: bool,
-    tie_embeddings: bool,
+/// `trace` reads the same record, so the two commands always rebuild the same graph.
+pub(crate) struct SidecarArch {
+    pub vocab_size: usize,
+    pub hidden_dim: usize,
+    pub intermediate_dim: usize,
+    pub num_layers: usize,
+    pub num_heads: usize,
+    pub seq_len: usize,
+    pub qk_norm: bool,
+    pub depth_mix: bool,
+    pub tie_embeddings: bool,
     /// Absent in a sidecar written before the flag existed: the standard attention, which is
     /// what those weights were trained on.
-    attention_mscale: bool,
+    pub attention_mscale: bool,
 }
 
-fn read_sidecar(checkpoint: &Path) -> Option<SidecarArch> {
+pub(crate) fn read_sidecar(checkpoint: &Path) -> Option<SidecarArch> {
     let text = std::fs::read_to_string(checkpoint.with_extension("json")).ok()?;
     let parsed: serde_json::Value = serde_json::from_str(&text).ok()?;
     let c = parsed.get("model_config")?;

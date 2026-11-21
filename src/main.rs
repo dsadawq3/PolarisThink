@@ -19,7 +19,7 @@ use clap::Parser;
 use cli::{Commands, PolarisCli};
 use cmd::{
     prepare_training, run_benchmark, run_corpus, run_dataset, run_explain, run_generation,
-    run_inspect, run_tokenize, run_training,
+    run_inspect, run_tokenize, run_trace, run_training,
 };
 use kernels::KernelRegistry;
 use telemetry::TelemetryLogger;
@@ -96,6 +96,13 @@ async fn async_main() -> Result<()> {
         // Reads nothing but its own table and PERF.md: a machine without a Vulkan driver must
         // be able to ask what a step is made of.
         Commands::Explain(explain_args) => run_explain(&explain_args)?,
+
+        // Runs one real forward pass and reports it, so the device and the whole kernel set have
+        // to be up before the buffers it reads back exist.
+        Commands::Trace(trace_args) => {
+            let (engine, kernels) = gpu().await?;
+            run_trace(&engine, &kernels, trace_args).await?;
+        }
     }
 
     Ok(())

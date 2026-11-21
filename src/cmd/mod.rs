@@ -6,6 +6,7 @@ pub mod explain;
 pub mod generate;
 pub mod inspect;
 pub mod tokenize;
+pub mod trace;
 pub mod train;
 
 pub use bench::run_benchmark;
@@ -15,4 +16,5 @@ pub use explain::run_explain;
 pub use generate::run_generation;
 pub use inspect::run_inspect;
 pub use tokenize::run_tokenize;
+pub use trace::run_trace;
 pub use train::{prepare_training, run_training};

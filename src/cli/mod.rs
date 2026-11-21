@@ -55,6 +55,10 @@ pub enum Commands {
     /// Explain one training step: its stages in dispatch order, the kernel behind each, and
     /// the buffers it reads and writes (no GPU)
     Explain(ExplainArgs),
+
+    /// Trace one forward pass of a checkpoint: attention map, logit lens and a tracked word,
+    /// read back from the buffers the kernels wrote
+    Trace(TraceArgs),
 }
 
 /// Which GEMM tile the run forces, or the measured per-shape pick.
@@ -613,4 +617,36 @@ pub enum ExplainStage {
     Optimizer,
     /// Forward, backward and optimizer in dispatch order
     All,
+}
+
+#[derive(Parser, Debug)]
+pub struct TraceArgs {
+    /// Checkpoint to trace; its .json sidecar supplies the architecture and the graph switches
+    #[arg(long, value_name = "PATH")]
+    pub checkpoint: PathBuf,
+
+    /// Prompt text, tokenized with the model's own tokenizer (default: BOS only)
+    #[arg(long, default_value = "")]
+    pub prompt: String,
+
+    /// BPE assets JSON; without it the checkpoint's directory is searched, then the byte tokenizer
+    #[arg(long, value_name = "PATH")]
+    pub bpe_assets: Option<PathBuf>,
+
+    /// Attended positions per head and lens candidates per layer
+    #[arg(long, value_name = "N", default_value_t = 5)]
+    pub top: usize,
+
+    /// Write the full attention matrix of the prompt positions as
+    /// `layer,head,query_pos,key_pos,weight`
+    #[arg(long, value_name = "PATH")]
+    pub out: Option<PathBuf>,
+
+    /// Follow this word through the residual stream: cosine per layer and prompt position
+    #[arg(long, value_name = "WORD")]
+    pub track: Option<String>,
+
+    /// Feed only this many prompt tokens (default: the whole prompt, up to the model's seq_len)
+    #[arg(long, value_name = "N")]
+    pub tokens: Option<usize>,
 }
