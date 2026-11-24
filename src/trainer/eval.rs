@@ -1,14 +1,7 @@
+use super::accuracy::{score, Accuracy};
 use super::Trainer;
 use anyhow::Result;
 use wgpu::CommandEncoderDescriptor;
-
-// `trainer/mod.rs` belongs to the observability agent this round, so the module is declared
-// here and reached as `self::accuracy`. Wiring step for the parent: add `mod accuracy;` (and
-// `pub use accuracy::{score, Accuracy};`) to `src/trainer/mod.rs`, delete the two lines below,
-// and change the import to `use super::accuracy::{score, Accuracy};`.
-#[path = "accuracy.rs"]
-mod accuracy;
-use self::accuracy::{score, Accuracy};
 
 impl<'a> Trainer<'a> {
     /// Mean held-out loss over the frozen eval batches. `loss_only` runs the forward pass and

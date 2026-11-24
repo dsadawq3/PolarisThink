@@ -1132,9 +1132,9 @@ fn main(
 /// compute units and runs at 539 GFLOPS, against 2009 at 48 workgroups and 2955 at 96.
 /// `GEMM_BACKWARD_B_REDUCE_WGSL` then sums the partials.
 ///
-/// Bindings 3 and 4 are the partials and the output; the plain and reduced kernels share one
-/// six-entry layout (see `registry.rs`), so this kernel reads A and dC from the same binding
-/// numbers the plain one does.
+/// This kernel writes its partials at binding 4 while `dB` keeps binding 3, the slot the plain
+/// kernel writes; the plain, split and reduced kernels share one six-entry layout (see
+/// `registry.rs`), so all three read A and dC from the same binding numbers.
 pub(crate) const GEMM_BACKWARD_B_SPLIT_WGSL: &str = r#"
 struct Uniforms {
     M: u32,
@@ -1167,7 +1167,10 @@ fn main(
     let per_split = (num_tiles + splits - 1u) / splits;
     let tile_begin = split * per_split;
     let tile_end = min(tile_begin + per_split, num_tiles);
-    let own_tiles = tile_end - tile_begin;
+    // A split can start past the last tile (5 tiles over 4 splits is 2/2/1/0), and a bare u32
+    // subtraction there wraps to 0xFFFFFFFF and walks the reduction four billion times. The
+    // zero-tile split still writes its whole slice as zeros below, so the reduce stays correct.
+    let own_tiles = select(0u, tile_end - tile_begin, tile_end > tile_begin);
 
     var acc0: vec4<f32> = vec4<f32>(0.0);
     var acc1: vec4<f32> = vec4<f32>(0.0);
@@ -1346,9 +1349,15 @@ fn main(
 "#;
 
 /// Deterministic tree reduce of the split partials: `dB[k*n] = sum_s partials[s][k*n]`, added
-/// in ascending split order so the result is the same on every run. The partials binding is
-/// declared `read_write` because it shares the six-entry dB layout with the kernel that writes
-/// it; this pass only reads it.
+/// in ascending split order so the result is the same on every run.
+///
+/// The bindings are the shared six-entry `dB` layout of
+/// `registry::KernelRegistry::backward_b_bind_layout`: `0` the shape uniform, `1` `A`, `2` `dC`,
+/// `3` `dB`, `4` the split partials, `5` the reduce uniform. This pass writes `dB` at `3` and
+/// only reads the partials at `4`; swapping the two makes it sum last step's output out of the
+/// scratch buffer and leaves `dB` untouched, which is the class of bug the split test exists for.
+/// `partials` is declared `read_write` because wgpu 22 validates storage access exactly and the
+/// one layout is shared with the split kernel that stores into that slot.
 pub(crate) const GEMM_BACKWARD_B_REDUCE_WGSL: &str = r#"
 struct Uniforms {
     splits: u32,
@@ -1357,8 +1366,8 @@ struct Uniforms {
     _pad: u32,
 };
 
-@group(0) @binding(3) var<storage, read_write> partials: array<f32>;
-@group(0) @binding(4) var<storage, read_write> dB: array<f32>;
+@group(0) @binding(3) var<storage, read_write> dB: array<f32>;
+@group(0) @binding(4) var<storage, read_write> partials: array<f32>;
 @group(0) @binding(5) var<uniform> u: Uniforms;
 
 @compute @workgroup_size(64, 1, 1)
@@ -1470,6 +1479,17 @@ impl GemmVariant {
         *FORCED.get_or_init(|| std::env::var("POLARIS_GEMM").ok().and_then(|v| Self::parse(&v)))
     }
 
+    /// `POLARIS_SPLIT_K=0` turns the `dB` split off and leaves every tile choice alone, so a pair
+    /// of runs that differ only in this variable measures the split and nothing else. Read once:
+    /// `db_split_factor` is on the dispatch path of every `dB` of every step.
+    fn split_disabled() -> bool {
+        use std::sync::OnceLock;
+        static DISABLED: OnceLock<bool> = OnceLock::new();
+        *DISABLED.get_or_init(|| {
+            std::env::var("POLARIS_SPLIT_K").ok().is_some_and(|v| v.trim() == "0")
+        })
+    }
+
     /// `dA[m x k] = dC[m x n] * B[k x n]^T`: the float4 kernel needs whole 16-wide reduction
     /// tiles and 16-byte aligned dA rows.
     pub fn supports_backward_a(self, k: usize, n: usize) -> bool {
@@ -1555,18 +1575,20 @@ impl GemmVariant {
     /// head alone. `m / 16 >= 4 * 16` keeps the split to products whose reduction is long enough
     /// to leave every group a real loop.
     ///
-    /// `POLARIS_GEMM` disables the split so that an A/B run compares tiles and nothing else.
+    /// The split is on by default: `split_k_backward_b_matches_cpu_and_follows_the_grid_rule`
+    /// holds both passes to the CPU reference on the shapes this rule selects, on a tile count
+    /// that is not a multiple of the split factor (1040 rows = 65 tiles = 17/17/17/14), on a
+    /// ragged `k x n`, and on split counts the rule itself does not pick, including one where
+    /// the last split owns no tile.
+    ///
+    /// Two switches turn it off, for two different A/B runs. `POLARIS_GEMM` forces one tile for
+    /// every GEMM and then there is nothing for the split to compare against. `POLARIS_SPLIT_K=0`
+    /// keeps the tile choice of this build and disables only the split, which is the run that
+    /// measures the split itself. Any other value, or no variable, leaves it on.
     pub fn db_split_factor(m: usize, k: usize, n: usize) -> Option<u32> {
         const COMPUTE_UNITS: usize = 36;
         const SPLITS: u32 = 4;
-        // Opt-in until the reduce tree is proven against the CPU reference. The rule below is
-        // measured, the arithmetic is not yet: `split_k_backward_b_matches_cpu` reproduces a
-        // completely wrong tile at 1024x64x64, and a training path may not run on a kernel whose
-        // own test fails. POLARIS_SPLIT_K=1 turns it on for exactly that test.
-        if std::env::var("POLARIS_SPLIT_K").is_err() {
-            return None;
-        }
-        if Self::forced().is_some() {
+        if Self::forced().is_some() || Self::split_disabled() {
             return None;
         }
         let grid = k.div_ceil(Self::V1.block_rows()) * n.div_ceil(Self::V1.block_cols());

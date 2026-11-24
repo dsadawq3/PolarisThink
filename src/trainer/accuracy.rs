@@ -15,24 +15,24 @@
 /// these add up to the counts of their union; averages of averages are where per-batch metrics
 /// go wrong.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Accuracy {
+pub(crate) struct Accuracy {
     /// Positions scored: one per target that had a logits row.
-    pub tokens: usize,
-    pub token_correct: usize,
+    pub(crate) tokens: usize,
+    pub(crate) token_correct: usize,
     /// Sequences the buffer covers, i.e. `targets.len() / seq_len`.
-    pub sequences: usize,
+    pub(crate) sequences: usize,
     /// Sequences where every scored position took the argmax.
-    pub sequence_exact: usize,
+    pub(crate) sequence_exact: usize,
     /// Positions inside the answer span, over all sequences.
-    pub answer_tokens: usize,
-    pub answer_correct: usize,
+    pub(crate) answer_tokens: usize,
+    pub(crate) answer_correct: usize,
 }
 
 impl Accuracy {
     /// Sum another batch's counts into this one. Sequence-exact survives this because it is a
     /// count of whole sequences, not a rate: a batch of four sequences with one exact and a
     /// batch of four with two exact are six exact sequences out of eight.
-    pub fn add(&mut self, other: Accuracy) {
+    pub(crate) fn add(&mut self, other: Accuracy) {
         self.tokens += other.tokens;
         self.token_correct += other.token_correct;
         self.sequences += other.sequences;
@@ -43,7 +43,7 @@ impl Accuracy {
 
     /// `(token, sequence, answer)` as percentages in `0..=100`. An empty count reports 0.0
     /// rather than a NaN that would propagate into the metrics file.
-    pub fn percentages(&self) -> (f32, f32, f32) {
+    pub(crate) fn percentages(&self) -> (f32, f32, f32) {
         let rate = |hits: usize, total: usize| {
             if total == 0 {
                 0.0
@@ -75,7 +75,7 @@ impl Accuracy {
 /// A short `logits` buffer is scored as far as it goes rather than panicking: a readback that
 /// came back one row short must show up as fewer counted tokens, not as a lost run. Sequences
 /// whose rows were not all present cannot be exact, and are reported as such.
-pub fn score(
+pub(crate) fn score(
     logits: &[f32],
     targets: &[u32],
     vocab: usize,

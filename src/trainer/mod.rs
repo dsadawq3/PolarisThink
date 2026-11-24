@@ -12,14 +12,15 @@ pub use checkpoint_format::{
 /// waited on, so this bounds peak commit at a few GB instead of letting it grow unbounded.
 const SINK_EVERY_STEPS: usize = 8;
 
+mod accuracy;
 mod checkpoint;
 mod checkpoint_format;
 mod eval;
-mod resume;
-mod train_loop;
 mod probe;
 mod profile;
+mod resume;
 mod schedule;
+mod train_loop;
 
 use crate::data::{DataLoader, Tokenizer};
 use crate::kernels::KernelRegistry;
@@ -87,8 +88,6 @@ pub struct TrainingArgs {
     pub step_delay_ms: u64,
     pub cooldown_every: usize,
     pub cooldown_ms: u64,
-    /// Abort before training when the model exceeds this VRAM budget (0 disables)
-    pub max_vram_mb: u64,
 }
 
 pub struct Trainer<'a> {

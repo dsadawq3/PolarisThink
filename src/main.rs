@@ -1,3 +1,7 @@
+// With this attribute gone `cargo check --all-targets` reports 19 dead items spread over 11
+// modules, nearly all of them report-only summary fields and diagnostic accessors that are kept
+// as a documented surface, not leftovers. They are not worth a crate-wide warning, so the lint is
+// allowed once here instead of at 19 sites.
 #![allow(dead_code)]
 
 mod cli;

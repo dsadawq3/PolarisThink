@@ -257,7 +257,7 @@ fn the_flag_off_step_is_the_step_from_before_the_flag() {
 
     // Everything the seed does not randomise, drawn from the same crate stream so the build before
     // the flag and this one see the same numbers.
-    let mut randomise = |p: &GpuBuffer, scale: f32, offset: f32| {
+    let randomise = |p: &GpuBuffer, scale: f32, offset: f32| {
         let data: Vec<f32> = (0..p.elements).map(|_| offset + (crate::rng::next_f32() - 0.5) * 2.0 * scale).collect();
         engine.write_buffer(p, &data);
     };

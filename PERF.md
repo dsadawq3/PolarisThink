@@ -475,11 +475,50 @@ largest case, doing guaranteed-dead work at this model's shape.
 `cross_entropy_register_kernel_is_bit_identical` compares the two kernels element by element;
 `attention_matches_cpu_and_is_deterministic` and `qk_norm` cover the specialised paths.
 
-**Split-K on the narrow `dB` products is implemented and switched off.** The kernel, the
-reduce pass and the grid rule are in place, and `split_k_backward_b_matches_cpu_and_follows_the_grid_rule`
-reproduces a completely wrong tile at `1024x64x64` (`rel err 1.0`, i.e. the output is never
-written). A training path may not run on a kernel whose own test fails, so `db_split_factor`
-returns `None` unless `POLARIS_SPLIT_K=1`; the measured ceiling for it is −3.6 to −6.1 ms.
+**Split-K on the narrow `dB` products is on by default.** The rule selects `Out`, `QKV` and
+`Down` in the reference model and leaves `Gate-Up` and the LM head on the plain kernel.
+
+It was switched off for one release because
+`split_k_backward_b_matches_cpu_and_follows_the_grid_rule` reproduced a completely wrong tile at
+`1024x64x64`. Two defects were behind that, both found and fixed in the same pass:
+
+- the tree reduce read its partials from binding 3 and wrote `dB` at binding 4, the reverse of the
+  six-entry layout the split pass and `nn/builder.rs` bake — so it summed the previous step's
+  output out of the scratch buffer and left `dB` untouched;
+- a split that owns no tile computed `tile_end - tile_begin` in `u32`, wrapped to `0xFFFF_FFFF`
+  and walked the reduction four billion times. `select(0u, …, tile_end > tile_begin)` clamps it;
+  the zero-tile split still writes its whole slice as zeros, so the reduce stays correct.
+
+The test now poisons the output and the partials with NaN before every dispatch, so a pass that
+writes the wrong binding, skips a slice or never runs cannot pass on a zeroed allocation, and it
+covers a tile count that is not a multiple of the split factor (`1040` rows = 65 tiles =
+17/17/17/14), a ragged `k x n`, and split counts the rule never picks.
+
+Measured on this machine, current build, same tiles on both arms, the only difference
+`POLARIS_SPLIT_K=0` (step 11 of a 12-step run, `--gpu-duty 85`, seed 1, reference model):
+
+| pass (total over its dispatches) | split off | split on | note |
+|---|---:|---:|---|
+| Attn Out Forward dB (`192x192`, 6x) | 3.33 ms | 1.11 ms | −67% |
+| QKV Backward dB (`192x576`, 6x) | 3.42 ms | 2.12 ms | −38% |
+| Down Backward dB (`512x192`, 6x) | 3.40 ms | 2.10 ms | −38% |
+| dB Split-K Reduce (18x) | — | 0.13 ms | the added pass |
+| Gate-Up Backward dB (`192x1024`, 6x) | 4.80 ms | 4.84 ms | control: the rule does not split it |
+| LM Head Backward dB (`192x2048`, 1x) | 1.09 ms | 1.09 ms | control: the rule does not split it |
+| sum of GPU pass times | 77.55 ms | 72.82 ms | **−4.73 ms, −6.1% of the step's GPU time** |
+
+The two controls move by under 1%, which is what makes the three split rows attributable. `dB` is
+a different summation order (four partials added ascending) and therefore not bit-identical to the
+plain kernel; on this pair of runs the step-12 loss agrees to six decimals (`6.411715` against
+`6.411715`) and the gradient norm to seven digits (`0.7966648` against `0.7966647`).
+
+Reproduce: the same command twice, once with `POLARIS_SPLIT_K=0` and once without it. `POLARIS_GEMM`
+still turns the split off along with the tile choice, because that switch exists to compare tiles
+and nothing else.
+
+Not measured: `dB` sizes outside the reference model. The rule's cut (one workgroup per compute
+unit, `m / 16 >= 64`) is the measured part; a different `batch x seq` moves shapes across it and
+this build makes no claim about the new side.
 
 ## 9. Weight tying (measured; off by default)
 

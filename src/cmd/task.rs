@@ -1271,7 +1271,9 @@ fn run_corpus_task(args: &TaskArgs) -> Result<()> {
 ///
 /// The splits are read through separate loaders on purpose. The training loader draws random
 /// windows from the shared RNG stream, so building the evaluation sets through it would shift
-/// the batch sequence of the run; these walk their file in order and touch no RNG.
+/// the batch sequence of the run; these walk their file in order and touch no RNG. The one
+/// exception is the training probe: it is drawn from the training loader, but by stride, which
+/// makes no draw either, and it is the only way to measure the whole training region.
 pub struct TaskCorpus {
     pub label: String,
     pub loader: DataLoader,
@@ -1309,7 +1311,7 @@ pub fn load_corpus(
     };
     let vocab = tokenizer.vocab_size();
 
-    let loader = DataLoader::from_binary_file_aligned(&train_path, batch_size, task.seq_len)
+    let mut loader = DataLoader::from_binary_file_aligned(&train_path, batch_size, task.seq_len)
         .with_context(|| format!("opening the aligned training corpus {}", train_path.display()))?;
     if let Err(problem) = loader.validate_tokens(vocab) {
         bail!(
@@ -1337,9 +1339,14 @@ pub fn load_corpus(
 
     let eval_data = take(&val_path, "held-out")?;
     let anti_data = take(&anti_path, "anti-shortcut")?;
-    // The training probe comes from train.bin through its own sequential loader: it has to show
-    // what the model does on the data it was trained on, without disturbing the training draws.
-    let probe_data = take(&train_path, "training probe")?;
+    // The training probe comes from train.bin without disturbing the training draws, but by
+    // stride across every window of it. Walking the file in order only ever reported its head,
+    // so `train` scored the opening slice of the corpus instead of the region the model was
+    // trained on and could come out below `held_out`. `strided_batches` draws nothing from the
+    // shared RNG stream and leaves the loader's order alone, so the training sequence of the
+    // run is untouched; it also re-reads ids of the file checked above, so it needs no second
+    // validation scan of a multi-gigabyte corpus.
+    let probe_data = loader.strided_batches(eval_batches);
 
     let unit = if task.kind == CORPUS_KIND {
         "windows"
@@ -1355,6 +1362,12 @@ pub fn load_corpus(
         task.val_anti_sequences,
         task.answer_span[0],
         task.answer_span[1]
+    );
+    println!(
+        "     training probe: {} batches strided across all {} training windows, not the head \
+         of train.bin",
+        probe_data.len(),
+        task.train_sequences
     );
     if let Some(novelty) = task.novelty {
         println!(
@@ -1373,4 +1386,120 @@ pub fn load_corpus(
         answer_span: task.answer_span(),
         tokenizer,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A task directory that removes itself at the end of the test, pass or fail.
+    struct TempTask(PathBuf);
+
+    impl TempTask {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempTask {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// One aligned corpus file: the first id as the anchor, then `windows` whole `seq_len`-id
+    /// windows, all inside the 320-token byte table. The `salt` shifts the id sequence so a
+    /// window read from an offset other than the expected one cannot compare equal to it.
+    fn write_aligned(path: &Path, seq_len: usize, windows: usize, salt: u32) {
+        let tokens = 1 + windows * seq_len;
+        let ids: Vec<u32> = (0..tokens)
+            .map(|index| (salt + (index as u32) * 13) % 320)
+            .collect();
+        write_ids(path, &ids).expect("writing an aligned fixture corpus");
+    }
+
+    #[test]
+    fn load_corpus_probes_the_whole_training_region() {
+        let seq_len = 8usize;
+        let windows = 40usize;
+        let batch_size = 2usize;
+        let eval_batches = 4usize;
+
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("polaris_task_probe_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("creating the task fixture directory");
+        let dir = TempTask(dir);
+
+        let train = dir.path().join("train.bin");
+        let held = dir.path().join("val.bin");
+        let anti = dir.path().join("val_anti.bin");
+        write_aligned(&train, seq_len, windows, 1);
+        write_aligned(&held, seq_len, windows, 2);
+        write_aligned(&anti, seq_len, windows, 3);
+
+        let span = corpus_span(seq_len);
+        let document = serde_json::json!({
+            "kind": CORPUS_KIND,
+            "seq_len": seq_len,
+            "answer_span": [span.0, span.1],
+            "train_sequences": windows,
+            "val_sequences": windows,
+            "val_anti_sequences": windows,
+            "train_fraction": 0.5,
+            "seed": 1,
+            "novelty": 4,
+            "tokenizer": {
+                "kind": "byte",
+                "vocab_size": 320,
+                "bos_token": 256,
+                "eos_token": 257,
+                "pad_token": 258
+            }
+        });
+        let task_path = dir.path().join("task.json");
+        fs::write(
+            &task_path,
+            serde_json::to_string_pretty(&document).expect("serializing the task fixture"),
+        )
+        .expect("writing task.json");
+
+        let corpus = load_corpus(&task_path, batch_size, eval_batches)
+            .expect("a well-formed task document loads without a device");
+
+        // The probe really goes through the strided path on train.bin.
+        let mut strided = DataLoader::from_binary_file_aligned(&train, batch_size, seq_len)
+            .expect("the train fixture is an anchor plus whole windows");
+        assert_eq!(corpus.probe_data, strided.strided_batches(eval_batches));
+        assert_eq!(corpus.probe_data.len(), eval_batches);
+
+        // Regression guard for the defect: a head-only walk of train.bin is what the probe used
+        // to be, and it is a different set of windows.
+        let mut head = DataLoader::from_binary_file_aligned_sequential(&train, batch_size, seq_len)
+            .expect("the train fixture is an anchor plus whole windows");
+        let head_batches: Vec<(Vec<u32>, Vec<u32>)> =
+            (0..eval_batches).map(|_| head.next_batch()).collect();
+        assert_ne!(
+            corpus.probe_data, head_batches,
+            "the training probe is still walking the head of train.bin"
+        );
+
+        // Held-out and anti are untouched: each still walks its own file from its first window.
+        let mut held_loader =
+            DataLoader::from_binary_file_aligned_sequential(&held, batch_size, seq_len)
+                .expect("the held-out fixture is an anchor plus whole windows");
+        let expected_held: Vec<(Vec<u32>, Vec<u32>)> =
+            (0..eval_batches).map(|_| held_loader.next_batch()).collect();
+        assert_eq!(corpus.eval_data, expected_held);
+
+        let mut anti_loader =
+            DataLoader::from_binary_file_aligned_sequential(&anti, batch_size, seq_len)
+                .expect("the anti fixture is an anchor plus whole windows");
+        let expected_anti: Vec<(Vec<u32>, Vec<u32>)> =
+            (0..eval_batches).map(|_| anti_loader.next_batch()).collect();
+        assert_eq!(corpus.anti_data, expected_anti);
+
+        assert_eq!(corpus.answer_span, span);
+        assert_eq!(corpus.seq_len, seq_len);
+    }
 }

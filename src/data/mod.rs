@@ -701,6 +701,50 @@ impl ComputeBlock {
         }
     }
 
+    /// `count` evaluation batches whose samples sit at evenly spaced windows of an aligned
+    /// corpus: sample `s` of `count * batch_size` reads window `s * windows / samples`, so the
+    /// first sample lands on the first window and the last on the last one.
+    ///
+    /// A sequential walk of the same file only ever shows its head. On a book corpus that is
+    /// "the opening windows of the first chunk", which scores a different distribution than the
+    /// training region: the task report's `train` column could sit below the `held_out` one it
+    /// exists to be compared against. Striding the whole region is what makes that column mean
+    /// "data the model was trained on".
+    ///
+    /// Nothing is drawn from `crate::rng` and the loader's `order` is left untouched, so an
+    /// evaluation pass cannot shift the batch order that keeps two runs with one `--seed`
+    /// paired. Every sample is one seek and one `(seq_len + 1)`-id read through the loader's
+    /// reused window buffer, so the cost is O(count * batch_size) on a corpus of any size.
+    ///
+    /// More samples than windows repeats a window rather than failing: the floor division
+    /// spreads the repeats evenly over the region instead of piling them on one window. A
+    /// corpus with no complete window returns no batches.
+    pub fn strided_batches(&mut self, count: usize) -> Vec<(Vec<u32>, Vec<u32>)> {
+        let windows = self.aligned_windows();
+        if count == 0 || self.batch_size == 0 || windows == 0 {
+            return Vec::new();
+        }
+        let samples = count.saturating_mul(self.batch_size);
+        let tokens_per_batch = self.batch_size * self.seq_len;
+        let mut batches = Vec::with_capacity(count);
+        let mut sample = 0usize;
+        for _ in 0..count {
+            let mut inputs = Vec::with_capacity(tokens_per_batch);
+            let mut targets = Vec::with_capacity(tokens_per_batch);
+            for _ in 0..self.batch_size {
+                let window = sample
+                    .saturating_mul(windows)
+                    .checked_div(samples)
+                    .unwrap_or(0)
+                    .min(windows - 1);
+                self.push_sample(window * self.seq_len, &mut inputs, &mut targets);
+                sample += 1;
+            }
+            batches.push((inputs, targets));
+        }
+        batches
+    }
+
     /// Next training batch: (inputs: [B * S], targets: [B * S]).
     ///
     /// The draw is the one the in-memory loader made: exactly one `next_below` per sample and
@@ -742,5 +786,172 @@ impl ComputeBlock {
         }
 
         (inputs, targets)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first id of the fixture, so a window's file offset can be read back out of the ids
+    /// a strided sample returned.
+    const FIXTURE_BASE: u32 = 1000;
+
+    /// A `.bin` fixture that deletes itself at the end of the test, pass or fail.
+    struct TempCorpus(PathBuf);
+
+    impl TempCorpus {
+        fn new(name: &str, ids: &[u32]) -> Self {
+            let mut path = std::env::temp_dir();
+            path.push(format!(
+                "polaris_strided_probe_{}_{}.bin",
+                std::process::id(),
+                name
+            ));
+            let mut bytes = Vec::with_capacity(ids.len() * 4);
+            for id in ids {
+                bytes.extend_from_slice(&id.to_le_bytes());
+            }
+            std::fs::write(&path, &bytes).expect("writing the strided probe fixture");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempCorpus {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// The aligned layout the task writer emits: one anchor token, then whole windows. Ids are
+    /// consecutive from `FIXTURE_BASE`, so window `w` starts with id `FIXTURE_BASE + w * seq_len`
+    /// and every sample names its own file offset.
+    fn fixture(seq_len: usize, windows: usize) -> Vec<u32> {
+        let tokens = 1 + windows * seq_len;
+        (0..tokens).map(|index| FIXTURE_BASE + index as u32).collect()
+    }
+
+    /// File positions of every strided sample, in the order the batches returned them. Each
+    /// window is also checked against the fixture, which proves the read really came from that
+    /// offset and not from a reused buffer.
+    fn sample_starts(
+        batches: &[(Vec<u32>, Vec<u32>)],
+        batch_size: usize,
+        seq_len: usize,
+    ) -> Vec<usize> {
+        let mut starts = Vec::with_capacity(batches.len() * batch_size);
+        for (inputs, targets) in batches {
+            assert_eq!(inputs.len(), batch_size * seq_len, "one batch of whole sequences");
+            assert_eq!(targets.len(), batch_size * seq_len, "targets mirror the inputs");
+            for sample in 0..batch_size {
+                let base = sample * seq_len;
+                let start = (inputs[base] - FIXTURE_BASE) as usize;
+                assert_eq!(start % seq_len, 0, "an aligned window starts on a seq_len boundary");
+                for position in 0..seq_len {
+                    assert_eq!(
+                        inputs[base + position],
+                        FIXTURE_BASE + (start + position) as u32,
+                        "inputs of sample {sample} must be the window at {start}"
+                    );
+                    assert_eq!(
+                        targets[base + position],
+                        FIXTURE_BASE + (start + position + 1) as u32,
+                        "targets of sample {sample} must be the window one id to the right"
+                    );
+                }
+                starts.push(start);
+            }
+        }
+        starts
+    }
+
+    #[test]
+    fn strided_probe_walks_the_whole_training_region() {
+        let seq_len = 8usize;
+        let windows = 16usize;
+        let batch_size = 2usize;
+        let count = 4usize; // 8 samples over 16 windows: one window every two
+        let corpus = TempCorpus::new("walk", &fixture(seq_len, windows));
+        let mut loader = DataLoader::from_binary_file_aligned(&corpus.0, batch_size, seq_len)
+            .expect("the fixture is an anchor token plus whole windows");
+        let len = loader.len();
+
+        crate::rng::seed(0x5EED_1234);
+        let untouched = crate::rng::next_u64();
+        crate::rng::seed(0x5EED_1234);
+
+        let batches = loader.strided_batches(count);
+        let after = crate::rng::next_u64();
+
+        // (c) the requested number of batches, each with `batch_size * seq_len` ids per vector.
+        assert_eq!(batches.len(), count);
+
+        // (a) every successive sample reads a later window, and the first is the first window.
+        let starts = sample_starts(&batches, batch_size, seq_len);
+        assert_eq!(starts.len(), count * batch_size);
+        for pair in starts.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "strided samples must move forward through the file: {starts:?}"
+            );
+        }
+        assert_eq!(starts[0], 0);
+
+        // (b) the walk covers the region: first sample in the first quarter, last in the last.
+        let first = starts[0];
+        let last = *starts.last().expect("at least one sample");
+        assert!(
+            first <= len / 4,
+            "first probe sample at {first} of {len} ids is not in the first quarter"
+        );
+        assert!(
+            last >= len - len / 4,
+            "last probe sample at {last} of {len} ids is not in the last quarter"
+        );
+
+        // (d) the probe consumed nothing from the shared stream: the deterministic
+        // `next_u64` after a reseed is the one the reseed itself would have produced. This is
+        // the guarantee that matters for paired runs, and it is structural: `strided_batches`
+        // has no RNG call on any path, so it holds for every corpus, not only this fixture.
+        assert_eq!(
+            after, untouched,
+            "strided_batches drew from the shared RNG stream"
+        );
+
+        // A second pass over the same loader is byte-identical, so the probe is a fixed
+        // measurement and not a sample that moves between reports.
+        let repeat = loader.strided_batches(count);
+        assert_eq!(batches, repeat, "the strided probe must be deterministic");
+    }
+
+    #[test]
+    fn strided_probe_spreads_repeats_when_samples_outnumber_windows() {
+        let seq_len = 4usize;
+        let windows = 4usize;
+        let batch_size = 3usize;
+        let count = 4usize; // 12 samples over 4 windows
+        let corpus = TempCorpus::new("repeat", &fixture(seq_len, windows));
+        let mut loader = DataLoader::from_binary_file_aligned(&corpus.0, batch_size, seq_len)
+            .expect("the fixture is an anchor token plus whole windows");
+
+        let batches = loader.strided_batches(count);
+        assert_eq!(batches.len(), count);
+        let starts = sample_starts(&batches, batch_size, seq_len);
+
+        // Repeats happen, but the stride still touches every window instead of returning one
+        // window `count * batch_size` times.
+        let mut distinct: Vec<usize> = starts.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(
+            distinct.len(),
+            windows,
+            "a strided probe must still reach every window: {starts:?}"
+        );
+        assert_eq!(starts[0], 0);
+        assert_eq!(*starts.last().expect("at least one sample"), (windows - 1) * seq_len);
+
+        // A zero-batch request is empty, not an allocation of zero-shaped batches.
+        assert!(loader.strided_batches(0).is_empty());
     }
 }

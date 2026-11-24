@@ -442,7 +442,8 @@ impl KernelRegistry {
     /// (`GemmVariant::db_split_factor`) the reduction is cut in four: the split pass writes one
     /// `k x n` partial per group and a second pass adds them in ascending split order. That is a
     /// different summation order, so `dB` is not bit-identical to the unsplit kernel — the three
-    /// products it applies to are listed, with their measured reason, next to the rule.
+    /// products it applies to are listed, with their measured reason, next to the rule. The split
+    /// runs by default for those shapes; `POLARIS_GEMM` turns it off along with the tile choice.
     pub fn dispatch_gemm_backward_b(
         &self,
         encoder: &mut CommandEncoder,
@@ -1599,6 +1600,13 @@ mod tests {
 
     /// The split reduction and the grid rule that selects it: the reference model's three
     /// narrow `dB` products split, the two wide ones keep their plain kernel.
+    ///
+    /// Every case poisons the output and the partial scratch with NaN first, so a pass that
+    /// writes the wrong binding, skips a slice or never runs at all cannot pass by landing on a
+    /// zeroed allocation. Shapes with a tile count that is not a multiple of the split factor
+    /// (1040 rows = 65 tiles = 17/17/17/14) and a ragged `k x n` (96x68) are covered, plus two
+    /// dispatches the grid rule refuses (too short a reduction) but the kernel must still get
+    /// right, including one where the last split owns no tile at all.
     #[test]
     fn split_k_backward_b_matches_cpu_and_follows_the_grid_rule() {
         let engine = pollster::block_on(VulkanEngine::new()).unwrap();
@@ -1614,26 +1622,16 @@ mod tests {
             (4096, 192, 1024, None),                     // Gate-Up, 48
             (4096, 192, 2048, None),                     // LM head, 96
             (512, 192, 192, None),                       // reduction too short to split
+            (1024, 64, 64, Some(4)),                     // exactly at the reduction cut
+            (1040, 64, 64, Some(4)),                     // 65 tiles over 4 splits: 17/17/17/14
+            (1037, 96, 68, Some(4)),                     // ragged tail row, ragged k x n
         ] {
-            // POLARIS_GEMM forces an A/B run onto one tile, and then the split is off; the split
-            // itself is opt-in (POLARIS_SPLIT_K) until its reduction is proven.
-            let want = if std::env::var("POLARIS_GEMM").is_ok()
-                || std::env::var("POLARIS_SPLIT_K").is_err()
-            {
-                None
-            } else {
-                want
-            };
             assert_eq!(KernelRegistry::db_split_factor(m, k, n), want, "dB rule on {m}x{k}x{n}");
         }
 
-        // 1024 rows of reduction into one 64x64 tile is the class the split exists for: one
-        // workgroup of output, four groups over the reduction.
-        for (m, k, n) in [(1024usize, 64usize, 64usize), (2048, 128, 128)] {
-            let Some(splits) = KernelRegistry::db_split_factor(m, k, n) else {
-                // The split is opt-in; with it off there is nothing to compare against.
-                continue;
-            };
+        // `via_rule` runs the dispatcher the trainer uses; otherwise the two passes are
+        // dispatched directly with a split count the rule would not pick for that shape.
+        let mut check = |m: usize, k: usize, n: usize, splits: u32, via_rule: bool| {
             let a: Vec<f32> = (0..m * k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
             let dc: Vec<f32> = (0..m * n).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
 
@@ -1641,6 +1639,8 @@ mod tests {
             let dc_buf = engine.create_buffer_init("split_dc", &dc);
             let out_buf = engine.create_buffer("split_out", k * n);
             let partials = engine.create_buffer("split_partials", splits as usize * k * n);
+            engine.write_buffer(&out_buf, &vec![f32::NAN; k * n]);
+            engine.write_buffer(&partials, &vec![f32::NAN; splits as usize * k * n]);
             let shape = TestUniforms { m: m as u32, k: k as u32, n: n as u32, _pad: 0 };
             let reduce = TestUniforms { m: splits, k: k as u32, n: n as u32, _pad: 0 };
             let u_buf = engine.device.create_buffer_init(&util::BufferInitDescriptor {
@@ -1653,9 +1653,14 @@ mod tests {
                 contents: bytemuck::bytes_of(&reduce),
                 usage: BufferUsages::UNIFORM,
             });
+            let layout = if via_rule {
+                kernels.gemm_backward_b_layout(m, k, n)
+            } else {
+                kernels.gemm_backward_b_split_pipeline.get_bind_group_layout(0)
+            };
             let bind_group = engine.device.create_bind_group(&BindGroupDescriptor {
                 label: Some("split_bg"),
-                layout: &kernels.gemm_backward_b_layout(m, k, n),
+                layout: &layout,
                 entries: &[
                     BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
                     BindGroupEntry { binding: 1, resource: a_buf.buffer.as_entire_binding() },
@@ -1667,14 +1672,57 @@ mod tests {
             });
 
             let mut encoder = engine.device.create_command_encoder(&CommandEncoderDescriptor { label: None });
-            kernels.dispatch_gemm_backward_b(&mut encoder, "test_dB_split", &bind_group, m as u32, k as u32, n as u32);
+            if via_rule {
+                kernels.dispatch_gemm_backward_b(&mut encoder, "test_dB_split", &bind_group, m as u32, k as u32, n as u32);
+            } else {
+                kernels.dispatch_prebaked(
+                    &mut encoder,
+                    "test_dB_split",
+                    &kernels.gemm_backward_b_split_pipeline,
+                    &bind_group,
+                    (n.div_ceil(64) as u32, k.div_ceil(64) as u32, splits),
+                );
+                kernels.dispatch_prebaked_1d(
+                    &mut encoder,
+                    "test_dB_split_reduce",
+                    &kernels.gemm_reduce_pipeline,
+                    &bind_group,
+                    k * n,
+                );
+            }
             engine.queue.submit(std::iter::once(encoder.finish()));
             let got = pollster::block_on(engine.read_buffer(&out_buf)).expect("read back split dB");
 
             let reference = cpu_backward_b(m, k, n, &a, &dc);
             let scale = reference.iter().fold(0.0f64, |acc, v| acc.max(v.abs())).max(1.0);
             let worst = got.iter().zip(&reference).map(|(&g, &e)| (e - g as f64).abs()).fold(0.0f64, f64::max) / scale;
-            assert!(worst < 3e-5, "split-K dB {m}x{k}x{n}: rel err {worst:.3e}");
+            assert!(worst < 3e-5, "split-K dB {m}x{k}x{n} in {splits} splits: rel err {worst:.3e}");
+        };
+
+        // One workgroup of output, four groups over the reduction: the class the split exists
+        // for, through the dispatcher the trainer calls.
+        for (m, k, n) in [
+            (1024usize, 64usize, 64usize),
+            (2048, 128, 128),
+            (1040, 64, 64),   // 65 tiles over 4 splits
+            (1037, 96, 68),   // ragged reduction and ragged k x n
+            (4096, 192, 192), // the reference model's Out product
+        ] {
+            let splits = KernelRegistry::db_split_factor(m, k, n)
+                .unwrap_or_else(|| panic!("the rule must select the split for {m}x{k}x{n}"));
+            check(m, k, n, splits, true);
+        }
+
+        // Split counts the rule does not pick, dispatched straight into the two passes: 5 tiles
+        // over 4 splits is 2/2/1/0, so the last split owns nothing and its whole NaN slice has
+        // to be overwritten with zeros; 3 tiles over 4 splits is 1/1/1/0; 7 splits is an odd
+        // group count over 256 tiles.
+        for (m, k, n, splits) in [
+            (72usize, 64usize, 64usize, 4u32),
+            (48, 64, 64, 4),
+            (4096, 192, 192, 7),
+        ] {
+            check(m, k, n, splits, false);
         }
     }
 

@@ -393,7 +393,6 @@ pub async fn run_training(
         step_delay_ms: runtime.step_delay_ms,
         cooldown_every: runtime.cooldown_every,
         cooldown_ms: runtime.cooldown_ms,
-        max_vram_mb: runtime.max_vram_mb,
     };
 
     let mut trainer = Trainer::new(

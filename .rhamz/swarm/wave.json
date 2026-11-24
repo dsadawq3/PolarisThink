@@ -1,0 +1,40 @@
+{
+  "wave": 1,
+  "goal": "Close the four defects found in the code read of 2026-11-24: the train probe samples only the head of the training region, the digit penalty hits BPE ids, the split-K dB reduce reads and writes the wrong bindings, and the trainer module still carries the swarm wiring hack.",
+  "mergeOrder": ["split-k", "probe", "critic", "hygiene"],
+  "contract": "Build with `cargo check --all-targets`. The release test suite is the merge gate; the parent runs it at the end. Never edit a file outside your write scope. Never weaken a test to make a change pass: if a pre-existing test fails because of your change, report it instead.",
+  "agents": [
+    {
+      "id": "split-k",
+      "role": "kernels",
+      "task": "Fix GEMM_BACKWARD_B_REDUCE_WGSL binding swap, prove split-K dB against the CPU reference, then try enabling it by default.",
+      "write": ["src/kernels/gemm.rs", "src/kernels/registry.rs"],
+      "read": ["src/nn/builder.rs", "src/nn/tests.rs", "PERF.md", "src/kernels/common.rs"],
+      "dependsOn": []
+    },
+    {
+      "id": "probe",
+      "role": "data",
+      "task": "Make the training probe sample batches evenly across the whole training region instead of the first N windows.",
+      "write": ["src/cmd/task.rs", "src/data/mod.rs"],
+      "read": ["src/cmd/train.rs", "src/trainer/mod.rs"],
+      "dependsOn": []
+    },
+    {
+      "id": "critic",
+      "role": "trainer",
+      "task": "Apply the digit-argmax penalty only when the tokenizer is the byte tokenizer, and say why in the comment.",
+      "write": ["src/trainer/probe.rs"],
+      "read": ["src/data/mod.rs", "src/trainer/mod.rs"],
+      "dependsOn": []
+    },
+    {
+      "id": "hygiene",
+      "role": "modules",
+      "task": "Wire trainer/accuracy.rs as a normal module, remove the stale swarm comment and the #[path] hack, clear the unused-mut warning, and try dropping the crate-wide allow(dead_code).",
+      "write": ["src/trainer/mod.rs", "src/trainer/eval.rs", "src/trainer/accuracy.rs", "src/nn/tests.rs", "src/main.rs"],
+      "read": ["src/trainer/train_loop.rs", "src/trainer/probe.rs"],
+      "dependsOn": []
+    }
+  ]
+}
