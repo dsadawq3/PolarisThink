@@ -513,6 +513,11 @@ pub struct BenchArgs {
     /// Benchmark the five GEMM shapes of the reference model (QKV, out, gate+up, down, LM head)
     #[arg(long)]
     pub model_shapes: bool,
+
+    /// Time one forward GEMM from several offsets inside one allocation: the same bytes, the
+    /// same kernel, only the VRAM address changes. Answers whether placement matters at all.
+    #[arg(long)]
+    pub offset_probe: bool,
 }
 
 #[derive(Parser, Debug)]

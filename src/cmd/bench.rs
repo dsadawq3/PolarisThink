@@ -280,6 +280,215 @@ fn shape_work((m, k, n): (usize, usize, usize)) -> (f64, f64) {
     )
 }
 
+/// One bind group for the offset probe: A, B and C each read from `offset` inside their own arena,
+/// so the kernel sees the same three operands at a different address.
+fn bind_offset_group<'a>(
+    device: &Device,
+    layout: &BindGroupLayout,
+    uniforms: &'a Buffer,
+    arenas: (&'a Buffer, &'a Buffer, &'a Buffer),
+    sizes: (u64, u64, u64),
+    offset: u64,
+) -> BindGroup {
+    let slice = |arena: &'a Buffer, size: u64| {
+        BindingResource::Buffer(BufferBinding {
+            buffer: arena,
+            offset,
+            size: wgpu::BufferSize::new(size),
+        })
+    };
+    device.create_bind_group(&BindGroupDescriptor {
+        label: Some("Offset Probe BindGroup"),
+        layout,
+        entries: &[
+            BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() },
+            BindGroupEntry { binding: 1, resource: slice(arenas.0, sizes.0) },
+            BindGroupEntry { binding: 2, resource: slice(arenas.1, sizes.1) },
+            BindGroupEntry { binding: 3, resource: slice(arenas.2, sizes.2) },
+        ],
+    })
+}
+
+/// The peak the percentage columns divide by: RX 580 FP32 at 1340 MHz.
+const PEAK_FLOPS: f64 = crate::vulkan::POLARIS_PEAK_FP32_TFLOPS as f64 * 1e12;
+
+/// Does where a buffer sits in VRAM change how fast a kernel reads it?
+///
+/// One allocation holds A, B and C, and the same forward GEMM is timed with the three operands
+/// starting at different byte offsets inside it. Same bytes, same kernel, same grid, same clock
+/// window — the only variable is the address. If the spread across offsets is inside the run-to-run
+/// noise, then "put the data in a good spot in VRAM" is not a lever on this card: GDDR5 is
+/// interleaved across its channels by an address hash, so every offset is a different colouring of
+/// the same uniform memory, and the differences that do exist are the channel hash, not locality.
+///
+/// What this probe deliberately does not test is the thing that *does* matter: which heap the
+/// buffer lives in (device-local versus host-visible over PCIe), the access pattern (coalesced
+/// rows versus one lane walking a strided row), and how many consecutive passes touch the same
+/// bytes while they are still in L2.
+fn run_offset_probe(
+    engine: &VulkanEngine,
+    kernels: &KernelRegistry,
+    shape: (usize, usize, usize),
+    variant: GemmVariant,
+    warmup_iters: usize,
+    bench_iters: usize,
+) -> Result<()> {
+    let (m, k, n) = shape;
+    let bytes = |floats: usize| (floats * std::mem::size_of::<f32>()) as u64;
+    let (a_bytes, b_bytes, c_bytes) = (bytes(m * k), bytes(k * n), bytes(m * n));
+
+    // 256 B is wgpu's guaranteed alignment for a storage-buffer offset; the adapter may allow
+    // less, never more.
+    let align = engine.adapter.limits().min_storage_buffer_offset_alignment.max(16) as u64;
+    let requested: [u64; 7] = [0, 256, 2 << 10, 64 << 10, 1 << 20, 4 << 20, 16 << 20];
+    let mut offsets: Vec<u64> = Vec::with_capacity(requested.len());
+    for raw in requested {
+        let rounded = raw.div_ceil(align) * align;
+        if !offsets.contains(&rounded) {
+            offsets.push(rounded);
+        }
+    }
+    let max_offset = *offsets.iter().max().unwrap_or(&0);
+    // One arena per operand: the output is read_write while the inputs are read, and wgpu refuses
+    // two different uses of the same buffer inside one dispatch.
+    let arena_bytes = max_offset + a_bytes.max(b_bytes).max(c_bytes);
+    let total = arena_bytes * 3;
+
+    let make_arena = |label: &str| {
+        engine.device.create_buffer(&BufferDescriptor {
+            label: Some(label),
+            size: arena_bytes,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    };
+    let (arena_a, arena_b, arena_c) = (
+        make_arena("Offset Probe Arena A"),
+        make_arena("Offset Probe Arena B"),
+        make_arena("Offset Probe Arena C"),
+    );
+
+    // Values in a sane range: a buffer of NaN or denormals would time the same instructions but
+    // is not what a real operand looks like.
+    let floats = (arena_bytes / 4) as usize;
+    let mut state = 0x1234_5678u32;
+    let mut host = vec![0.0f32; floats];
+    for value in host.iter_mut() {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        *value = ((state >> 8) as f32 / 16_777_216.0) * 2.0 - 1.0;
+    }
+    for arena in [&arena_a, &arena_b, &arena_c] {
+        engine.queue.write_buffer(arena, 0, bytemuck::cast_slice(&host));
+    }
+    drop(host);
+
+    let uniforms = engine.device.create_buffer_init(&util::BufferInitDescriptor {
+        label: Some("Offset Probe Uniforms"),
+        contents: bytemuck::bytes_of(&GemmUniforms { m: m as u32, k: k as u32, n: n as u32, _pad: 0 }),
+        usage: BufferUsages::UNIFORM,
+    });
+    let pipeline = kernels.gemm_forward_pipeline_for(variant);
+    let layout = pipeline.get_bind_group_layout(0);
+    let grid = KernelRegistry::gemm_forward_grid(variant, m, n);
+
+    // All three operands move to the same offset together: the question is whether that address
+    // changes how the kernel reads and writes, not how the three operands interleave.
+    let bind_at = |offset: u64| -> BindGroup {
+        bind_offset_group(
+            &engine.device,
+            &layout,
+            &uniforms,
+            (&arena_a, &arena_b, &arena_c),
+            (a_bytes, b_bytes, c_bytes),
+            offset,
+        )
+    };
+
+    println!(
+        "{} Offset probe: {} × {} × {} forward on {}, {:.1} MB of arenas, same data at every offset",
+        "⚡".yellow(),
+        m,
+        k,
+        n,
+        variant.label(),
+        total as f64 / (1024.0 * 1024.0)
+    );
+    println!(
+        "  {:<12} {:>10} {:>11} {:>9} {:>9}",
+        "offset", "Time", "GFLOPS", "% Peak", "Δ vs 0"
+    );
+    println!("  {}", "─".repeat(56).dimmed());
+
+    let mut times: Vec<(u64, f64)> = Vec::with_capacity(offsets.len());
+    let groups: Vec<BindGroup> = offsets.iter().map(|&offset| bind_at(offset)).collect();
+
+    // Warmup on every offset, then rounds that rotate which offset goes first. A card shared with
+    // the desktop swings 30-50% between seconds, and an offset measured once, first, comes out
+    // fastest for reasons that have nothing to do with its address.
+    for bind_group in &groups {
+        for _ in 0..warmup_iters {
+            let mut encoder = engine.device.create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("Offset Probe Warmup"),
+            });
+            kernels.dispatch_prebaked(&mut encoder, "Offset Probe", pipeline, bind_group, grid);
+            engine.queue.submit(std::iter::once(encoder.finish()));
+            engine.device.poll(Maintain::Wait);
+        }
+    }
+
+    // Batches of ten, like the shape bench: one wait per ten dispatches, best batch wins.
+    const BATCH: usize = 10;
+    let rounds = bench_iters.div_ceil(BATCH).max(offsets.len());
+    let mut best = vec![f64::MAX; offsets.len()];
+    for round in 0..rounds {
+        for slot in 0..offsets.len() {
+            let index = (slot + round) % offsets.len();
+            let bind_group = &groups[index];
+            let mut encoder = engine.device.create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("Offset Probe Timed"),
+            });
+            for _ in 0..BATCH {
+                kernels.dispatch_prebaked(&mut encoder, "Offset Probe", pipeline, bind_group, grid);
+            }
+            let start = Instant::now();
+            engine.queue.submit(std::iter::once(encoder.finish()));
+            engine.device.poll(Maintain::Wait);
+            best[index] = best[index].min(start.elapsed().as_secs_f64() / BATCH as f64);
+        }
+    }
+    for (offset, secs) in offsets.iter().zip(best) {
+        times.push((*offset, secs));
+    }
+
+    let flops = 2.0 * (m as f64) * (k as f64) * (n as f64);
+    let base = times.first().map(|&(_, t)| t).unwrap_or(1.0);
+    for &(offset, secs) in &times {
+        println!(
+            "  {:<12} {:>8.3} ms {:>8.0} {:>8.1}% {:>+8.1}%",
+            format!("{:.2} MB", offset as f64 / (1024.0 * 1024.0)),
+            secs * 1000.0,
+            flops / secs / 1e9,
+            flops / secs / PEAK_FLOPS * 100.0,
+            (base / secs - 1.0) * 100.0,
+        );
+    }
+    let slowest = times.iter().map(|&(_, t)| t).fold(0.0f64, f64::max);
+    let fastest = times.iter().map(|&(_, t)| t).fold(f64::MAX, f64::min);
+    println!(
+        "  spread across offsets: {:.1}% (fastest {:.3} ms, slowest {:.3} ms)",
+        (slowest / fastest - 1.0) * 100.0,
+        fastest * 1000.0,
+        slowest * 1000.0
+    );
+    println!(
+        "  {}",
+        "a spread inside the run-to-run noise means the address is not a lever; heap, access pattern \
+         and L2 reuse are"
+            .bright_black()
+    );
+    Ok(())
+}
+
 fn print_header(title: &str) {
     println!("  {}", title.cyan().bold());
     println!(
@@ -383,6 +592,15 @@ pub async fn run_benchmark(
     } else {
         &[Direction::Forward]
     };
+
+    if args.offset_probe {
+        let shape = shapes
+            .first()
+            .copied()
+            .unwrap_or((args.matrix_dim, args.matrix_dim, args.matrix_dim));
+        let variant = variant_set.variants()[0];
+        return run_offset_probe(engine, kernels, shape, variant, args.warmup_iters, args.bench_iters);
+    }
 
     println!(
         "{} Running Polaris GCN 4.0 Tiled GEMM Benchmark (kernel {}, {} warmup / {} timed iters)...",
