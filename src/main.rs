@@ -8,6 +8,7 @@ mod cli;
 mod cmd;
 mod config;
 mod data;
+mod gpu_lock;
 mod kernels;
 mod nn;
 mod rng;
@@ -41,11 +42,30 @@ async fn gpu() -> Result<(VulkanEngine, KernelRegistry)> {
     Ok((engine, kernels))
 }
 
+/// Take the card before the device is opened, and hold it for the whole command.
+///
+/// The guard has to live in a binding that outlives the run — dropping it releases the lock — and
+/// the OS releases it anyway when the process dies, so a killed or crashed run leaves nothing to
+/// clean up. `None` means the operator allowed sharing: `--allow-shared-gpu` on `train`, or
+/// `POLARIS_SHARE_GPU=1` for the other device commands.
+fn lock_gpu(allow_shared: bool) -> Result<Option<gpu_lock::GpuLock>> {
+    gpu_lock::GpuLock::acquire(&gpu_lock::GpuLock::default_path(), allow_shared)
+}
+
+/// `POLARIS_SHARE_GPU=1` is the `--allow-shared-gpu` of the commands that have no such flag.
+fn share_gpu_from_env() -> bool {
+    match std::env::var(gpu_lock::SHARE_ENV) {
+        Ok(value) => matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
+        Err(_) => false,
+    }
+}
+
 async fn async_main() -> Result<()> {
     let args = PolarisCli::parse();
 
     match args.command {
         Commands::Info => {
+            let _card = lock_gpu(share_gpu_from_env())?;
             let engine = VulkanEngine::new().await?;
             let dummy_telemetry = TelemetryLogger::new(0, 0, 0, None);
             dummy_telemetry.print_device_banner(&engine.info);
@@ -64,6 +84,7 @@ async fn async_main() -> Result<()> {
         }
 
         Commands::Bench(bench_args) => {
+            let _card = lock_gpu(share_gpu_from_env())?;
             let (engine, kernels) = gpu().await?;
             run_benchmark(&engine, &kernels, bench_args).await?;
         }
@@ -74,6 +95,9 @@ async fn async_main() -> Result<()> {
             let Some(resolved) = prepare_training(&train_args)? else {
                 return Ok(());
             };
+            // After the config is resolved and before the device exists, so a refused run exits
+            // with its own message rather than a Vulkan one.
+            let _card = lock_gpu(train_args.allow_shared_gpu)?;
             let (engine, kernels) = gpu().await?;
             run_training(&engine, &kernels, resolved).await?;
         }
@@ -84,6 +108,7 @@ async fn async_main() -> Result<()> {
         }
 
         Commands::Generate(gen_args) => {
+            let _card = lock_gpu(share_gpu_from_env())?;
             let (engine, kernels) = gpu().await?;
             run_generation(&engine, &kernels, gen_args).await?;
         }
@@ -104,6 +129,7 @@ async fn async_main() -> Result<()> {
         // Runs one real forward pass and reports it, so the device and the whole kernel set have
         // to be up before the buffers it reads back exist.
         Commands::Trace(trace_args) => {
+            let _card = lock_gpu(share_gpu_from_env())?;
             let (engine, kernels) = gpu().await?;
             run_trace(&engine, &kernels, trace_args).await?;
         }
@@ -111,6 +137,7 @@ async fn async_main() -> Result<()> {
         // Scores a real checkpoint on the task's frozen splits: one forward per batch, so the
         // device and the whole kernel set have to be up before the report can exist.
         Commands::Analyse(analyse_args) => {
+            let _card = lock_gpu(share_gpu_from_env())?;
             let (engine, kernels) = gpu().await?;
             run_analyse(&engine, &kernels, analyse_args).await?;
         }

@@ -1,6 +1,7 @@
 use anyhow::{anyhow, Result};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use wgpu::util::DeviceExt;
 use wgpu::*;
 
@@ -43,6 +44,11 @@ pub struct VulkanEngine {
 /// Readbacks are strictly sequential (one map at a time), so a handful of spare buffers covers
 /// every request shape in a run; more than this only pins host memory.
 const READBACK_POOL_MAX: usize = 4;
+
+/// Sleep between two `Maintain::Poll` ticks in [`VulkanEngine::wait_with_timeout`]. One millisecond
+/// is short enough that a submission which really finished is noticed on the next tick, and long
+/// enough that a stalled device does not keep a whole core spinning for the length of the timeout.
+const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
 #[derive(Clone)]
 pub struct GpuBuffer {
@@ -292,6 +298,38 @@ impl VulkanEngine {
         self.recycle_staging(capacity, staging_buffer);
 
         Ok(result)
+    }
+
+    /// Wait for everything submitted so far to finish, but never longer than `timeout`.
+    ///
+    /// `true` means the queue was empty before the deadline, `false` means it was not. This is the
+    /// only place in the crate that polls in a loop, and the reason is the wait everywhere else:
+    /// `Maintain::Wait` blocks the thread until the driver interrupts it, and a shader that hangs
+    /// on the RX 580 never interrupts it — that wait ends when Windows resets the driver instead
+    /// (event 4101, and the desktop goes with it).
+    ///
+    /// `Maintain::Poll` is non-blocking by definition: it asks the driver what has finished,
+    /// reaps those submissions and answers [`MaintainResult::SubmissionQueueEmpty`] exactly when
+    /// nothing is still in flight. So one tick costs one driver query, and a caller that gets
+    /// `false` still has a live process to report with and exit from.
+    ///
+    /// A hung submission is *not* cancelled here and cannot be: wgpu 22 has no per-submission
+    /// cancel. The queue stays wedged, the device stays unusable, and the caller's reaction is to
+    /// stop submitting, say what it knows and exit non-zero. A `timeout` of zero is a single
+    /// non-blocking check.
+    pub fn wait_with_timeout(&self, timeout: Duration) -> bool {
+        let start = Instant::now();
+        loop {
+            if self.device.poll(Maintain::Poll).is_queue_empty() {
+                return true;
+            }
+            let elapsed = start.elapsed();
+            if elapsed >= timeout {
+                return false;
+            }
+            // Never sleep past the deadline: with a 0.5 ms timeout the tick is 0.5 ms, not 1 ms.
+            std::thread::sleep(WAIT_POLL_INTERVAL.min(timeout - elapsed));
+        }
     }
 
     /// Fast copy data from host slice to existing GPU buffer

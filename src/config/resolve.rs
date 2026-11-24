@@ -250,6 +250,25 @@ pub fn resolve(raw: &TrainArgs, file: &FileConfig) -> Result<ResolvedTrain> {
             runtime_file.and_then(|s| s.max_vram_mb),
             runtime_default.max_vram_mb,
         ),
+        burst_ms: pick(
+            raw.burst_ms,
+            runtime_file.and_then(|s| s.burst_ms),
+            runtime_default.burst_ms,
+        ),
+        burst_gap_ms: pick(
+            raw.burst_gap_ms,
+            runtime_file.and_then(|s| s.burst_gap_ms),
+            runtime_default.burst_gap_ms,
+        ),
+        step_timeout_ms: pick(
+            raw.step_timeout_ms,
+            runtime_file.and_then(|s| s.step_timeout_ms),
+            runtime_default.step_timeout_ms,
+        ),
+        allow_shared_gpu: raw.allow_shared_gpu
+            || runtime_file
+                .and_then(|s| s.allow_shared_gpu)
+                .unwrap_or(runtime_default.allow_shared_gpu),
         // The trainer clamps with `.max(1)` as it always has, so a 0 here means one
         // micro-batch per step, not an empty group.
         accum: pick(raw.accum, runtime_file.and_then(|s| s.accum), runtime_default.accum).max(1),

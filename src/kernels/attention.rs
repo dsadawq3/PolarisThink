@@ -27,6 +27,15 @@
 //! all three backward passes trains the gradient of a different function, which is why the CPU
 //! comparison in this file runs all four kernel families for every flag combination.
 //!
+//! # Fused dK+dV
+//!
+//! dK and dV are the same walk over the same `(query, key)` pairs, and each recomputed `S`, `P`
+//! and `dP` to use half of them. `CAUSAL_ATTN_BACKWARD_DKV_WGSL` computes them once and feeds
+//! both accumulators, with the arithmetic and the mask of the two passes it replaces, so it
+//! produces their bytes and the trainer dispatches it whenever the head width fits its register
+//! budget (`head_dim <= 48`); `head_dim = 64` keeps the two dispatches. dQ stays separate: it
+//! maps a thread to a query row, not a key row, so its tile loop walks the other side.
+//!
 //! # HD4
 //!
 //! `HD4` is the head width in vec4 units, `head_dim / 4`, and it sizes every register row and
@@ -606,6 +615,185 @@ fn main(
 }
 "#;
 
+/// Backward dK+dV in one pass (one thread per key row): both gradients walk the same
+/// `(query, key)` pairs, so `S = q·k`, `P = exp(S - LSE)`, `dP = do·v` and `dS = P (dP - D)` are
+/// computed once and feed both accumulators. The two separate kernels recomputed `S` and `P` and
+/// then each threw away half of what they had: dK dropped `P do` and dV dropped `dS q`. The
+/// arithmetic of each accumulator is the two passes' own, in their own order — same tile bounds,
+/// same query-side window, same FMA chain — so the result is the same gradient, not a new one.
+///
+/// # Register budget, measured
+///
+/// The reason dK and dV were split is the one `CAUSAL_ATTN_BACKWARD_DV_WGSL` documents: `k`, `v`,
+/// `dk` and `dv` are four `HD4`-deep vec4 rows, `16 * HD4` VGPRs — 128 at `head_dim = 32`, 192 at
+/// `head_dim = 48`, 256 at 64. dK holds three of those rows (96 at 32) and dV two (64).
+///
+/// 128 VGPRs is not a comfortable number on gfx803, it is *the* number: the register file gives
+/// `256 / V` waves per SIMD, so 128 VGPRs of live rows plus any temporary at all is one wave where
+/// dK gets two and dV four. Measured on the RX 580, same step, same shape (`head_dim = 32`,
+/// S=256, b=16, h=6, step 11): dK 6.85 ms at 531 GFLOPS, dV 3.37 ms at 720, the fused pass
+/// 11.56 ms at 420 — the pair took 10.22 ms. The fusion computes 20% fewer flops (4.85 GFLOP
+/// against 6.06) and half the `exp`, and loses more than that to the second wave it no longer
+/// fits: it would have to run at dK's 531 GFLOPS to break even, and that needs a third wave's worth
+/// of registers the four rows do not leave.
+///
+/// So `HD4 = 12` is the widest width this kernel is *compiled* for (`ATTN_DKV_HD4_VARIANTS` in
+/// `kernels::registry`) because above it the rows do not fit the hardware's 256 at all, and
+/// `nn/forward.rs` dispatches it only below the point where four rows cost the occupancy the pair
+/// already has. The kernel is kept, and tested against the two passes it replaces, because the
+/// arithmetic fusion is the right one and a head width narrow enough to pay for it exists; it just
+/// is not `head_dim = 32` on this card.
+pub const CAUSAL_ATTN_BACKWARD_DKV_WGSL: &str = r#"
+struct AttnUniforms {
+    batch_size: u32,
+    seq_len: u32,
+    num_heads: u32,
+    head_dim: u32,
+    scale: f32,
+    // Keys a local head may still reach back over; read only when `mscale` is 1.
+    window: u32,
+    // 0: every head sees the whole causal range. 1: the fast half of the heads is local.
+    mscale: u32,
+    _pad0: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: AttnUniforms;
+@group(0) @binding(1) var<storage, read> dOut: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> QKV: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> Out: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> LSE: array<f32>;
+@group(0) @binding(5) var<storage, read_write> dQKV: array<vec4<f32>>;
+
+// Filled in by `registry::specialise_attn`: the head width in vec4 units (see the module docs).
+const HD4: u32 = HD4_LANES;
+
+const TILE: u32 = 32u;
+var<workgroup> q_tile: array<array<vec4<f32>, HD4>, TILE>;
+var<workgroup> do_tile: array<array<vec4<f32>, HD4>, TILE>;
+var<workgroup> lse_tile: array<f32, 32>;
+var<workgroup> d_tile: array<f32, 32>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(local_invocation_id) local_id: vec3<u32>,
+    @builtin(workgroup_id) group_id: vec3<u32>
+) {
+    let lane = local_id.x;
+    let head_batch = group_id.y;
+    let head_idx = head_batch % u.num_heads;
+    let b_idx = head_batch / u.num_heads;
+    let hd4 = u.head_dim / 4u;
+    let hidden4 = u.num_heads * hd4;
+    let stride4 = 3u * hidden4;
+    let row_base = b_idx * u.seq_len;
+
+    let block_start = group_id.x * 64u;
+    let k_pos = block_start + lane;
+    let k_valid = k_pos < u.seq_len;
+
+    // The four rows that have to stay live: this key's own k and v, and the two gradients.
+    var k: array<vec4<f32>, HD4>;
+    var v: array<vec4<f32>, HD4>;
+    var dk: array<vec4<f32>, HD4>;
+    var dv: array<vec4<f32>, HD4>;
+    for (var i = 0u; i < HD4; i = i + 1u) {
+        k[i] = vec4<f32>(0.0);
+        v[i] = vec4<f32>(0.0);
+        dk[i] = vec4<f32>(0.0);
+        dv[i] = vec4<f32>(0.0);
+        if (k_valid && i < hd4) {
+            let base = (row_base + k_pos) * stride4 + head_idx * hd4 + i;
+            k[i] = QKV[base + hidden4];
+            v[i] = QKV[base + 2u * hidden4];
+        }
+    }
+
+    // Identical to the dK pass: only queries at or after the first key of this block can see it,
+    // and only the ones inside a local head's window, so the window test is on the query side.
+    // The tile loop stays workgroup-wide because every lane stages the same tile through LDS
+    // between two barriers; `query_end` is per-lane and only clamps the inner loop.
+    var query_end = u.seq_len;
+    var tile_end = u.seq_len;
+    if (u.mscale != 0u && head_idx * 2u < u.num_heads) {
+        query_end = min(u.seq_len, k_pos + u.window);
+        tile_end = min(u.seq_len, block_start + 64u + u.window);
+    }
+    for (var t0 = block_start; t0 < tile_end; t0 = t0 + TILE) {
+        workgroupBarrier();
+        // 32 staged rows x HD4 lanes, covered by 64 lanes in HD4 / 2 rounds.
+        for (var r = 0u; r < (TILE * HD4) / 64u; r = r + 1u) {
+            let idx = lane + r * 64u;
+            let qq = idx / HD4;
+            let c = idx % HD4;
+            let query = t0 + qq;
+            var qv = vec4<f32>(0.0);
+            var dov = vec4<f32>(0.0);
+            if (query < u.seq_len && c < hd4) {
+                qv = QKV[(row_base + query) * stride4 + head_idx * hd4 + c] * u.scale;
+                dov = dOut[(row_base + query) * hidden4 + head_idx * hd4 + c];
+            }
+            q_tile[qq][c] = qv;
+            do_tile[qq][c] = dov;
+        }
+        if (lane < TILE) {
+            let query = t0 + lane;
+            var lse = 0.0;
+            var d_acc = vec4<f32>(0.0);
+            if (query < u.seq_len) {
+                lse = LSE[head_batch * u.seq_len + query];
+                let o_base = (row_base + query) * hidden4 + head_idx * hd4;
+                for (var i = 0u; i < HD4; i = i + 1u) {
+                    if (i < hd4) {
+                        d_acc = fma(dOut[o_base + i], Out[o_base + i], d_acc);
+                    }
+                }
+            }
+            lse_tile[lane] = lse;
+            d_tile[lane] = d_acc.x + d_acc.y + d_acc.z + d_acc.w;
+        }
+        workgroupBarrier();
+
+        if (k_valid) {
+            var start = 0u;
+            if (k_pos > t0) {
+                start = k_pos - t0;
+            }
+            var end = 0u;
+            if (t0 < query_end) {
+                end = min(min(TILE, u.seq_len - t0), query_end - t0);
+            }
+            for (var ii = start; ii < end; ii = ii + 1u) {
+                var sv = vec4<f32>(0.0);
+                var dpv = vec4<f32>(0.0);
+                for (var i = 0u; i < HD4; i = i + 1u) {
+                    sv = fma(q_tile[ii][i], k[i], sv);
+                    dpv = fma(do_tile[ii][i], v[i], dpv);
+                }
+                let p = exp(sv.x + sv.y + sv.z + sv.w - lse_tile[ii]);
+                let ds = p * (dpv.x + dpv.y + dpv.z + dpv.w - d_tile[ii]);
+                // q_tile is pre-scaled, so dK already includes the softmax scale; dV does not
+                // want it, which is why the scale is applied to q on staging and nowhere else.
+                for (var i = 0u; i < HD4; i = i + 1u) {
+                    dk[i] = fma(vec4<f32>(ds), q_tile[ii][i], dk[i]);
+                    dv[i] = fma(vec4<f32>(p), do_tile[ii][i], dv[i]);
+                }
+            }
+        }
+    }
+
+    if (k_valid) {
+        let k_base = (row_base + k_pos) * stride4 + hidden4 + head_idx * hd4;
+        let v_base = (row_base + k_pos) * stride4 + 2u * hidden4 + head_idx * hd4;
+        for (var i = 0u; i < HD4; i = i + 1u) {
+            if (i < hd4) {
+                dQKV[k_base + i] = dk[i];
+                dQKV[v_base + i] = dv[i];
+            }
+        }
+    }
+}
+"#;
+
 // ---------------------------------------------------------------------------------------------
 // Incremental decoding (`nn/decode.rs`)
 //
@@ -994,16 +1182,52 @@ mod tests {
         kernels.dispatch_prebaked(e, "attn fwd", kernels.attn_forward_pipeline_for(a.hd), &a.fwd, a.grid);
     }
 
+    /// The two-pass backward, exactly as the trainer ran it before the fused kernel existed:
+    /// dQ, dK and dV as three dispatches. `flag_off_reproduces_the_kernels_from_before_the_flag`
+    /// pins the bytes of this path, and `attention_matches_cpu_and_is_deterministic` compares the
+    /// fused pass against it.
     fn record_backward(kernels: &KernelRegistry, a: &GpuAttention, e: &mut CommandEncoder) {
         kernels.dispatch_prebaked(e, "attn dq", kernels.attn_backward_dq_pipeline_for(a.hd), &a.bwd_q, a.grid);
         kernels.dispatch_prebaked(e, "attn dk", kernels.attn_backward_dk_pipeline_for(a.hd), &a.bwd_k, a.grid);
         kernels.dispatch_prebaked(e, "attn dv", kernels.attn_backward_dv_pipeline_for(a.hd), &a.bwd_v, a.grid);
     }
 
+    /// The backward the trainer dispatches: dQ, then one fused dK+dV pass where the head width has
+    /// one, the dK/dV pair where it does not (`head_dim = 64`). The fused dispatch is handed
+    /// `bwd_k` — the bind group baked for the dK pipeline — on purpose: that is exactly what
+    /// `nn/forward.rs` does, so a layout that stopped matching the fused shader fails here instead
+    /// of in the trainer.
+    fn record_backward_fused(kernels: &KernelRegistry, a: &GpuAttention, e: &mut CommandEncoder) {
+        kernels.dispatch_prebaked(e, "attn dq", kernels.attn_backward_dq_pipeline_for(a.hd), &a.bwd_q, a.grid);
+        match kernels.attn_backward_dkv_pipeline_for(a.hd) {
+            Some(dkv) => kernels.dispatch_prebaked(e, "attn dk+dv", dkv, &a.bwd_k, a.grid),
+            // No fused variant at this width: the same two dispatches the trainer falls back to.
+            None => record_backward_kv(kernels, a, e),
+        }
+    }
+
+    fn record_backward_kv(kernels: &KernelRegistry, a: &GpuAttention, e: &mut CommandEncoder) {
+        kernels.dispatch_prebaked(e, "attn dk", kernels.attn_backward_dk_pipeline_for(a.hd), &a.bwd_k, a.grid);
+        kernels.dispatch_prebaked(e, "attn dv", kernels.attn_backward_dv_pipeline_for(a.hd), &a.bwd_v, a.grid);
+    }
+
     fn run(engine: &VulkanEngine, kernels: &KernelRegistry, a: &GpuAttention) -> (Vec<f32>, Vec<f32>) {
+        run_with(engine, kernels, a, false)
+    }
+
+    fn run_with(
+        engine: &VulkanEngine,
+        kernels: &KernelRegistry,
+        a: &GpuAttention,
+        fused: bool,
+    ) -> (Vec<f32>, Vec<f32>) {
         let mut e = engine.device.create_command_encoder(&CommandEncoderDescriptor { label: None });
         record_forward(kernels, a, &mut e);
-        record_backward(kernels, a, &mut e);
+        if fused {
+            record_backward_fused(kernels, a, &mut e);
+        } else {
+            record_backward(kernels, a, &mut e);
+        }
         engine.queue.submit(std::iter::once(e.finish()));
         (
             pollster::block_on(engine.read_buffer(&a.ctx)).unwrap(),
@@ -1111,6 +1335,38 @@ mod tests {
                     assert!(again.iter().zip(&dqkv).all(|(x, y)| x.to_bits() == y.to_bits()), "{label}: attention backward is not deterministic");
                 }
 
+                // The fused dK+dV pass the trainer dispatches for this shape: the same reference
+                // and the same tolerance, and the same bytes as the two dispatches it replaces —
+                // it computes S, P, dP and dS once and feeds both accumulators from the values the
+                // separate kernels computed separately, in the same order, so nothing re-rounds.
+                match kernels.attn_backward_dkv_pipeline_for(sh.hd) {
+                    Some(_) => {
+                        let (ctx_f, dqkv_f) = run_with(&engine, &kernels, &a, true);
+                        let ctx_f_err = max_err(&ctx_ref, &ctx_f);
+                        let grad_f_err = max_err(&dqkv_ref, &dqkv_f);
+                        assert!(ctx_f_err < 1e-4, "{label}: fused forward max abs err {ctx_f_err}");
+                        assert!(grad_f_err < 1e-4, "{label}: fused dK+dV max abs err {grad_f_err}");
+                        assert!(
+                            ctx_f.iter().zip(&ctx).all(|(x, y)| x.to_bits() == y.to_bits()),
+                            "{label}: the fused pass changed the forward"
+                        );
+                        assert!(
+                            dqkv_f.iter().zip(&dqkv).all(|(x, y)| x.to_bits() == y.to_bits()),
+                            "{label}: fused dK+dV is not the two-pass dK and dV byte for byte"
+                        );
+                        for i in 0..3 {
+                            let (_, again) = run_with(&engine, &kernels, &a, true);
+                            assert!(
+                                again.iter().zip(&dqkv_f).all(|(x, y)| x.to_bits() == y.to_bits()),
+                                "{label}: fused attention backward run {i} is not deterministic"
+                            );
+                        }
+                    }
+                    // Only a head width whose four live rows no longer fit the register budget:
+                    // `head_dim = 64` keeps the two dispatches (`ATTN_DKV_HD4_VARIANTS`).
+                    None => assert_eq!(sh.hd, 64, "head_dim {} has no fused dK+dV pass", sh.hd),
+                }
+
                 // The same shape whose bind groups were baked from the other head width's
                 // pipeline: one layout per kernel means this must bind and produce identical bytes.
                 let other = if sh.hd == 64 { 32 } else { 64 };
@@ -1120,6 +1376,36 @@ mod tests {
                 assert!(dqkv_b.iter().zip(&dqkv).all(|(x, y)| x.to_bits() == y.to_bits()), "{label}: a bind group of the hd={other} layout changed the backward");
             }
         }
+    }
+
+    /// The choice `nn/forward.rs` makes is the register budget, not the shape list: every head
+    /// width up to 48 has a fused dK+dV kernel, and from 52 up the two dispatches stay. Tested
+    /// through the accessor because that boundary is the whole reason the fused kernel is not
+    /// compiled at `HD4 = 16`: four live rows there do not fit and every lane would spill.
+    #[test]
+    fn the_fused_attention_backward_stops_at_forty_eight() {
+        let engine = pollster::block_on(VulkanEngine::new()).unwrap();
+        let kernels = KernelRegistry::new(&engine).unwrap();
+        for hd in [4usize, 8, 16, 20, 32, 40, 48] {
+            assert!(
+                kernels.attn_backward_dkv_pipeline_for(hd).is_some(),
+                "head_dim {hd} lost its fused dK+dV pass"
+            );
+        }
+        for hd in [52usize, 56, 60, 64] {
+            assert!(
+                kernels.attn_backward_dkv_pipeline_for(hd).is_none(),
+                "head_dim {hd} would run a fused pass it has no registers for"
+            );
+        }
+        // Availability is not profitability: the fused pass measured slower than dK+dV at
+        // `head_dim = 32` (11.56 against 10.22 ms, step 11), because four live rows are 128 VGPRs
+        // there and 128 is the last width that still gets two waves per SIMD. Raising this gate
+        // past 32 without a fresh measurement would put the trainer back on the slower path.
+        assert!(
+            KernelRegistry::ATTN_DKV_FUSED_MAX_HEAD_DIM < 32,
+            "the fused dK+dV dispatch gate was raised past the width it was measured to lose at"
+        );
     }
 
     /// FNV-1a over the bits of a buffer, for the fingerprinted comparison below.
@@ -1172,6 +1458,19 @@ mod tests {
                 sh.s,
                 sh.hd
             );
+
+            // And the pass the trainer now dispatches is that same backward, not a near copy: the
+            // fused dK+dV kernel has to land on the fingerprint the two dispatches were taken at.
+            if kernels.attn_backward_dkv_pipeline_for(sh.hd).is_some() {
+                let (_, fused) = run_with(&engine, &kernels, &a, true);
+                assert_eq!(
+                    fnv(fused.iter().map(|v| v.to_bits())),
+                    dqkv_bits,
+                    "S={} hd={}: the fused dK+dV backward is not the kernel it replaces",
+                    sh.s,
+                    sh.hd
+                );
+            }
         }
 
         // 6 rows of 3 heads x 16, i.e. `batch_seq = 6` over `seq_len = 3`, in both directions.
@@ -1292,6 +1591,13 @@ mod tests {
         let dq_ms = time(&|e| kernels.dispatch_prebaked(e, "dq", kernels.attn_backward_dq_pipeline_for(a.hd), &a.bwd_q, a.grid));
         let dk_ms = time(&|e| kernels.dispatch_prebaked(e, "dk", kernels.attn_backward_dk_pipeline_for(a.hd), &a.bwd_k, a.grid));
         let dv_ms = time(&|e| kernels.dispatch_prebaked(e, "dv", kernels.attn_backward_dv_pipeline_for(a.hd), &a.bwd_v, a.grid));
+        let dkv_ms = kernels
+            .attn_backward_dkv_pipeline_for(a.hd)
+            .map(|p| time(&|e| kernels.dispatch_prebaked(e, "dkv", p, &a.bwd_k, a.grid)));
         println!("ATTN BENCH per layer: forward {f_ms:.2} ms, backward {b_ms:.2} ms (dQ {dq_ms:.2}, dK {dk_ms:.2}, dV {dv_ms:.2})");
+        match dkv_ms {
+            Some(ms) => println!("ATTN BENCH fused dK+dV: {ms:.2} ms against dK+dV {:.2} ms", dk_ms + dv_ms),
+            None => println!("ATTN BENCH fused dK+dV: none at head_dim 64 (register budget)"),
+        }
     }
 }

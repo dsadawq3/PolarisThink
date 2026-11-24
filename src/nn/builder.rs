@@ -540,6 +540,12 @@ fn prebake_layer(
         "attn_bwd_k_bg",
         &[&u_attn_bwd, &acts.d_attn_context.buffer, &acts.qkv.buffer, &acts.attn_context.buffer, &acts.attn_lse.buffer, &acts.d_qkv.buffer],
     );
+    // The fused dK+dV pass (`CAUSAL_ATTN_BACKWARD_DKV_WGSL`) declares exactly these six bindings
+    // in this order — uniform, dOut, QKV, Out, LSE, dQKV — and every attention backward variant is
+    // compiled against the one `Attn Backward QK` layout object, so `attn_bwd_k` *is* its bind
+    // group. It is passed to both dispatches (see `nn/forward.rs`); a second, identical group
+    // would cost a descriptor and prove nothing. The only difference would be the `attn_bwd_k_bg`
+    // label, which the pass label already carries.
     let attn_bwd_v = make_bind_group(
         dev,
         &kernels.attn_backward_dv_pipeline_for(head_d).get_bind_group_layout(0),

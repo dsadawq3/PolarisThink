@@ -3,7 +3,7 @@
 //!
 //! # Pipeline families
 //!
-//! The registry holds 46 compute pipelines in six groups, each compiled by one private
+//! The registry holds 48 compute pipelines in six groups, each compiled by one private
 //! helper in `KernelRegistry::new`:
 //!
 //! | group | count | what it computes |
@@ -11,7 +11,7 @@
 //! | `GemmPipelines` | 8 | `C = A * B` forward and `dA = dC * B^T` in two tile variants, `dB = A^T * dC` in two tile variants plus a split reduction and its tree reduce |
 //! | `EmbedPipelines` | 2 | token lookup into the embedding table, and its scatter-add gradient |
 //! | `NormPipelines` | 7 | RMSNorm forward/backward, QK-Norm forward/backward at two head widths, dgamma column sum |
-//! | `AttnPipelines` | 10 | causal flash-attention forward plus the dQ, dK and dV passes and the cached single-row decode pass, at two head widths |
+//! | `AttnPipelines` | 12 | causal flash-attention forward plus the dQ, dK and dV passes, the fused dK+dV pass and the cached single-row decode pass, at two head widths |
 //! | `OptimPipelines` | 5 | AdamW, the three Muon passes, and the Newton-Schulz `axpby` term |
 //! | `ElementwisePipelines` | 14 | RoPE (batched and at an explicit position), the KV-cache append, SwiGLU forward/backward, cross-entropy (streaming and two register widths), residual add, grad-sq-norm, depth-mix axpby and dot, and the tiled transpose in its overwriting and accumulating forms |
 //!
@@ -87,9 +87,9 @@
 //! helper selects.
 
 use super::attention::{
-    ATTN_HD4_MARKER, CAUSAL_ATTN_BACKWARD_DK_WGSL, CAUSAL_ATTN_BACKWARD_DQ_WGSL,
-    CAUSAL_ATTN_BACKWARD_DV_WGSL, CAUSAL_ATTN_DECODE_WGSL, CAUSAL_ATTN_FORWARD_WGSL,
-    KV_APPEND_WGSL, ROPE_AT_WGSL,
+    ATTN_HD4_MARKER, CAUSAL_ATTN_BACKWARD_DKV_WGSL, CAUSAL_ATTN_BACKWARD_DK_WGSL,
+    CAUSAL_ATTN_BACKWARD_DQ_WGSL, CAUSAL_ATTN_BACKWARD_DV_WGSL, CAUSAL_ATTN_DECODE_WGSL,
+    CAUSAL_ATTN_FORWARD_WGSL, KV_APPEND_WGSL, ROPE_AT_WGSL,
 };
 use super::common::dispatch_1d_safe;
 use super::embed::{EMBEDDING_BACKWARD_WGSL, EMBEDDING_FORWARD_WGSL};
@@ -146,10 +146,15 @@ pub struct KernelRegistry {
     pub attn_backward_dq_pipeline: ComputePipeline,
     pub attn_backward_dk_pipeline: ComputePipeline,
     pub attn_backward_dv_pipeline: ComputePipeline,
-    /// The same four attention kernels compiled for the narrow head width; the plain fields
-    /// above hold the widest variant. Reach both through the `*_pipeline_for(head_dim)`
-    /// accessors, never directly.
+    /// The same four attention kernels plus the fused dK+dV pass compiled for the narrow head
+    /// width; the plain fields above hold the widest variant. Reach both through the
+    /// `*_pipeline_for(head_dim)` accessors, never directly.
     attn_narrow: AttnPipelines,
+    /// The fused dK+dV pass at `HD4 = 12`, the widest width whose four live vec4 rows
+    /// (`k`, `v`, `dk`, `dv`) still fit the register budget (see [`ATTN_DKV_HD4_VARIANTS`]).
+    /// `attn_narrow` holds the `HD4 = 8` one and the widest variant has none, so
+    /// `attn_backward_dkv_pipeline_for` is what decides between fused and two-pass.
+    attn_dkv_mid: ComputePipeline,
     /// The cached one-row attention kernel for the widest head width; `attn_narrow` holds the
     /// narrow one. `attn_decode_pipeline_for(head_dim)` picks.
     pub attn_decode_pipeline: ComputePipeline,
@@ -199,6 +204,20 @@ pub const ATTN_HD4_VARIANTS: [u32; 2] = [8, 16];
 /// The width the plain `attn_*_pipeline` fields hold: the widest, so every caller that does not
 /// know the model's head width keeps the kernel that works for any `head_dim` up to 64.
 const ATTN_HD4_WIDEST: u32 = ATTN_HD4_VARIANTS[ATTN_HD4_VARIANTS.len() - 1];
+
+/// The head widths, in vec4 units, the fused dK+dV kernel is compiled for, narrowest first. It is
+/// its own list and not [`ATTN_HD4_VARIANTS`] because the fused pass stops where the two separate
+/// passes stop being cheaper than the registers: `k`, `v`, `dk` and `dv` live at once, four
+/// `HD4`-deep vec4 rows, `16 * HD4` VGPRs — 128 at `head_dim = 32`, 192 at 48, 256 at 64 where no
+/// wave of this shape fits the gfx803 budget.
+///
+/// Compiled is not the same as dispatched: at `head_dim = 32` the four rows are 128 VGPRs, the
+/// exact point where `256 / V` drops from two waves per SIMD to one, and the fused pass measured
+/// 11.56 ms against 10.22 ms for the dK/dV pair (step 11, S=256, b=16, h=6) on the RX 580 — see
+/// `CAUSAL_ATTN_BACKWARD_DKV_WGSL`. `nn/forward.rs` therefore dispatches it only up to
+/// `KernelRegistry::ATTN_DKV_FUSED_MAX_HEAD_DIM`; above that this list says what *could* run, not
+/// what should.
+pub const ATTN_DKV_HD4_VARIANTS: [u32; 2] = [8, 12];
 
 /// The values per lane every cross-entropy register variant is compiled for, narrowest first.
 /// A row wider than `64 * vc` runs the streaming kernel instead: at `vc = 32` a lane holds the
@@ -279,6 +298,14 @@ impl KernelRegistry {
 }
 
 impl KernelRegistry {
+    /// The widest head width (in floats) at which `nn/forward.rs` dispatches the fused dK+dV pass:
+    /// at `head_dim = 16` its four live rows are 64 VGPRs, well clear of the two-wave cliff the
+    /// dK/dV pair already sits on, so its 20% fewer flops and half the `exp` calls are free. From
+    /// 32 up the fusion costs more occupancy than it saves arithmetic — measured 11.56 ms fused
+    /// against 10.22 ms for the pair, step 11, S=256, b=16, h=6 on the RX 580 — so the trainer
+    /// keeps dK and dV there even though `attn_backward_dkv_pipeline_for` answers `Some`.
+    pub const ATTN_DKV_FUSED_MAX_HEAD_DIM: usize = 16;
+
     /// The entry of [`ATTN_HD4_VARIANTS`] a model with `head_dim` runs: the narrowest variant that
     /// still holds one row. `ModelConfig` has already rejected `head_dim > 64` and
     /// `head_dim % 4 != 0`; a wider width than every variant falls back to the widest.
@@ -316,6 +343,22 @@ impl KernelRegistry {
         match Self::attn_variant(head_dim) {
             0 => &self.attn_narrow.backward_dv,
             _ => &self.attn_backward_dv_pipeline,
+        }
+    }
+
+    /// The fused dK+dV kernel for a model with `head_dim`, or `None` when the head width does not
+    /// fit its register budget (see [`ATTN_DKV_HD4_VARIANTS`]) and the caller has to dispatch
+    /// `attn_backward_dk_pipeline_for` and `attn_backward_dv_pipeline_for` instead. The fused
+    /// kernel declares the dK bindings exactly (uniform, dOut, QKV, Out, LSE, dQKV), so a caller
+    /// that has the dK bind group already has this one.
+    pub fn attn_backward_dkv_pipeline_for(&self, head_dim: usize) -> Option<&ComputePipeline> {
+        let hd4 = (head_dim / 4) as u32;
+        if hd4 <= ATTN_DKV_HD4_VARIANTS[0] {
+            self.attn_narrow.backward_dkv.as_ref()
+        } else if hd4 <= *ATTN_DKV_HD4_VARIANTS.last().expect("the list is never empty") {
+            Some(&self.attn_dkv_mid)
+        } else {
+            None
         }
     }
 
@@ -569,12 +612,16 @@ struct QkNormPipelines {
 }
 
 /// Causal flash attention: the forward pass and the three backward passes it needs, for one head
-/// width. `KernelRegistry` keeps two of these, one per entry of [`ATTN_HD4_VARIANTS`].
+/// width, plus the fused dK+dV pass when that width fits its register budget.
+/// `KernelRegistry` keeps two of these, one per entry of [`ATTN_HD4_VARIANTS`].
 struct AttnPipelines {
     forward: ComputePipeline,
     backward_dq: ComputePipeline,
     backward_dk: ComputePipeline,
     backward_dv: ComputePipeline,
+    /// `None` at the widest width: four `HD4 = 16` vec4 rows do not fit (see
+    /// [`ATTN_DKV_HD4_VARIANTS`]), and that model keeps the dK/dV pair.
+    backward_dkv: Option<ComputePipeline>,
     decode: ComputePipeline,
 }
 
@@ -815,11 +862,13 @@ impl KernelRegistry {
         })
     }
 
-    /// Compiles the four attention kernels at every width in [`ATTN_HD4_VARIANTS`] and returns
-    /// `(narrow, widest)`. The widest width goes first with a reflected bind group layout; the
-    /// other widths then reuse those exact layout objects as explicit pipeline layouts, so a bind
-    /// group baked for one width is valid for all of them.
-    fn attn_pipelines(engine: &VulkanEngine) -> (AttnPipelines, AttnPipelines) {
+    /// Compiles the four attention kernels at every width in [`ATTN_HD4_VARIANTS`], plus the
+    /// fused dK+dV pass at every width in [`ATTN_DKV_HD4_VARIANTS`], and returns
+    /// `(narrow, widest, fused mid)`. The widest width goes first with a reflected bind group
+    /// layout; every other width — including both fused widths — then reuses those exact layout
+    /// objects as explicit pipeline layouts, so a bind group baked for one width is valid for all
+    /// of them.
+    fn attn_pipelines(engine: &VulkanEngine) -> (AttnPipelines, AttnPipelines, ComputePipeline) {
         let device = &engine.device;
         let forward = attn_pipeline(device, "Attn Forward", CAUSAL_ATTN_FORWARD_WGSL, ATTN_HD4_WIDEST, None);
         let backward_dq = attn_pipeline(device, "Attn Backward dQ", CAUSAL_ATTN_BACKWARD_DQ_WGSL, ATTN_HD4_WIDEST, None);
@@ -827,23 +876,42 @@ impl KernelRegistry {
         let decode = attn_pipeline(device, "Attn Decode", CAUSAL_ATTN_DECODE_WGSL, ATTN_HD4_WIDEST, None);
         let layouts = AttnLayouts {
             forward: pipeline_layout_for(device, "Attn Forward Layout", &forward.get_bind_group_layout(0)),
-            // dQ and dK declare the same six bindings, so they share one layout as well.
+            // dQ and dK declare the same six bindings, so they share one layout as well. The
+            // fused dK+dV kernel declares that same set, which is what lets the trainer hand it
+            // the bind group it already bakes for dK.
             backward_qk: pipeline_layout_for(device, "Attn Backward QK Layout", &backward_dq.get_bind_group_layout(0)),
             backward_v: pipeline_layout_for(device, "Attn Backward V Layout", &backward_dv.get_bind_group_layout(0)),
             decode: pipeline_layout_for(device, "Attn Decode Layout", &decode.get_bind_group_layout(0)),
         };
         let backward_dk = attn_pipeline(device, "Attn Backward dK", CAUSAL_ATTN_BACKWARD_DK_WGSL, ATTN_HD4_WIDEST, Some(&layouts.backward_qk));
-        let widest = AttnPipelines { forward, backward_dq, backward_dk, backward_dv, decode };
+        // The fused pass has no widest variant: at HD4 = 16 its four live rows would spill, so the
+        // widest `AttnPipelines` carries `None` and the mid width gets its own pipeline.
+        let widest = AttnPipelines { forward, backward_dq, backward_dk, backward_dv, backward_dkv: None, decode };
 
+        let backward_dkv = attn_pipeline(
+            device,
+            "Attn Backward dK+dV",
+            CAUSAL_ATTN_BACKWARD_DKV_WGSL,
+            ATTN_DKV_HD4_VARIANTS[0],
+            Some(&layouts.backward_qk),
+        );
         let narrow = AttnPipelines {
             forward: attn_pipeline(device, "Attn Forward", CAUSAL_ATTN_FORWARD_WGSL, ATTN_HD4_VARIANTS[0], Some(&layouts.forward)),
             backward_dq: attn_pipeline(device, "Attn Backward dQ", CAUSAL_ATTN_BACKWARD_DQ_WGSL, ATTN_HD4_VARIANTS[0], Some(&layouts.backward_qk)),
             backward_dk: attn_pipeline(device, "Attn Backward dK", CAUSAL_ATTN_BACKWARD_DK_WGSL, ATTN_HD4_VARIANTS[0], Some(&layouts.backward_qk)),
             backward_dv: attn_pipeline(device, "Attn Backward dV", CAUSAL_ATTN_BACKWARD_DV_WGSL, ATTN_HD4_VARIANTS[0], Some(&layouts.backward_v)),
+            backward_dkv: Some(backward_dkv),
             decode: attn_pipeline(device, "Attn Decode", CAUSAL_ATTN_DECODE_WGSL, ATTN_HD4_VARIANTS[0], Some(&layouts.decode)),
         };
+        let dkv_mid = attn_pipeline(
+            device,
+            "Attn Backward dK+dV",
+            CAUSAL_ATTN_BACKWARD_DKV_WGSL,
+            *ATTN_DKV_HD4_VARIANTS.last().expect("the list is never empty"),
+            Some(&layouts.backward_qk),
+        );
 
-        (narrow, widest)
+        (narrow, widest, dkv_mid)
     }
 
     fn optim_pipelines(engine: &VulkanEngine) -> Result<OptimPipelines> {
@@ -896,7 +964,7 @@ impl KernelRegistry {
         let gemm = Self::gemm_pipelines(engine)?;
         let embed = Self::embed_pipelines(engine)?;
         let norm = Self::norm_pipelines(engine)?;
-        let (attn_narrow, attn) = Self::attn_pipelines(engine);
+        let (attn_narrow, attn, attn_dkv_mid) = Self::attn_pipelines(engine);
         let optim = Self::optim_pipelines(engine)?;
         let elementwise = Self::elementwise_pipelines(engine)?;
 
@@ -928,6 +996,7 @@ impl KernelRegistry {
             attn_backward_dv_pipeline: attn.backward_dv,
             attn_decode_pipeline: attn.decode,
             attn_narrow,
+            attn_dkv_mid,
             qk_norm_forward_pipeline: norm.qk_forward,
             qk_norm_backward_pipeline: norm.qk_backward,
             qk_norm_narrow: norm.qk_narrow,
@@ -1096,6 +1165,9 @@ mod tests {
             ("dQ", CAUSAL_ATTN_BACKWARD_DQ_WGSL),
             ("dK", CAUSAL_ATTN_BACKWARD_DK_WGSL),
             ("dV", CAUSAL_ATTN_BACKWARD_DV_WGSL),
+            // The fused pass sizes four register rows and two LDS tiles by HD4, so it has to be
+            // specialised exactly like the pair it replaces.
+            ("dK+dV", CAUSAL_ATTN_BACKWARD_DKV_WGSL),
         ] {
             let narrow = specialise_attn(template, ATTN_HD4_VARIANTS[0]);
             assert!(!narrow.contains(ATTN_HD4_MARKER), "{name}: marker left in the specialised source");

@@ -88,6 +88,12 @@ pub struct TrainingArgs {
     pub step_delay_ms: u64,
     pub cooldown_every: usize,
     pub cooldown_ms: u64,
+    /// Longest continuous submission the governor accepts, in ms (0 disables burst accounting)
+    pub burst_ms: u64,
+    /// Extra pause after every step that exceeded `burst_ms`
+    pub burst_gap_ms: u64,
+    /// Upper bound on one wait for the device; 0 means 20x the running step time, at least 5 s
+    pub step_timeout_ms: u64,
 }
 
 pub struct Trainer<'a> {
@@ -102,6 +108,9 @@ pub struct Trainer<'a> {
     tokenizer: Tokenizer,
     /// Duty-cycle pacing and step-time watchdog
     throttle: crate::runtime::Throttle,
+    /// Bounds one wait for the device. A queue that stops draining is a driver reset in
+    /// progress; stopping at the deadline keeps the desktop and the log instead of losing both.
+    watchdog: crate::supervisor::Watchdog,
     /// Last training loss written to telemetry. The loss scalar on the device is overwritten
     /// by held-out evaluation and by the critic probe, so the checkpoint sidecar reads this.
     last_loss: f32,
@@ -122,12 +131,16 @@ impl<'a> Trainer<'a> {
         tokenizer: Tokenizer,
         args: TrainingArgs,
     ) -> Self {
-        let throttle = crate::runtime::Throttle::new(
-            args.gpu_duty,
-            args.step_delay_ms,
-            args.cooldown_every,
-            args.cooldown_ms,
-        );
+        let throttle = crate::runtime::Throttle::new(crate::runtime::ThrottleSpec {
+            duty_percent: args.gpu_duty,
+            step_delay_ms: args.step_delay_ms,
+            cooldown_every: args.cooldown_every,
+            cooldown_ms: args.cooldown_ms,
+            burst_ms: args.burst_ms,
+            burst_gap_ms: args.burst_gap_ms,
+            // Only the burst advisory reads it: it names the split with the run's real batch size.
+            batch_size: args.batch_size,
+        });
         let critic = if let Some(ref path) = args.critic_file {
             println!("  🛡️  Activating Online Lexical & Semantic Critic from: {}", path.display());
             match LexicalCritic::from_file(path) {
@@ -141,6 +154,9 @@ impl<'a> Trainer<'a> {
             None
         };
 
+        // Read before `args` moves into the struct: the watchdog owns its deadline, not the flags.
+        let step_timeout_ms = args.step_timeout_ms;
+
         Self {
             engine,
             kernels,
@@ -151,6 +167,9 @@ impl<'a> Trainer<'a> {
             critic,
             tokenizer,
             throttle,
+            // Built from the configured bound; while it runs it learns the step time and, at 0,
+            // raises its own deadline to 20x that average.
+            watchdog: crate::supervisor::Watchdog::new(step_timeout_ms),
             last_loss: 0.0,
             // Installed once for the process, whoever asks: two registrations of the same
             // signal would hand the second one an error and leave the flag dead.

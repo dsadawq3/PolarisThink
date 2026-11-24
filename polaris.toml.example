@@ -62,6 +62,10 @@ step_delay_ms = 0         # fixed extra sleep per step
 cooldown_every = 0        # full pause every N steps, for long runs next to other work
 cooldown_ms = 0
 max_vram_mb = 0           # abort before training if the model exceeds this, 0 disables
+burst_ms = 250            # longest continuous submission before the pause is lengthened, 0 disables
+burst_gap_ms = 0          # extra pause after a step that exceeded burst_ms
+step_timeout_ms = 0       # give up on one device wait after this long; 0 = 20x the step time, min 5 s
+allow_shared_gpu = false  # let a second training process use the card (it can reset the driver)
 accum = 1                 # micro-batches per optimizer step
 gemm = "auto"             # auto | v1 | v3, auto follows the measured selector
 

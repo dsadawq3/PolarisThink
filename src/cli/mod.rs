@@ -306,6 +306,28 @@ pub struct TrainArgs {
     #[arg(long)]
     pub max_vram_mb: Option<u64>,
 
+    /// Longest single continuous GPU submission the governor allows before it lengthens the
+    /// pause, in milliseconds; 0 disables the burst limit (`[runtime] burst_ms`, default 250)
+    #[arg(long, value_name = "MS")]
+    pub burst_ms: Option<u64>,
+
+    /// Extra pause added after every step that exceeded `--burst-ms`, in milliseconds
+    /// (`[runtime] burst_gap_ms`, default 0)
+    #[arg(long, value_name = "MS")]
+    pub burst_gap_ms: Option<u64>,
+
+    /// Abort the run when one wait for the device takes longer than this, instead of letting the
+    /// driver time out; 0 picks 20x the running step time, at least 5 s
+    /// (`[runtime] step_timeout_ms`, default 0)
+    #[arg(long, value_name = "MS")]
+    pub step_timeout_ms: Option<u64>,
+
+    /// Allow a second training process on the same card. Off by default: two Vulkan queues on
+    /// one RX 580 is what produces a driver timeout, and the second process now refuses instead
+    /// (`[runtime] allow_shared_gpu`, default false)
+    #[arg(long)]
+    pub allow_shared_gpu: bool,
+
     /// Force a GEMM kernel: v1 (portable), v3 (float4; needs K % 16 == 0 and N % 4 == 0)
     /// or auto for the measured per-shape pick (`[runtime] gemm`, default auto)
     #[arg(long, value_enum, ignore_case = true)]

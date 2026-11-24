@@ -520,6 +520,33 @@ Not measured: `dB` sizes outside the reference model. The rule's cut (one workgr
 unit, `m / 16 >= 64`) is the measured part; a different `batch x seq` moves shapes across it and
 this build makes no claim about the new side.
 
+**Fused dK+dV loses at this head width, and the reason is a register cliff.** `dK` and `dV` walk
+the same `(query, key)` pairs and both recompute `S = q·k` and `P = exp(S − LSE)`, so a fused pass
+computes them once: 4.85 GFLOP instead of 6.06, half the `exp`, bit-identical `dqkv` (asserted, not
+merely compared — the fusion shares values and never reassociates a chain). Measured on the
+reference model, step 11:
+
+| pass | ms | live `HD4` rows | VGPRs | waves/SIMD | GFLOPS |
+|---|---:|---:|---:|---:|---:|
+| dQ | 6.94 | 3 | ~96 | 2 | 524 |
+| dK | 6.85 | 3 | 96 | 2 | 531 |
+| dV | 3.37 | 2 | 64 | 4 | 720 |
+| dK+dV fused | **11.56** | 4 | 128 | **1** | 420 |
+
+Four rows of `head_dim` floats are intrinsic to a fused dK+dV: `k`, `v`, `dk`, `dv`. At
+`head_dim = 32` that is 128 VGPRs, which is exactly the occupancy cliff — `256/128` leaves no room
+for a temporary, so the kernel runs **one** wave per SIMD where dK runs two. It computes 20% fewer
+flops and needs 531 GFLOPS to break even; it gets 420. dV's 720 GFLOPS on four waves is the same
+mechanism in the other direction.
+
+So `CAUSAL_ATTN_BACKWARD_DKV_WGSL` ships compiled and tested but dispatch-gated to
+`head_dim <= 16` (`ATTN_DKV_FUSED_MAX_HEAD_DIM`), where four rows are 64 VGPRs and clear the cliff;
+a test fails if that constant is raised past 32 without a fresh measurement. Flipping it at the
+reference width costs **+1.34 ms per step**. A fusion that avoids the fourth row — dK writing
+`p`/`ds` to scratch for a slim dV — would need ~25 MB per layer per step of traffic against a
+~2.4 ms saving, and it would materialise the `[S, S]` matrix the attention module is built to avoid,
+so it was rejected rather than built.
+
 ## 9. Weight tying (measured; off by default)
 
 `--tie-embeddings` (`[model] tie_embeddings`) makes `lm_head` the transpose of `embed`: one

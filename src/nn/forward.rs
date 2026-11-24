@@ -23,8 +23,10 @@ use wgpu::CommandEncoder;
 /// # Backward (`forward_backward_accum`), the forward in reverse
 ///
 /// LM head `dB`/`dA`, final norm, then per layer in reverse: `down` `dB`/`dA`, `swiglu`,
-/// `gate_up` `dB`/`dA`, `rmsnorm2`, residual, `out` `dB`/`dA`, attention `dQ`/`dK`/`dV`,
-/// `qk_norm` and `rope` in place on `d_qkv`, `qkv` `dB`/`dA`, `rmsnorm1`, residual, depth-mix
+/// `gate_up` `dB`/`dA`, `rmsnorm2`, residual, `out` `dB`/`dA`, attention `dQ` then `dK`+`dV`
+/// (one fused pass at a head width narrow enough to keep its four register rows off the occupancy
+/// cliff; the pair above that — see the comment at the dispatch), `qk_norm` and `rope` in place on
+/// `d_qkv`, `qkv` `dB`/`dA`, `rmsnorm1`, residual, depth-mix
 /// scatter (`dX_j += alpha * dX` and `d_alpha += <dX, X_j>`). Finally the embedding scatter.
 ///
 /// Each backward node consumes the activations its forward counterpart produced (`qkv`,
@@ -191,11 +193,29 @@ impl PolarisTransformer {
             // d_attn_context = d_attn_proj x w_o^T
             kernels.dispatch_gemm_backward_a(encoder, "Attn Out Backward dA", &bg.out_bwd_a, b_s, d, d);
 
-            // Flash attention backward: dQ per query row, dK and dV per key row
+            // Flash attention backward: dQ per query row, then dK and dV per key row. dK and dV
+            // walk the same (query, key) pairs and recomputed S and P each, so the fused pass does
+            // it once and writes both slices. dQ keeps its own pass: a thread there owns a query
+            // row, not a key row, so its tile loop walks the other side.
+            //
+            // The fused pass is dispatched only where its four live register rows (k, v, dk, dv)
+            // leave the occupancy the dK/dV pair already had: below
+            // `ATTN_DKV_FUSED_MAX_HEAD_DIM` they are at most 64 VGPRs and the fusion is a straight
+            // win in instructions. At `head_dim = 32` the four rows are 128 VGPRs — one wave per
+            // SIMD instead of dK's two — and the fusion measured 11.56 ms against the pair's
+            // 10.22 (step 11, S=256, b=16, h=6; see `CAUSAL_ATTN_BACKWARD_DKV_WGSL`), so the pair
+            // stays. `attn_backward_dkv_pipeline_for` answers availability; this is profitability.
             let attn_grid = (seq.div_ceil(64), (self.batch_size * self.config.num_heads) as u32, 1);
             kernels.dispatch_prebaked(encoder, "Attention Backward dQ", kernels.attn_backward_dq_pipeline_for(head_d), &bg.attn_bwd_q, attn_grid);
-            kernels.dispatch_prebaked(encoder, "Attention Backward dK", kernels.attn_backward_dk_pipeline_for(head_d), &bg.attn_bwd_k, attn_grid);
-            kernels.dispatch_prebaked(encoder, "Attention Backward dV", kernels.attn_backward_dv_pipeline_for(head_d), &bg.attn_bwd_v, attn_grid);
+            match kernels.attn_backward_dkv_pipeline_for(head_d) {
+                Some(dkv) if head_d <= KernelRegistry::ATTN_DKV_FUSED_MAX_HEAD_DIM => {
+                    kernels.dispatch_prebaked(encoder, "Attention Backward dK+dV", dkv, &bg.attn_bwd_k, attn_grid)
+                }
+                _ => {
+                    kernels.dispatch_prebaked(encoder, "Attention Backward dK", kernels.attn_backward_dk_pipeline_for(head_d), &bg.attn_bwd_k, attn_grid);
+                    kernels.dispatch_prebaked(encoder, "Attention Backward dV", kernels.attn_backward_dv_pipeline_for(head_d), &bg.attn_bwd_v, attn_grid);
+                }
+            }
 
             // QK-Norm backward in-place on d_qkv (undo the norm before undoing RoPE)
             if self.config.qk_norm {

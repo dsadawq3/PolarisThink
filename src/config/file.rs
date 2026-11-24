@@ -174,6 +174,14 @@ pub struct RuntimeSection {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_vram_mb: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub burst_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub burst_gap_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_timeout_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_shared_gpu: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub accum: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gemm: Option<GemmChoice>,
@@ -278,6 +286,10 @@ pub fn to_toml_string(resolved: &ResolvedTrain) -> Result<String> {
             cooldown_every: Some(resolved.runtime.cooldown_every),
             cooldown_ms: Some(resolved.runtime.cooldown_ms),
             max_vram_mb: Some(resolved.runtime.max_vram_mb),
+            burst_ms: Some(resolved.runtime.burst_ms),
+            burst_gap_ms: Some(resolved.runtime.burst_gap_ms),
+            step_timeout_ms: Some(resolved.runtime.step_timeout_ms),
+            allow_shared_gpu: Some(resolved.runtime.allow_shared_gpu),
             accum: Some(resolved.runtime.accum),
             // Written as `auto` rather than omitted: the reader should see that the kernel
             // selector is on the measured table and was not silently left out.

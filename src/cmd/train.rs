@@ -393,6 +393,9 @@ pub async fn run_training(
         step_delay_ms: runtime.step_delay_ms,
         cooldown_every: runtime.cooldown_every,
         cooldown_ms: runtime.cooldown_ms,
+        burst_ms: runtime.burst_ms,
+        burst_gap_ms: runtime.burst_gap_ms,
+        step_timeout_ms: runtime.step_timeout_ms,
     };
 
     let mut trainer = Trainer::new(

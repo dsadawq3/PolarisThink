@@ -19,10 +19,38 @@
 //! - [`RetryController`] is the policy behind a rollback: how many times the loop may reload the
 //!   last good checkpoint, and how much the learning rate shrinks on each attempt. It owns no
 //!   buffers and no weights either; the loop performs the restore.
+//! - [`Watchdog`] is the wall-clock bound on one wait for the device. It watches how long a step
+//!   normally takes and turns that into the deadline for the next wait, so a run that used to take
+//!   300 ms per step is not aborted by a 5 s hiccup while a run at 3 s per step still gets a
+//!   deadline above anything it does routinely. Pure time arithmetic, like [`Guard`].
 //!
 //! The split is deliberate. The device work lives in `preflight` alone, the per-step decision in
 //! `Guard::observe`, and everything that touches VRAM or a file stays in the trainer, which is the
 //! only place that knows how to save and resume a checkpoint.
+//!
+//! ## What the watchdog can and cannot do
+//!
+//! It cannot cancel a hung submission. wgpu 22 has no per-submission cancel, and a shader stuck in
+//! an infinite loop is stuck in the driver's queue: no host-side call takes it back. The wait for
+//! that submission is the only part under our control, and `Maintain::Wait` — the call the rest of
+//! the crate makes — has no deadline at all, so the process holds its VRAM and its lock and waits
+//! for the reset.
+//!
+//! What [`Watchdog`] can do is put a number on that wait. [`Watchdog::timeout`] answers how long a
+//! wait may last before the run is beyond anything it legitimately does, and
+//! `VulkanEngine::wait_with_timeout` waits that long and no longer. The loop's reaction (it owns
+//! the device and the checkpoint, so the wiring lives there) is to stop submitting, report the step
+//! it was on when the wait expired, and exit non-zero. That is the difference between a run that
+//! ends with a line in the log and a run that ends with Windows resetting `amdwddmg` (event 4101)
+//! and taking every other GPU process on the desktop with it.
+//!
+//! Two honest limits. First, the deadline cannot prevent the *first* reset: the driver's own TDR
+//! delay is about 2 s, and a single kernel that runs longer than that is reset before any host
+//! timer fires. The watchdog bounds what happens *after* the driver stops answering without
+//! resetting (a wedged queue, a lost fence), which is the case where an unbounded wait never
+//! returns at all. Second, it is advisory: nothing stops the queue, it only stops *us*. The
+//! automatic value is 20x the running step time with a 5 s floor, so a healthy step never trips it;
+//! a run that legitimately needs longer waits passes an explicit `--step-timeout-ms`.
 //!
 //! One naming note: the per-step verdict is [`Verdict`] and the preflight verdict is
 //! [`PreflightVerdict`]. Two enums with two states each cannot share one name in one module, and
@@ -33,6 +61,7 @@ use crate::nn::PolarisTransformer;
 use crate::vulkan::VulkanEngine;
 use anyhow::{bail, Result};
 use std::collections::HashMap;
+use std::time::Duration;
 use wgpu::CommandEncoderDescriptor;
 
 /// How far a fresh init's loss may sit from `ln(vocab)`. The head starts at zero, so the first
@@ -623,5 +652,132 @@ impl RetryController {
     /// rolling back is visible as a pattern rather than as isolated warnings.
     pub fn attempts(&self) -> usize {
         self.attempts
+    }
+}
+
+/// 20x the running step time: a wait that outlasts twenty steps is not a slow step, it is a queue
+/// that stopped answering. Wide enough that one slow batch plus one page fault still fits inside it.
+pub const WATCHDOG_AUTO_FACTOR: f64 = 20.0;
+
+/// The floor of the automatic deadline. A 7 ms step would otherwise give a 140 ms deadline, which
+/// a single buffer eviction can exceed on this card with nothing wrong with the run.
+pub const WATCHDOG_MIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Weight of the newest sample in the step-time EMA. 0.3 is roughly three steps of memory: one
+/// freak batch moves the deadline by a little, a step that has genuinely become slower is followed
+/// within a few steps, and the deadline never lags a real regression by more than that.
+const STEP_EMA_NEW_WEIGHT: f64 = 0.3;
+
+/// Wall-clock verdict on one wait for the device, derived from how long a step normally takes.
+///
+/// `step_timeout_ms` is what the operator asked for (`[runtime] step_timeout_ms`); `0` means auto,
+/// which is [`WATCHDOG_AUTO_FACTOR`] times the step-time EMA and never less than
+/// [`WATCHDOG_MIN_TIMEOUT`]. Before the first observation there is no baseline, so the auto value
+/// is the floor.
+///
+/// It holds no device and no timing state beyond the EMA, so it can be tested without a card and
+/// read from anywhere in the loop. The deadline it returns is only as good as the observations fed
+/// to it: [`Watchdog::observe`] expects the wall clock of one completed step, the same number the
+/// throttle uses for pacing.
+pub struct Watchdog {
+    configured_ms: u64,
+    ema_seconds: Option<f64>,
+}
+
+impl Watchdog {
+    /// `configured_ms` is taken verbatim: a non-zero value is the deadline and wins over the
+    /// average, so `--step-timeout-ms 1000` means 1 s even when steps take 2 s.
+    pub fn new(configured_ms: u64) -> Self {
+        Self { configured_ms, ema_seconds: None }
+    }
+
+    /// Feed the wall clock of one completed step. A non-finite or non-positive sample is ignored
+    /// rather than folded in: `NaN` would poison the average for the rest of the run, and a zero
+    /// would drag the deadline down to the floor for no reason.
+    pub fn observe(&mut self, step_seconds: f64) {
+        if !step_seconds.is_finite() || step_seconds <= 0.0 {
+            return;
+        }
+        self.ema_seconds = Some(match self.ema_seconds {
+            Some(previous) => {
+                previous * (1.0 - STEP_EMA_NEW_WEIGHT) + step_seconds * STEP_EMA_NEW_WEIGHT
+            }
+            None => step_seconds,
+        });
+    }
+
+    /// The running step time in seconds, `None` before the first observation.
+    pub fn ema_seconds(&self) -> Option<f64> {
+        self.ema_seconds
+    }
+
+    /// The longest a single wait for the device may last: the configured value, or 20x the step
+    /// average with a 5 s floor.
+    pub fn timeout(&self) -> Duration {
+        if self.configured_ms > 0 {
+            return Duration::from_millis(self.configured_ms);
+        }
+        match self.ema_seconds {
+            Some(ema) => {
+                let auto = (WATCHDOG_AUTO_FACTOR * ema).max(WATCHDOG_MIN_TIMEOUT.as_secs_f64());
+                Duration::from_secs_f64(auto)
+            }
+            None => WATCHDOG_MIN_TIMEOUT,
+        }
+    }
+
+    /// Whether a wait that has already lasted `elapsed` has used up its budget. At exactly the
+    /// deadline it has: that is the same instant `VulkanEngine::wait_with_timeout` returns `false`,
+    /// so the loop's two halves cannot disagree about which side of the line a wait is on.
+    pub fn expired(&self, elapsed: Duration) -> bool {
+        elapsed >= self.timeout()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watchdog_auto_timeout_from_a_fast_step_is_the_floor() {
+        let mut watchdog = Watchdog::new(0);
+        watchdog.observe(0.1);
+        // 20 x 100 ms = 2 s, which is below the floor, so the floor wins.
+        assert_eq!(watchdog.timeout(), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn watchdog_auto_timeout_from_a_two_second_step_is_forty_seconds() {
+        let mut watchdog = Watchdog::new(0);
+        watchdog.observe(2.0);
+        assert_eq!(watchdog.timeout(), Duration::from_secs(40));
+    }
+
+    #[test]
+    fn watchdog_configured_timeout_wins_over_the_step_average() {
+        let mut watchdog = Watchdog::new(1000);
+        watchdog.observe(0.1);
+        watchdog.observe(2.0);
+        assert!(watchdog.ema_seconds().is_some());
+        assert_eq!(watchdog.timeout(), Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn watchdog_expires_just_above_the_deadline_and_not_just_below_it() {
+        let watchdog = Watchdog::new(1000);
+        assert!(!watchdog.expired(Duration::from_millis(999)));
+        assert!(watchdog.expired(Duration::from_millis(1001)));
+        // The boundary itself belongs to the expiry, matching `wait_with_timeout`'s `>= timeout`.
+        assert!(watchdog.expired(Duration::from_millis(1000)));
+    }
+
+    #[test]
+    fn watchdog_ignores_a_non_finite_step_and_starts_from_the_floor() {
+        let mut watchdog = Watchdog::new(0);
+        assert_eq!(watchdog.timeout(), WATCHDOG_MIN_TIMEOUT);
+        watchdog.observe(f64::NAN);
+        watchdog.observe(-1.0);
+        assert_eq!(watchdog.ema_seconds(), None);
+        assert_eq!(watchdog.timeout(), WATCHDOG_MIN_TIMEOUT);
     }
 }

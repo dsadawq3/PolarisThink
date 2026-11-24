@@ -45,12 +45,24 @@ impl<'a> Trainer<'a> {
 
         // Pacing is a wall-clock budget, not a step budget: at duty d a step that costs `t` of
         // GPU time occupies `t / d` of wall clock, so every ETA printed below grows by 1/d.
+        // The requested duty is what the operator asked for and never moves; the effective duty
+        // is what the governor sleeps to, and it drops on its own if the card downclocks.
         if self.throttle.is_limiting() {
+            let requested = self.throttle.duty_percent();
+            let effective = self.throttle.effective_duty_percent();
             let mut line = format!(
-                "  🌡️  Pacing: duty {:.0}% (a step of GPU work becomes {:.2}x its own time in wall clock)",
-                self.throttle.duty_percent(),
-                100.0 / self.throttle.duty_percent()
+                "  🌡️  Pacing: duty {requested:.0}% requested, {effective:.0}% effective (a step of GPU work becomes {:.2}x its own time in wall clock)",
+                100.0 / effective
             );
+            if self.throttle.burst_ms() > 0 {
+                line.push_str(&format!(", burst limit {} ms", self.throttle.burst_ms()));
+                if self.throttle.burst_gap_ms() > 0 {
+                    line.push_str(&format!(
+                        " (+{} ms after an over-limit step)",
+                        self.throttle.burst_gap_ms()
+                    ));
+                }
+            }
             if self.args.step_delay_ms > 0 {
                 line.push_str(&format!(", +{} ms fixed delay", self.args.step_delay_ms));
             }
@@ -235,7 +247,40 @@ impl<'a> Trainer<'a> {
             let sink = step % SINK_EVERY_STEPS == 0 || step == self.args.max_steps;
             if sink {
                 let t_wait = Instant::now();
-                self.engine.device.poll(wgpu::Maintain::Wait);
+                let timeout = self.watchdog.timeout();
+                if !self.engine.wait_with_timeout(timeout) {
+                    // The queue has not drained inside the deadline. On this driver that is a
+                    // reset in progress or a wedged submission; carrying on means waiting for
+                    // Windows to reset the card and take the desktop with it. A checkpoint is not
+                    // written here on purpose: reading the weights back is a device operation,
+                    // and the device is the thing that stopped answering.
+                    self.telemetry.break_progress_line();
+                    println!(
+                        "{}",
+                        format!(
+                            "  🛑 Step {step}: the device did not finish within {:.1} s (auto bound: \
+                             {}). Last logged loss {:.5}; VRAM {:.0} MB. No checkpoint can be written \
+                             from a device that is not answering.",
+                            timeout.as_secs_f64(),
+                            match self.watchdog.ema_seconds() {
+                                Some(ema) => format!("20 x {:.3} s step average", ema),
+                                None => "the 5 s floor, no step average yet".to_string(),
+                            },
+                            self.last_loss,
+                            self.engine.allocated_vram_mb(),
+                        )
+                        .red()
+                        .bold()
+                    );
+                    anyhow::bail!(
+                        "the RX 580 stopped answering while closing step {step}: the wait exceeded \
+                         {:.1} s, which on this driver is the signature of a driver reset. Lower \
+                         --batch-size or --seq-len, or check the card's cooling, and resume from the \
+                         newest checkpoint in {}",
+                        timeout.as_secs_f64(),
+                        self.args.checkpoint_dir.display()
+                    );
+                }
                 budget.record(Phase::DeviceWait, t_wait);
             }
 
@@ -243,6 +288,10 @@ impl<'a> Trainer<'a> {
             // the host, which would otherwise be charged to the step and poison both the pacing
             // average and the watchdog.
             let elapsed = step_start.elapsed();
+            // One sample per closed window: the watchdog turns it into the deadline for the next
+            // wait, so a run whose steps legitimately take seconds is not killed by a bound sized
+            // for a run whose steps take milliseconds.
+            self.watchdog.observe(elapsed.as_secs_f64());
 
             // Steps between two waits only measure how fast the host enqueues; only the step that
             // closes a wait sees finished GPU work, and it covers every step submitted since the
@@ -268,6 +317,13 @@ impl<'a> Trainer<'a> {
                         )
                         .yellow()
                     );
+                }
+                // Governor notices: the one-shot burst advisory and every duty adjustment. They
+                // are rare by construction (one per 10 or 50 observations), so they never cost a
+                // line per step.
+                for notice in self.throttle.drain_notices() {
+                    self.telemetry.break_progress_line();
+                    println!("{}", notice.yellow());
                 }
             }
 
@@ -537,11 +593,15 @@ impl<'a> Trainer<'a> {
         // no longer says how much text the weights have seen, the token count does.
         println!("  🧮 Tokens seen: {}", self.tokens_seen);
         println!(
-            "  🌡️  Pacing summary: {:.1} min asleep of {:.1} min wall, {:.1}% of wall not deliberately slept ({:.0}% duty requested), slow steps {}/{}",
+            "  🌡️  Pacing summary: {:.1} min asleep of {:.1} min wall, {:.1}% of wall not deliberately slept (duty {:.0}% effective, {:.0}% requested), burst limit {} ms exceeded on {}/{} observed steps, slow steps {}/{}",
             paused.as_secs_f64() / 60.0,
             wall.as_secs_f64() / 60.0,
             achieved,
+            self.throttle.effective_duty_percent(),
             self.throttle.duty_percent(),
+            self.throttle.burst_ms(),
+            self.throttle.over_burst_steps(),
+            self.throttle.observations(),
             self.throttle.slow_steps(),
             self.args.max_steps
         );

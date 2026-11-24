@@ -1,39 +1,31 @@
 {
-  "wave": 1,
-  "goal": "Close the four defects found in the code read of 2026-11-24: the train probe samples only the head of the training region, the digit penalty hits BPE ids, the split-K dB reduce reads and writes the wrong bindings, and the trainer module still carries the swarm wiring hack.",
-  "mergeOrder": ["split-k", "probe", "critic", "hygiene"],
-  "contract": "Build with `cargo check --all-targets`. The release test suite is the merge gate; the parent runs it at the end. Never edit a file outside your write scope. Never weaken a test to make a change pass: if a pre-existing test fails because of your change, report it instead.",
+  "wave": 2,
+  "goal": "Make the card survive long runs: a governor that shapes load instead of pinning the GPU, a watchdog plus a single-instance GPU lock so a hung or duplicated process cannot turn into a driver timeout, and a fused dK+dV attention backward pass.",
+  "mergeOrder": ["governor", "watchdog", "attn-fuse"],
+  "contract": "The GPU is serial: at most one agent runs device work, and only `attn-fuse` needs it. Build with `cargo check --all-targets` (no device). Never edit a file outside your write scope; the parent has already added the CLI/config knobs (`burst_ms`, `burst_gap_ms`, `step_timeout_ms`, `allow_shared_gpu`) and owns `src/cli/mod.rs`, `src/config/*`. Do not weaken a test to make a change pass.",
   "agents": [
     {
-      "id": "split-k",
+      "id": "governor",
+      "role": "runtime",
+      "task": "Turn the fixed duty-cycle sleep into a load governor: burst accounting, adaptive duty driven by step-time drift, and an honest advisory when one step is longer than the burst limit.",
+      "write": ["src/runtime.rs", "src/trainer/mod.rs", "src/trainer/train_loop.rs", "src/cmd/train.rs"],
+      "read": ["src/config/runtime.rs", "src/cli/mod.rs", "PERF.md"],
+      "dependsOn": []
+    },
+    {
+      "id": "watchdog",
+      "role": "supervisor",
+      "task": "Add a bounded device wait and a single-instance GPU lock: a hung submit must abort with a saved checkpoint instead of waiting for the driver to reset, and a second process on the same card must refuse to start.",
+      "write": ["src/supervisor.rs", "src/vulkan/engine.rs", "src/gpu_lock.rs", "src/main.rs"],
+      "read": ["src/trainer/train_loop.rs", "src/cli/mod.rs"],
+      "dependsOn": []
+    },
+    {
+      "id": "attn-fuse",
       "role": "kernels",
-      "task": "Fix GEMM_BACKWARD_B_REDUCE_WGSL binding swap, prove split-K dB against the CPU reference, then try enabling it by default.",
-      "write": ["src/kernels/gemm.rs", "src/kernels/registry.rs"],
-      "read": ["src/nn/builder.rs", "src/nn/tests.rs", "PERF.md", "src/kernels/common.rs"],
-      "dependsOn": []
-    },
-    {
-      "id": "probe",
-      "role": "data",
-      "task": "Make the training probe sample batches evenly across the whole training region instead of the first N windows.",
-      "write": ["src/cmd/task.rs", "src/data/mod.rs"],
-      "read": ["src/cmd/train.rs", "src/trainer/mod.rs"],
-      "dependsOn": []
-    },
-    {
-      "id": "critic",
-      "role": "trainer",
-      "task": "Apply the digit-argmax penalty only when the tokenizer is the byte tokenizer, and say why in the comment.",
-      "write": ["src/trainer/probe.rs"],
-      "read": ["src/data/mod.rs", "src/trainer/mod.rs"],
-      "dependsOn": []
-    },
-    {
-      "id": "hygiene",
-      "role": "modules",
-      "task": "Wire trainer/accuracy.rs as a normal module, remove the stale swarm comment and the #[path] hack, clear the unused-mut warning, and try dropping the crate-wide allow(dead_code).",
-      "write": ["src/trainer/mod.rs", "src/trainer/eval.rs", "src/trainer/accuracy.rs", "src/nn/tests.rs", "src/main.rs"],
-      "read": ["src/trainer/train_loop.rs", "src/trainer/probe.rs"],
+      "task": "Fuse the dK and dV backward attention passes into one kernel that computes S/exp once per (query, key) pair, keeping the two-pass path for head widths that do not fit the register budget.",
+      "write": ["src/kernels/attention.rs", "src/kernels/registry.rs", "src/nn/builder.rs", "src/nn/forward.rs"],
+      "read": ["src/nn/model.rs", "src/nn/tests.rs", "PERF.md"],
       "dependsOn": []
     }
   ]
