@@ -23,7 +23,7 @@ use clap::Parser;
 use cli::{Commands, PolarisCli};
 use cmd::{
     prepare_training, run_benchmark, run_corpus, run_dataset, run_explain, run_generation,
-    run_inspect, run_tokenize, run_trace, run_training,
+    run_inspect, run_tokenize, run_trace, run_training, run_analyse,
 };
 use kernels::KernelRegistry;
 use telemetry::TelemetryLogger;
@@ -106,6 +106,13 @@ async fn async_main() -> Result<()> {
         Commands::Trace(trace_args) => {
             let (engine, kernels) = gpu().await?;
             run_trace(&engine, &kernels, trace_args).await?;
+        }
+
+        // Scores a real checkpoint on the task's frozen splits: one forward per batch, so the
+        // device and the whole kernel set have to be up before the report can exist.
+        Commands::Analyse(analyse_args) => {
+            let (engine, kernels) = gpu().await?;
+            run_analyse(&engine, &kernels, analyse_args).await?;
         }
     }
 

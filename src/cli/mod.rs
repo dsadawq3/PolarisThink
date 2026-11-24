@@ -59,6 +59,11 @@ pub enum Commands {
     /// Trace one forward pass of a checkpoint: attention map, logit lens and a tracked word,
     /// read back from the buffers the kernels wrote
     Trace(TraceArgs),
+
+    /// Score a checkpoint on a task's three splits and print the sequence-level report: token,
+    /// sequence-exact and answer accuracy, NLL, top-5, the copy baseline, the rank of the true
+    /// token, accuracy by position, run lengths and a few decoded examples
+    Analyse(AnalyseArgs),
 }
 
 /// Which GEMM tile the run forces, or the measured per-shape pick.
@@ -649,4 +654,32 @@ pub struct TraceArgs {
     /// Feed only this many prompt tokens (default: the whole prompt, up to the model's seq_len)
     #[arg(long, value_name = "N")]
     pub tokens: Option<usize>,
+}
+
+/// `analyse`: a sequence-level report of one checkpoint on a task's frozen splits.
+///
+/// It reads the task document rather than taking the corpus apart by hand, because the three
+/// splits, the sequence length, the tokenizer and the answer span have to be the ones the model
+/// was trained and measured against — a report on a different split is a report about nothing.
+#[derive(Parser, Debug)]
+pub struct AnalyseArgs {
+    /// Task document (`task.json`) written by `task`
+    #[arg(long, value_name = "TASK_JSON")]
+    pub task: PathBuf,
+
+    /// Checkpoint to score; its .json sidecar supplies the architecture and graph switches
+    #[arg(long, value_name = "PATH")]
+    pub checkpoint: PathBuf,
+
+    /// Batches scored per split
+    #[arg(long, default_value_t = 8)]
+    pub batches: usize,
+
+    /// Sequences per batch; the model is built for this batch size
+    #[arg(long, default_value_t = 16)]
+    pub batch_size: usize,
+
+    /// Decoded examples printed per split, taken from its first batch
+    #[arg(long, default_value_t = 3)]
+    pub samples: usize,
 }
