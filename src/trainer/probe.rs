@@ -35,7 +35,9 @@ const DIGIT_PENALTY: f32 = 3.0;
 fn digit_penalty_range(tokenizer: &Tokenizer) -> Option<RangeInclusive<usize>> {
     match tokenizer {
         Tokenizer::Byte(_) => Some(b'0' as usize..=b'9' as usize),
-        Tokenizer::Bpe(_) => None,
+        // A word vocabulary has no contiguous digit run either; the penalty is a probe-time
+        // smoke signal, not a benchmark.
+        Tokenizer::Bpe(_) | Tokenizer::Word(_) => None,
     }
 }
 

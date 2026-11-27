@@ -61,10 +61,8 @@ fn render_token(tokenizer: &Tokenizer, id: u32) -> String {
 
 pub fn run_dataset(args: &DatasetArgs) -> Result<()> {
     let tokenizer = match args.bpe_assets.as_deref() {
-        Some(path) => Tokenizer::Bpe(
-            BpeTokenizer::from_assets_file(path)
-                .with_context(|| format!("loading BPE assets {}", path.display()))?,
-        ),
+        Some(path) => Tokenizer::from_assets_file(path)
+            .with_context(|| format!("loading tokenizer assets {}", path.display()))?,
         None => Tokenizer::Byte(ByteTokenizer::new()),
     };
     let vocab = tokenizer.vocab_size();

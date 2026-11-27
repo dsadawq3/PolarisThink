@@ -205,7 +205,7 @@ pub async fn run_generation(
 
     if let Some(ref bp) = bpe_path {
         println!("  🔤 Initializing BPE Tokenizer for Generation from: {}", bp.display());
-        let tokenizer = Tokenizer::Bpe(BpeTokenizer::from_assets_file(bp)?);
+        let tokenizer = Tokenizer::from_assets_file(bp)?;
         let vocab_size = tokenizer.vocab_size();
 
         let mut config = ModelConfig::new(

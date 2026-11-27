@@ -141,9 +141,9 @@ pub async fn run_training(
                 } else {
                     format!("auto-discovered {} for a text corpus", bp.display())
                 };
-                let bpe = BpeTokenizer::from_assets_file(bp)
-                    .with_context(|| format!("loading BPE assets {}", bp.display()))?;
-                (Tokenizer::Bpe(bpe), note)
+                let tokenizer = Tokenizer::from_assets_file(bp)
+                    .with_context(|| format!("loading tokenizer assets {}", bp.display()))?;
+                (tokenizer, note)
             }
             None => {
                 let note = if binary_corpus.is_some() {
@@ -160,6 +160,7 @@ pub async fn run_training(
         "  🔤 Tokenizer: {} | vocabulary {} ({})",
         match &tokenizer {
             Tokenizer::Bpe(_) => "BPE",
+            Tokenizer::Word(_) => "word",
             Tokenizer::Byte(_) => "byte",
         },
         vocab_size,
@@ -203,6 +204,9 @@ pub async fn run_training(
             }
             Tokenizer::Byte(byte) => {
                 DataLoader::from_file(path, byte, data.batch_size, model_spec.seq_len)
+            }
+            Tokenizer::Word(_) => {
+                DataLoader::from_file_tokens(path, &tokenizer, data.batch_size, model_spec.seq_len)
             }
         }
         .with_context(|| format!("encoding corpus {}", path.display()))?;

@@ -20,6 +20,9 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+pub mod word;
+pub use word::WordTokenizer;
+
 #[derive(Clone)]
 pub struct BpeTokenizer {
     pub vocab_size: usize,
@@ -165,6 +168,8 @@ impl BpeTokenizer {
 pub enum Tokenizer {
     Byte(ByteTokenizer),
     Bpe(BpeTokenizer),
+    /// Whole-word vocabulary with a `<cap>` shift; chosen by the asset file's `kind` field.
+    Word(WordTokenizer),
 }
 
 impl Tokenizer {
@@ -172,6 +177,7 @@ impl Tokenizer {
         match self {
             Self::Byte(t) => t.vocab_size,
             Self::Bpe(t) => t.vocab_size,
+            Self::Word(t) => t.vocab_size,
         }
     }
 
@@ -179,6 +185,7 @@ impl Tokenizer {
         match self {
             Self::Byte(t) => t.bos_token,
             Self::Bpe(t) => t.bos_token,
+            Self::Word(t) => t.bos_token,
         }
     }
 
@@ -186,6 +193,7 @@ impl Tokenizer {
         match self {
             Self::Byte(t) => t.eos_token,
             Self::Bpe(t) => t.eos_token,
+            Self::Word(t) => t.eos_token,
         }
     }
 
@@ -193,6 +201,7 @@ impl Tokenizer {
         match self {
             Self::Byte(t) => t.encode(text),
             Self::Bpe(t) => t.encode(text),
+            Self::Word(t) => t.encode(text),
         }
     }
 
@@ -200,6 +209,7 @@ impl Tokenizer {
         match self {
             Self::Byte(t) => t.encode_prompt(text),
             Self::Bpe(t) => t.encode_prompt(text),
+            Self::Word(t) => t.encode_prompt(text),
         }
     }
 
@@ -207,6 +217,7 @@ impl Tokenizer {
         match self {
             Self::Byte(t) => t.decode(tokens),
             Self::Bpe(t) => t.decode(tokens),
+            Self::Word(t) => t.decode(tokens),
         }
     }
 
@@ -220,6 +231,7 @@ impl Tokenizer {
                     out.extend_from_slice(bytes);
                 }
             }
+            Self::Word(t) => t.extend_token_bytes(id, out),
         }
     }
 }
@@ -435,6 +447,26 @@ impl DataLoader {
         file.read_to_string(&mut content)?;
         Ok(Self {
             corpus: Corpus::Memory(bpe.encode(&content)),
+            batch_size,
+            seq_len,
+            order: Order::Windows,
+        })
+    }
+
+    /// Text corpus under whichever tokenizer the run chose. The whole text is still encoded into
+    /// memory, so this is for small corpora and experiments; a pre-tokenized `.bin` is the path
+    /// that streams.
+    pub fn from_file_tokens<P: AsRef<Path>>(
+        path: P,
+        tokenizer: &Tokenizer,
+        batch_size: usize,
+        seq_len: usize,
+    ) -> io::Result<Self> {
+        let mut file = File::open(path)?;
+        let mut content = String::new();
+        file.read_to_string(&mut content)?;
+        Ok(Self {
+            corpus: Corpus::Memory(tokenizer.encode(&content)),
             batch_size,
             seq_len,
             order: Order::Windows,

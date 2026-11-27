@@ -81,7 +81,7 @@ pub async fn run_trace(
 
     let (tokenizer, tokenizer_name) = match &bpe_path {
         Some(path) => (
-            Tokenizer::Bpe(BpeTokenizer::from_assets_file(path)?),
+            Tokenizer::from_assets_file(path)?,
             format!("BPE {}", path.display()),
         ),
         None => (Tokenizer::Byte(ByteTokenizer::new()), "byte".to_string()),

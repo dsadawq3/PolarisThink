@@ -22,9 +22,8 @@ pub fn run_tokenize(args: &TokenizeArgs) -> Result<()> {
     let tokenizer = match (args.byte, args.bpe_assets.as_deref()) {
         (true, _) => Tokenizer::Byte(ByteTokenizer::new()),
         (false, Some(path)) => {
-            let bpe = BpeTokenizer::from_assets_file(path)
-                .with_context(|| format!("loading BPE assets {}", path.display()))?;
-            Tokenizer::Bpe(bpe)
+            Tokenizer::from_assets_file(path)
+                .with_context(|| format!("loading tokenizer assets {}", path.display()))?
         }
         (false, None) => bail!(
             "--bpe-assets is required unless --byte is given: the corpus must be encoded with \

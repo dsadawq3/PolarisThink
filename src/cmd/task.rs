@@ -645,18 +645,18 @@ impl TokenizerSpec {
                 } else {
                     assets.clone()
                 };
-                let bpe = BpeTokenizer::from_assets_file(&path)
-                    .with_context(|| format!("loading the BPE assets {}", path.display()))?;
-                if bpe.vocab_size != *vocab_size {
+                let bpe = Tokenizer::from_assets_file(&path)
+                    .with_context(|| format!("loading the tokenizer assets {}", path.display()))?;
+                if bpe.vocab_size() != *vocab_size {
                     bail!(
                         "{} holds a {}-token vocabulary, but the task was built with {}: the \
                          assets it names are not the ones the corpus was tokenized with",
                         path.display(),
-                        bpe.vocab_size,
+                        bpe.vocab_size(),
                         vocab_size
                     );
                 }
-                Ok(Tokenizer::Bpe(bpe))
+                Ok(bpe)
             }
         }
     }
