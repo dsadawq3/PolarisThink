@@ -30,8 +30,9 @@ tie_embeddings = true
 # per pass after the first, against a whole block (d^2 * ~6 weights) for a dense layer.
 # The recipe and its measured numbers (T = 4 sweet spot, T = 8 spikes; injection is what makes the
 # later passes better than the first, not worse; the boundary norm is not optional) are in
-# src/nn/loop_depth.rs. The GPU graph still applies each block once, so a count above 1 is
-# refused at startup rather than trained as a dense model under a looped name.
+# src/nn/loop_depth.rs. The dispatch graph, the backward, the decoder and the checkpoint sidecar
+# all apply the block `loop_count` times, so a looped run trains and generates the same model; the
+# gates and the per-pass loss are logged in every metrics row (`loop_metrics`).
 loop_count = 1            # applications of the shared block; 1 = off
 loop_gates = false        # per-pass residual gates, sigmoid(theta), start 0.5, pass 1 ungated
 loop_input_inject = false # z_t = w*e + (1-w)*h_{t-1}, w = sigmoid(a), a starts at w = 0.99

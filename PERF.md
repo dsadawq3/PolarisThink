@@ -607,3 +607,68 @@ built. `cargo test --release --bin PolarisThink` covers both graphs with the sam
 check (`gradients_match_finite_differences`, `tied_gradients_match_finite_differences`); the tied
 one skips the head (it is derived, not independent) and checks the embedding, which is the tensor
 that now carries both roles.
+
+## 10. Looped (weight-shared) depth: ported, and what it measured here
+
+The recipe (`src/nn/loop_depth.rs`) is `T` applications of one block with three mechanisms: per-pass
+residual gates `alpha = sigmoid(theta)` starting at 0.5 (pass 1 ungated), input re-injection
+`z_t = w*e + (1-w)*h_{t-1}` with `w = sigmoid(a)` starting at 0.99, and a parameter-free RMSNorm at
+the loop boundary. The graph, the backward, the decoder and the checkpoint sidecar now apply it;
+`T = 1` dispatches exactly the command stream it always did (the fingerprint test in
+`src/nn/tests.rs` compares bit patterns, not tolerances).
+
+**Correctness.** `cargo test` 71 green. The port is held to the CPU reference by
+`nn/loop_tests.rs::the_gpu_loop_is_the_cpu_reference` — same weights, `T = 4`, all mechanisms on,
+loss within 2e-5 and every gradient (shared block, both token tables, norm gains, the loop's own
+scalars) within 5e-4 relative to the reference's largest entry — and to its own numerics by four
+finite-difference sweeps, one per ablation. The decoder is held to the training forward by
+`looped_decode_matches_the_full_context_forward`: `T = 4`, gates off their start, 24 positions, and
+the last row's 64 logits identical bit for bit.
+
+**The A/B** (`experiments/loop_ab.sh`, configs from `experiments/loop_ab_configs.py`, report from
+`experiments/loop_ab_report.py`). Book corpus at vocabulary 256 (`data_book256_train.bin`,
+2.0M tokens; 236k held out), hidden 8, inter 8, 2 heads, window 64, batch 16: 2000 optimizer steps
+= 2,048,000 tokens per arm, seed 1, `lr` 2e-3 with 50 warmup steps and a linear cooldown to 1e-4.
+`D1` and `L4` report a bit-identical step-1 loss and gradient norm, so the arms are paired.
+
+| arm | blocks | T | applications | params | held-out nats/token | train | vs D1 | vs D4 | wall s |
+|---|---|---|---|---|---|---|---|---|---|
+| D1 | 1 | 1 | 1 | 4568 | 3.71203 | 3.52647 | — | +0.05930 | 5.5 |
+| D2 | 2 | 1 | 2 | 5032 | 3.66477 | 3.44079 | −0.03760 | +0.02170 | 8.7 |
+| D4 | 4 | 1 | 4 | 5960 | 3.65036 | 3.44808 | −0.05930 | — | 15.3 |
+| L2 | 1 | 2 | 2 | 4571 | 3.71542 | 3.52456 | +0.00233 | +0.06163 | 9.2 |
+| L3 | 1 | 3 | 3 | 4573 | 3.71582 | 3.52395 | +0.00292 | +0.06221 | 12.9 |
+| L4 | 1 | 4 | 4 | 4575 | 3.71578 | 3.52395 | +0.00286 | +0.06216 | 16.5 |
+| L4 no_inject | 1 | 4 | 4 | 4574 | 3.72076 | 3.53806 | +0.01065 | +0.06994 | 16.2 |
+| L4 no_gates | 1 | 4 | 4 | 4569 | 3.71187 | 3.52664 | −0.00036 | +0.05893 | 16.1 |
+| L4 no_boundary | 1 | 4 | 4 | 4575 | 3.71607 | 3.52405 | +0.00299 | +0.06228 | 16.0 |
+
+`vs D1` / `vs D4` are the mean of the paired per-eval differences over the last five evaluations
+(steps 1200–2000); held-out is the step-2000 value over 16 frozen batches x 1024 tokens.
+
+**Verdict at 5k parameters, 2M tokens.** The loop recovers **−6%** of the depth four real blocks
+buy: `D4` is 0.0617 nats better than `D1`, `L4` is 0.0038 nats *worse*. Against its parameter twin
+`L4` loses 0.0029 nats (held-out) and costs 3x the wall clock; against its application twin it
+loses 0.062. `T = 2, 3, 4` are indistinguishable from each other (spread 0.0004 nats), so the
+second, third and fourth pass add nothing measurable even though each one improves the state it is
+looking at.
+
+**The mechanism itself works, and the log shows it.** Inside one run the passes do make the state
+better: `L4`'s per-pass losses at step 2000 are 3.6138 → 3.5733 → 3.5397 → 3.5239, which is the
+recipe's own measured claim (later passes finishing below the first *with* injection). What does
+not follow is a better model: with `w` still at 0.992 after 2000 steps, every pass re-reads 99% of
+its own input, so `T` passes are `T` near-parallel applications of one block rather than a
+composition, and the shared weights end up a compromise whose first pass (3.6138) is worse than
+`D1`'s only pass (3.5265). The ablation ordering matches the recipe: removing the injection costs
+0.005 nats (the largest single term), removing the boundary norm 0.0003, and removing the gates is
+the one change that does not hurt (0.0004 better) — the gates are holding at 0.39–0.72 and halving
+each pass's contribution, which at this width is a loss, not a saving.
+
+**Gates did not collapse.** Smallest gate anywhere in any looped run: L2 0.475, L3 0.449, L4 0.447,
+no_inject 0.464, no_boundary 0.386, all above the 0.3 tripwire, all logged in every metrics row.
+
+Caveat, stated plainly: this is the recipe's own configuration at a size the recipe does not claim.
+The published measurements are 1.4B-parameter models over hundreds of billions of tokens, where a
+loop recovers about a third of real depth; a 4.5k-parameter model with an 8-wide residual stream
+and 2M tokens is two to three orders of magnitude away from that, and the negative result here is
+about *this* scale, not about looped depth.

@@ -21,6 +21,8 @@
 //! | `TransposeUniforms` | `TRANSPOSE_WGSL` / `TRANSPOSE_ADD_WGSL` |
 //! | `AdamWUniforms` | `ADAMW_WGSL` |
 //! | `QkNormUniforms` | `QK_NORM_FORWARD_WGSL` / `QK_NORM_BACKWARD_WGSL` |
+//! | `LoopUniforms` | every `LOOP_*_WGSL` that walks the residual stream (`loopops.rs`) |
+//! | `LoopCountUniforms` | `LOOP_GATE_FINALIZE_WGSL` |
 //!
 //! Most uniforms are uploaded once: bind groups are baked when the model is built, so anything
 //! that varies per node (the depth-mixing index, the sign of a rotation) is part of the uniform
@@ -180,6 +182,28 @@ pub struct QkNormUniforms {
     pub num_heads: u32,
     pub head_dim: u32,
     pub eps: f32,
+}
+
+/// The looped-depth kernels (`LOOP_*_WGSL`). `idx` addresses the model's one loop-scalar
+/// buffer, `mode` picks which multiplier of that scalar the kernel applies (see
+/// `kernels/loopops.rs`), and `count_vec4` walks the residual stream as `vec4`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct LoopUniforms {
+    pub count_vec4: u32,
+    pub idx: u32,
+    pub mode: u32,
+    pub _pad: u32,
+}
+
+/// `LOOP_GATE_FINALIZE_WGSL`: how many scalars of the loop buffer to convert.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct LoopCountUniforms {
+    pub count: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
 }
 
 pub(crate) fn make_uniform_buf<T: bytemuck::Pod>(

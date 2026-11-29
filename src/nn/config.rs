@@ -97,10 +97,10 @@ pub struct ModelConfig {
 
 /// Whether this build's GPU dispatch graph applies the shared block `loop_count` times.
 ///
-/// The recipe, the reference and the tests are in `nn/loop_depth.rs`; the WGSL graph still runs
-/// each block once, so `loop_count > 1` is refused by `validate` instead of being silently ignored
-/// by the trainer. Flipping this constant is the single switch a graph that loops has to change.
-pub const LOOP_WIRED_IN_GPU_GRAPH: bool = false;
+/// The recipe, the reference and the tests are in `nn/loop_depth.rs`; `nn/builder.rs` bakes one
+/// set of per-pass bind groups per block, `nn/forward.rs` dispatches them, `nn/decode.rs` runs the
+/// same `T` passes one token at a time, and the checkpoint carries the recipe in its sidecar.
+pub const LOOP_WIRED_IN_GPU_GRAPH: bool = true;
 
 impl ModelConfig {
     pub fn new(
@@ -246,10 +246,55 @@ impl ModelConfig {
         self.loop_spec().logical_depth(self.num_layers)
     }
 
-    /// The weights the loop adds: one injection logit and two gate logits per gated pass.
-    /// The boundary norm is parameter-free, so it costs nothing here or in a checkpoint.
+    /// The weights the loop adds: one injection logit and two gate logits per gated pass **per
+    /// block**. `LoopSpec::extra_parameters` is the one-block count the recipe's accounting is
+    /// written in; a model with `L` blocks owns `L` independent gate pairs, because each block
+    /// applies itself `T` times and the gate that suppresses a pass belongs to that block. The
+    /// injection scalar is shared: it describes the residual stream, not the block.
     pub fn loop_extra_parameters(&self) -> usize {
-        self.loop_spec().extra_parameters()
+        let spec = self.loop_spec();
+        if !spec.enabled() {
+            return 0;
+        }
+        usize::from(spec.input_inject) + self.num_layers * 2 * spec.gated_passes()
+    }
+
+    /// Scalars the loop owns, before the `vec4` padding every parameter buffer carries.
+    pub fn loop_scalar_count(&self) -> usize {
+        self.loop_extra_parameters()
+    }
+
+    /// The loop-scalar buffer's element count: rounded up to whole `vec4` because AdamW and the
+    /// gradient-norm reduction walk every parameter that way (`Parameter::adamw_bind_group`).
+    pub fn loop_scalar_elements(&self) -> usize {
+        self.loop_scalar_count().div_ceil(4) * 4
+    }
+
+    /// Index of the injection logit in the loop-scalar buffer, `None` when the loop does not
+    /// re-inject the input.
+    pub fn loop_inject_index(&self) -> Option<usize> {
+        let spec = self.loop_spec();
+        (spec.enabled() && spec.input_inject).then_some(0)
+    }
+
+    /// Index of `theta_attn` for the 1-based `pass` of block `layer`. Pass 1 is ungated and every
+    /// pass when `loop_gates` is off, so both answer `None`.
+    pub fn loop_attn_index(&self, layer: usize, pass: usize) -> Option<usize> {
+        self.loop_gate_index(layer, pass, 0)
+    }
+
+    /// Index of `theta_ff` for the 1-based `pass` of block `layer`.
+    pub fn loop_ff_index(&self, layer: usize, pass: usize) -> Option<usize> {
+        self.loop_gate_index(layer, pass, 1)
+    }
+
+    fn loop_gate_index(&self, layer: usize, pass: usize, which: usize) -> Option<usize> {
+        let spec = self.loop_spec();
+        if !spec.enabled() || !spec.gates || pass < 2 || pass > spec.passes() || layer >= self.num_layers {
+            return None;
+        }
+        let base = usize::from(spec.input_inject);
+        Some(base + 2 * (layer * spec.gated_passes() + (pass - 2)) + which)
     }
 
     /// Parameters the model trains, which is one table fewer when the token table is tied: the
@@ -319,25 +364,44 @@ mod tests {
         assert_eq!(dense_four.logical_depth(), 4);
     }
 
-    /// A looped config is refused while the graph cannot apply the block more than once: a run
-    /// that says "T=4" and trains one pass is worse than an error, because the A/B would compare
-    /// two dense models and call it a result.
+    /// The loop's recipe validates now that the graph applies the block, and the scalar layout
+    /// the kernels index is the one the parameter accounting charges for: one injection logit,
+    /// then `(theta_attn, theta_ff)` per gated pass per block, with the buffer padded to whole
+    /// `vec4`s because the optimizer walks every parameter that way.
     #[test]
-    fn a_loop_the_graph_cannot_run_is_refused_not_ignored() {
-        let mut config = ModelConfig::new(256, 8, 8, 1, 2, 32);
-        assert!(config.validate().is_ok(), "the default has to keep validating");
+    fn the_loop_layout_is_the_one_the_kernels_index_and_the_accounting_charges() {
+        let mut config = ModelConfig::new(256, 8, 8, 2, 2, 32);
+        assert!(config.validate().is_ok(), "the dense default keeps validating");
 
         config.loop_count = 4;
         config.loop_gates = true;
         config.loop_input_inject = true;
         config.loop_boundary_norm = true;
-        let err = config.validate().unwrap_err().to_string();
-        assert!(err.contains("loop_count = 4"), "{err}");
-        assert!(err.contains("src/nn/loop_depth.rs"), "{err}");
+        assert!(config.validate().is_ok(), "a loop the graph runs must be accepted");
 
-        // Flags without passes are a config error of their own kind.
+        // One injection logit plus two gates per gated pass, for each of the two blocks.
+        assert_eq!(config.loop_scalar_count(), 1 + 2 * 2 * 3);
+        assert_eq!(config.loop_extra_parameters(), 1 + 2 * 2 * 3);
+        assert_eq!(config.loop_scalar_elements() % 4, 0);
+        assert_eq!(config.loop_inject_index(), Some(0));
+        assert_eq!(config.loop_attn_index(0, 1), None, "pass 1 is ungated");
+        assert_eq!(config.loop_attn_index(0, 2), Some(1));
+        assert_eq!(config.loop_ff_index(0, 2), Some(2));
+        assert_eq!(config.loop_attn_index(0, 4), Some(5));
+        assert_eq!(config.loop_ff_index(0, 4), Some(6));
+        assert_eq!(config.loop_attn_index(1, 2), Some(7), "block 1 has its own gate pair");
+        assert_eq!(config.loop_ff_index(1, 4), Some(12));
+        assert_eq!(config.loop_attn_index(1, 5), None, "there is no pass 5 at T = 4");
+
+        // Flags without passes are still a config error of their own kind: they would name
+        // mechanisms the graph never reaches.
         let mut flags_only = ModelConfig::new(256, 8, 8, 1, 2, 32);
         flags_only.loop_gates = true;
         assert!(flags_only.validate().is_err());
+
+        // The recipe's measured ceiling is still enforced.
+        let mut too_deep = ModelConfig::new(256, 8, 8, 1, 2, 32);
+        too_deep.loop_count = 9;
+        assert!(too_deep.validate().is_err());
     }
 }

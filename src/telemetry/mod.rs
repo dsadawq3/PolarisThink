@@ -12,8 +12,40 @@ use std::time::{Duration, Instant};
 /// Append a key and bump this; never rename or drop one. The readers
 /// (`experiments/report.py`, and `ab_report.py` which forwards to it) look rows up by key, so a
 /// renamed key turns into a silently missing metric rather than an error. Version 2 appended
-/// `loss_delta`, `grad_norm` and `tokens_seen`.
-pub const SCHEMA_VERSION: u32 = 3;
+/// `loss_delta`, `grad_norm` and `tokens_seen`; version 4 appended `loop`.
+pub const SCHEMA_VERSION: u32 = 4;
+
+/// The looped model's per-step evidence, written as the `loop` object of a metrics row.
+///
+/// The recipe is explicit that the LM loss does not reveal gate collapse while it happens: a
+/// run whose gates have all slid to `sigmoid(-4) = 0.02` trains one pass and reports the loss of
+/// one pass, and no loss column can tell that from a healthy deeper model. These three numbers
+/// per pass can, which is why they are logged on every logged step rather than on request.
+#[derive(Debug, Serialize, Clone)]
+pub struct LoopMetrics {
+    /// Block applications per token (`T`).
+    pub passes: usize,
+    /// `[pass] -> (w, alpha_attn, alpha_ff)` of the last block: what the last block's pass
+    /// actually multiplied its residuals by, and the injection weight it used.
+    pub gates: Vec<LoopGateRow>,
+    /// `[layer][pass]` of the same, for a model with more than one block.
+    pub layer_gates: Vec<Vec<LoopGateRow>>,
+    /// `[pass] -> nats`: the loss read at each pass's own output of the last block, mean over the
+    /// micro-batches of the step. This is the number the recipe's claim is about (the later
+    /// passes finishing below the first with the injection on, above it without).
+    pub pass_loss: Vec<f32>,
+    /// The smallest gate or injection weight anywhere in the model at this step. A run that
+    /// keeps this above ~0.3 is using its passes; one that does not has learned to skip them.
+    pub min_gate: f32,
+}
+
+/// One pass's `(w, alpha_attn, alpha_ff)`, named so the JSON row reads without a legend.
+#[derive(Debug, Serialize, Clone, Copy)]
+pub struct LoopGateRow {
+    pub w: f32,
+    pub alpha_attn: f32,
+    pub alpha_ff: f32,
+}
 
 /// One row of the metrics JSONL file, exactly one per logged optimizer step.
 ///
@@ -79,6 +111,10 @@ pub struct StepMetrics {
     /// pacing, not by the GPU, and the difference is what tells a throttled run from a slow one.
     pub paused_ms: f64,
     pub busy_ms: f64,
+    /// Looped depth only: the gates and the per-pass losses. Absent for a dense run, so a dense
+    /// row stays byte-identical to the row it always was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loop_metrics: Option<LoopMetrics>,
 }
 
 /// The three numbers that separate a model that learned the task from one that learned the
@@ -112,6 +148,9 @@ pub struct TelemetryLogger {
     /// Answer accuracies of the most recent evaluation, carried into every row until the next
     /// one. `None` on a run that does not evaluate accuracy at all.
     accuracies: Option<Accuracies>,
+    /// The loop's row for this step: set right before the row is written and cleared after, so
+    /// it can never be carried into a step whose gates were not measured.
+    loop_metrics: Option<LoopMetrics>,
     /// Console mode the operator asked for; `effective_progress` downgrades it for a pipe
     progress: ProgressStyle,
     /// Whether stdout is a terminal. A redirected stdout must never receive carriage returns:
@@ -152,6 +191,7 @@ impl TelemetryLogger {
             seq_len,
             micro_batches: 1,
             accuracies: None,
+            loop_metrics: None,
             progress: ProgressStyle::Milestones,
             stdout_is_terminal: std::io::stdout().is_terminal(),
             line_open: false,
@@ -243,6 +283,12 @@ impl TelemetryLogger {
         self.accuracies = Some(accuracies);
     }
 
+    /// The looped depth row of the step about to be logged. Taken by `log_step`, so a step that
+    /// does not measure the gates cannot report the previous step's.
+    pub fn set_loop_metrics(&mut self, metrics: LoopMetrics) {
+        self.loop_metrics = Some(metrics);
+    }
+
     pub fn log_step(
         &mut self,
         step: usize,
@@ -322,6 +368,7 @@ impl TelemetryLogger {
             acc_answer: self.accuracies.map(|a| a.answer),
             acc_anti: self.accuracies.map(|a| a.anti),
             acc_gap: self.accuracies.map(|a| a.gap()),
+            loop_metrics: self.loop_metrics.take(),
         };
 
         // Live Console Print with ANSI-safe width padding

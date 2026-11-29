@@ -183,6 +183,15 @@ impl<'a> Trainer<'a> {
 
             let profiling = self.args.profile_step == Some(step) && self.kernels.enable_profiler(self.engine);
 
+            // Whether this step writes a row is known before the micro-batches run, and the loop's
+            // per-pass loss probe is a full head forward per pass: it runs only on the steps
+            // whose numbers are about to be reported, never on the other seven of a window.
+            let will_log = step % log_every == 0
+                || step == first_step
+                || step == self.args.max_steps
+                || self.interrupt.load(Ordering::Relaxed);
+            self.model.pass_loss_probe = will_log && self.model.config.loop_spec().enabled();
+
             for micro in 0..accum {
                 // Fresh batch into the model's pre-bound VRAM buffers. This write does not land in
                 // the encoder: wgpu turns it into a copy that it submits ahead of the command
@@ -348,10 +357,7 @@ impl<'a> Trainer<'a> {
             }
 
             // Asynchronous Telemetry: ONLY stall GPU pipeline when logging is requested!
-            let should_log = step % log_every == 0
-                || step == first_step
-                || step == self.args.max_steps
-                || interrupted;
+            let should_log = will_log;
 
             // The guard reads the same four-byte scalars the logger does, so it only looks when
             // the device is being waited on anyway (every SINK_EVERY_STEPS steps and on logged
@@ -436,6 +442,13 @@ impl<'a> Trainer<'a> {
             }
 
             if should_log {
+                // The loop's own row: the gates of every pass and the loss read at every pass's
+                // output. A few dozen floats, read on logged steps only.
+                if self.model.config.loop_spec().enabled() {
+                    if let Some(row) = self.read_loop_metrics(accum).await? {
+                        self.telemetry.set_loop_metrics(row);
+                    }
+                }
                 // The logger only runs on guard_due steps, where both values were just read.
                 let loss = measured_loss.unwrap_or(0.0);
                 let vram_mb = self.engine.allocated_vram_mb();

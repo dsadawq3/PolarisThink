@@ -1,6 +1,6 @@
 use super::checkpoint_format::{
     manifest_path, moments_path, newest_checkpoint, read_moments, step_from_path,
-    CheckpointManifest, FORMAT_VERSION,
+    CheckpointManifest, ModelShape, FORMAT_VERSION,
 };
 use super::Trainer;
 use anyhow::{Context, Result};
@@ -60,6 +60,26 @@ impl<'a> Trainer<'a> {
                         );
                     }
                     let drift = manifest.model_config.differs_from(&self.model.config);
+                    // Loop drift is fatal, not a warning: the number of block applications and
+                    // which of the three mechanisms are on decide the function the weights are
+                    // part of. Continuing a `T = 4` checkpoint as dense (or the reverse) trains
+                    // and generates a different model from the same numbers, and the loss curve
+                    // would look plausible while it happened.
+                    let fatal: Vec<&str> = drift
+                        .iter()
+                        .copied()
+                        .filter(|f| ModelShape::is_fatal_drift(f))
+                        .collect();
+                    if !fatal.is_empty() {
+                        anyhow::bail!(
+                            "--resume {} was written by a run with a different looped-depth \
+configuration: this run disagrees on {}. The recipe is part of the model, not a training \
+setting: pass the flags the checkpoint was trained with (loop_count, loop_gates, \
+loop_input_inject, loop_boundary_norm), or start a new run.",
+                            weights.display(),
+                            fatal.join(", ")
+                        );
+                    }
                     if !drift.is_empty() {
                         println!(
                             "{}",

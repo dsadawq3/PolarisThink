@@ -459,11 +459,18 @@ fn shape_from_manifest(meta: &serde_json::Value) -> Option<ShapeInfo> {
             .filter(|n| *n > 0)
             .map(|n| n as usize)
     };
+    let flag = |key: &str| config.get(key).and_then(|v| v.as_bool()).unwrap_or(false);
     let layout = WeightLayout {
         vocab_size: positive("vocab_size")?,
         hidden_dim: positive("hidden_dim")?,
         intermediate_dim: positive("intermediate_dim")?,
         num_layers: positive("num_layers")?,
+        // A sidecar written before looped depth existed has no such keys and describes a dense
+        // model, which is exactly what a missing key has to mean.
+        loop_count: positive("loop_count").unwrap_or(1),
+        loop_gates: flag("loop_gates"),
+        loop_input_inject: flag("loop_input_inject"),
+        loop_boundary_norm: flag("loop_boundary_norm"),
     };
     let num_heads = positive("num_heads");
     let head_dim = positive("head_dim").or_else(|| {
@@ -543,10 +550,16 @@ fn shape_from_config(path: &Path, f32_count: u64) -> Result<ShapeInfo> {
         .map(|heads| hidden_dim / heads);
     Ok(ShapeInfo {
         layout: WeightLayout {
+            // The shape came from flags alone, which is the dense default: without a sidecar
+            // there is nothing that could say this file holds loop scalars.
             vocab_size,
             hidden_dim,
             intermediate_dim,
             num_layers,
+            loop_count: 1,
+            loop_gates: false,
+            loop_input_inject: false,
+            loop_boundary_norm: false,
         },
         num_heads,
         head_dim,

@@ -22,6 +22,12 @@ impl PolarisTransformer {
             out.push((&layer.w_gate_up, 1.0, true));
             out.push((&layer.w_down, 1.0, true));
         }
+        // The loop's scalars: `alpha = sigmoid(theta)` and `w = sigmoid(a)`. No weight decay —
+        // the recipe is explicit that decaying a gate's logit drags it toward `sigmoid(0) = 0.5`
+        // and that is the collapse the gates exist to make visible, not to cause.
+        if let Some(gates) = &self.loop_gates {
+            out.push((gates, 0.0, false));
+        }
         out.push((&self.final_norm, 0.0, false));
         // A tied head is `transpose(embed)`, refreshed after every update: giving it its own AdamW
         // state would train a copy that is thrown away before the next forward, and clip its

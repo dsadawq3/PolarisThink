@@ -9,6 +9,7 @@ mod common;
 mod embed;
 mod gemm;
 mod loss;
+mod loopops;
 mod mix;
 mod norm;
 mod optim;

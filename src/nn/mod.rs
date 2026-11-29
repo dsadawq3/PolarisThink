@@ -2,6 +2,8 @@
 //! backward pass, the optimizers and checkpoint IO.
 
 #[cfg(test)]
+mod loop_tests;
+#[cfg(test)]
 mod tests;
 mod builder;
 mod checkpoint;
@@ -20,7 +22,7 @@ mod uniforms;
 pub use config::ModelConfig;
 pub use decode::Decoder;
 pub use kv::KvCache;
-pub use loop_depth::LoopSpec;
+pub use loop_depth::{sigmoid as loop_sigmoid, LoopGates, LoopSpec};
 pub use model::{OptimConfig, PolarisTransformer};
 pub use param::Parameter;
 pub(crate) use uniforms::{make_bind_group, make_uniform_buf};

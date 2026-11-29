@@ -20,7 +20,7 @@
 //!
 //! Everything is computed on the host from the logits buffer, in `f32`, in one pass per row.
 
-use super::generate::read_sidecar;
+use super::generate::{apply_loop, read_sidecar};
 use super::task::load_corpus;
 use crate::cli::AnalyseArgs;
 use crate::data::Tokenizer;
@@ -496,6 +496,7 @@ pub async fn run_analyse(
     config.tie_embeddings = arch.tie_embeddings;
     config.train_depth_mix = arch.depth_mix;
     config.attention_mscale = arch.attention_mscale;
+    apply_loop(&mut config, &arch);
 
     let mut model = PolarisTransformer::new(engine, kernels, config.clone(), args.batch_size)?;
     model.load_checkpoint(engine, kernels, &args.checkpoint)?;

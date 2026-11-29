@@ -365,6 +365,7 @@ pub async fn run_training(
         batch_size: data.batch_size,
         lr_max: optim.lr,
         lr_min: optim.lr_min,
+        loop_lr_scale: optim.loop_lr_scale,
         warmup_steps: optim.warmup_steps,
         weight_decay: optim.weight_decay,
         max_grad_norm: optim.grad_clip,

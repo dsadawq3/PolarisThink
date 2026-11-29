@@ -1,4 +1,4 @@
-use super::model::PolarisTransformer;
+use super::model::{LayerActivations, PassBindGroups, PolarisTransformer};
 use crate::kernels::{KernelRegistry, RMSNORM_BWD_ROWS, SQNORM_GROUPS};
 use wgpu::CommandEncoder;
 
@@ -7,31 +7,39 @@ use wgpu::CommandEncoder;
 ///
 /// # Forward (`forward_pass`, shared by training, `loss_only` and `forward_only`)
 ///
-/// `embed` then, per layer: `mix[l] += sum_j alpha[l][j] * X_j`, `rmsnorm1`, fused `qkv`,
-/// `rope`, `qk_norm`, causal `attention`, `out` projection, residual, `rmsnorm2`, fused
-/// `gate_up`, `swiglu`, `down` projection, residual. Then `final_norm`, `lm_head`, `logits`.
+/// `embed` then, per layer: `mix[l] += sum_j alpha[l][j] * X_j`, then the block. A block is
+/// applied `loop_count` times with the same weights; between two applications the loop's
+/// boundary runs (`pass_boundary_forward`): a parameter-free RMSNorm on the previous state, then
+/// `z = w*e + (1-w)*h`, then the next application with `x += alpha * f(x)` in both residual
+/// adds. At `loop_count = 1` not one loop node is dispatched and the stream is the dense chain.
+/// Then `final_norm`, `lm_head`, `logits`.
 ///
 /// A block's residual add writes into the projection output itself (`attn_proj`, `mlp_down`),
 /// so `X_l` is `mlp_down` of layer `l` and the residual stream the next block sees is the
-/// depth mix, not a dedicated buffer.
+/// depth mix, not a dedicated buffer. A gated pass keeps the raw projection in its own buffer
+/// instead, because the gate's gradient is the dot product with it.
 ///
 /// # Loss
 ///
 /// `dispatch_cross_entropy` reads `logits` and `targets`, adds into `loss_scalar` and writes
-/// `d_logits`. Training and held-out evaluation share it.
+/// `d_logits`. Training and held-out evaluation share it. The per-pass probe at the end of the
+/// backward reuses it once per pass of the last block with its own scalar, which is how a run
+/// reports that pass 3 is doing worse than pass 1 while the LM loss looks fine.
 ///
 /// # Backward (`forward_backward_accum`), the forward in reverse
 ///
-/// LM head `dB`/`dA`, final norm, then per layer in reverse: `down` `dB`/`dA`, `swiglu`,
-/// `gate_up` `dB`/`dA`, `rmsnorm2`, residual, `out` `dB`/`dA`, attention `dQ` then `dK`+`dV`
-/// (one fused pass at a head width narrow enough to keep its four register rows off the occupancy
-/// cliff; the pair above that — see the comment at the dispatch), `qk_norm` and `rope` in place on
-/// `d_qkv`, `qkv` `dB`/`dA`, `rmsnorm1`, residual, depth-mix
-/// scatter (`dX_j += alpha * dX` and `d_alpha += <dX, X_j>`). Finally the embedding scatter.
+/// LM head `dB`/`dA`, final norm, then per layer in reverse, and inside a layer per pass in
+/// reverse: `down` `dB`/`dA`, `swiglu`, `gate_up` `dB`/`dA`, `rmsnorm2`, residual, the gate
+/// reductions and the scaled copies when the pass is gated, `out` `dB`/`dA`, attention `dQ` then
+/// `dK`+`dV` (one fused pass at a head width narrow enough to keep its four register rows off the
+/// occupancy cliff; the pair above that — see the comment at the dispatch), `qk_norm` and `rope`
+/// in place on `d_qkv`, `qkv` `dB`/`dA`, `rmsnorm1`, residual, then the pass boundary backwards
+/// (`pass_boundary_backward`): the injection's three gradients, then the boundary norm's.
+/// Finally the depth-mix scatter and the embedding scatter.
 ///
-/// Each backward node consumes the activations its forward counterpart produced (`qkv`,
-/// `gate_up`, `attn_context`, `attn_lse`, `rsqrt_*`) and writes either a parameter gradient
-/// (weights, gammas, `alpha`) or an input gradient that the next node upstream reads.
+/// Nothing is truncated: the passes run in reverse and the block's weight gradients are summed
+/// over all of them, the highest pass storing and every later one adding through the shared
+/// `dB` scratch. `loop_gate_finalize` turns the raw `dL/dalpha` sums into `dL/dtheta`.
 ///
 /// # What a micro-batch clears, and what an optimizer step clears
 ///
@@ -43,9 +51,10 @@ use wgpu::CommandEncoder;
 ///   the first one's activations, and would leak held-out evaluation into the next step.
 /// - **Per optimizer step, gradient accumulators**, cleared by `clear_gradients` when
 ///   `clear_grads` is set: every parameter gradient, `alpha.grad`, `d_x` (the embedding
-///   gradient, accumulated by the depth-mix scatter), `d_mix[l]`, and
+///   gradient, accumulated by the depth-mix scatter), `d_mix[l]`,
 ///   `layer_acts[l].d_mlp_down` (which receives the LM head gradient through the final norm
-///   backward). They sum over every micro-batch of a group, so a group runs this once.
+///   backward), the loop's raw gate gradient and the per-pass loss scalars. They sum over every
+///   micro-batch of a group, so a group runs this once.
 ///
 /// `loss_scalar` belongs to the second class; `loss_only` zeroes it itself because evaluation
 /// never runs the training prologue.
@@ -91,11 +100,7 @@ impl PolarisTransformer {
     ) {
         let b_s = (self.batch_size * self.config.seq_len) as u32;
         let d = self.config.hidden_dim as u32;
-        let inter = self.config.intermediate_dim as u32;
         let vocab = self.config.vocab_size as u32;
-        let seq = self.config.seq_len as u32;
-        let heads = self.config.num_heads as u32;
-        let head_d = self.config.head_dim;
 
         // The optimizer-step prologue: gradients and every accumulator that sums across the
         // micro-batches of this group go to zero once, before the first of them runs.
@@ -140,128 +145,18 @@ impl PolarisTransformer {
         );
         kernels.dispatch_prebaked(encoder, "RMSNorm dGamma Sum", &kernels.column_sum_pipeline, &self.global_bind_groups.final_norm_gamma_sum, (d.div_ceil(64), 1, 1));
 
-        // Backprop through Transformer layers in reverse order
+        // Backprop through Transformer layers in reverse order, and inside a block through its
+        // passes in reverse: the pass boundary hands each pass's input gradient to the one below
+        // it, so every pass contributes to the shared weights.
         for l in (0..self.config.num_layers).rev() {
-            let bg = &self.layer_bind_groups[l];
+            for p in (1..=self.loop_passes()).rev() {
+                let nodes = &self.layer_bind_groups[l][p - 1];
+                self.dispatch_block_backward(kernels, encoder, nodes);
 
-            // MLP Down projection backward:
-            // d_w_down = swiglu_out^T x d_mlp_down
-            kernels.dispatch_gemm_backward_b(encoder, "Down Backward dB", &bg.down_bwd_b, b_s, inter, d);
-
-            // d_swiglu = d_mlp_down x w_down^T
-            kernels.dispatch_gemm_backward_a(encoder, "Down Backward dA", &bg.down_bwd_a, b_s, inter, d);
-
-            // Fused SwiGLU activation backward (128-bit vec4)
-            kernels.dispatch_prebaked_1d(
-                encoder,
-                "SwiGLU Backward",
-                &kernels.swiglu_backward_pipeline,
-                &bg.swiglu_bwd,
-                ((b_s * inter) / 4) as usize,
-            );
-
-            // Fused Gate-Up projection backward:
-            // d_w_gate_up = norm2_out^T x d_gate_up
-            kernels.dispatch_gemm_backward_b(encoder, "Gate-Up Backward dB", &bg.gate_up_bwd_b, b_s, d, 2 * inter);
-
-            // d_norm2_out = d_gate_up x w_gate_up^T
-            kernels.dispatch_gemm_backward_a(encoder, "Gate-Up Backward dA", &bg.gate_up_bwd_a, b_s, d, 2 * inter);
-
-            // MLP Norm backward
-            kernels.dispatch_prebaked(
-                encoder,
-                "RMSNorm 2 Backward",
-                &kernels.rmsnorm_backward_pipeline,
-                &bg.norm2_bwd,
-                (norm_groups, 1, 1),
-            );
-            kernels.dispatch_prebaked(encoder, "RMSNorm dGamma Sum", &kernels.column_sum_pipeline, &bg.norm2_gamma_sum, (d.div_ceil(64), 1, 1));
-
-            // Residual connection from down proj: d_attn_proj += d_mlp_down (128-bit vec4)
-            kernels.dispatch_prebaked_1d(
-                encoder,
-                "Residual 2 Backward",
-                &kernels.add_tensors_pipeline,
-                &bg.residual_bwd2,
-                ((b_s * d) / 4) as usize,
-            );
-
-            // Attention out proj backward:
-            // d_w_o = attn_context^T x d_attn_proj
-            kernels.dispatch_gemm_backward_b(encoder, "Attn Out Backward dB", &bg.out_bwd_b, b_s, d, d);
-
-            // d_attn_context = d_attn_proj x w_o^T
-            kernels.dispatch_gemm_backward_a(encoder, "Attn Out Backward dA", &bg.out_bwd_a, b_s, d, d);
-
-            // Flash attention backward: dQ per query row, then dK and dV per key row. dK and dV
-            // walk the same (query, key) pairs and recomputed S and P each, so the fused pass does
-            // it once and writes both slices. dQ keeps its own pass: a thread there owns a query
-            // row, not a key row, so its tile loop walks the other side.
-            //
-            // The fused pass is dispatched only where its four live register rows (k, v, dk, dv)
-            // leave the occupancy the dK/dV pair already had: below
-            // `ATTN_DKV_FUSED_MAX_HEAD_DIM` they are at most 64 VGPRs and the fusion is a straight
-            // win in instructions. At `head_dim = 32` the four rows are 128 VGPRs — one wave per
-            // SIMD instead of dK's two — and the fusion measured 11.56 ms against the pair's
-            // 10.22 (step 11, S=256, b=16, h=6; see `CAUSAL_ATTN_BACKWARD_DKV_WGSL`), so the pair
-            // stays. `attn_backward_dkv_pipeline_for` answers availability; this is profitability.
-            let attn_grid = (seq.div_ceil(64), (self.batch_size * self.config.num_heads) as u32, 1);
-            kernels.dispatch_prebaked(encoder, "Attention Backward dQ", kernels.attn_backward_dq_pipeline_for(head_d), &bg.attn_bwd_q, attn_grid);
-            match kernels.attn_backward_dkv_pipeline_for(head_d) {
-                Some(dkv) if head_d <= KernelRegistry::ATTN_DKV_FUSED_MAX_HEAD_DIM => {
-                    kernels.dispatch_prebaked(encoder, "Attention Backward dK+dV", dkv, &bg.attn_bwd_k, attn_grid)
-                }
-                _ => {
-                    kernels.dispatch_prebaked(encoder, "Attention Backward dK", kernels.attn_backward_dk_pipeline_for(head_d), &bg.attn_bwd_k, attn_grid);
-                    kernels.dispatch_prebaked(encoder, "Attention Backward dV", kernels.attn_backward_dv_pipeline_for(head_d), &bg.attn_bwd_v, attn_grid);
+                if p > 1 {
+                    self.dispatch_pass_boundary_backward(kernels, encoder, nodes);
                 }
             }
-
-            // QK-Norm backward in-place on d_qkv (undo the norm before undoing RoPE)
-            if self.config.qk_norm {
-                kernels.dispatch_prebaked(
-                    encoder,
-                    "QK-Norm Backward",
-                    kernels.qk_norm_backward_pipeline_for(head_d),
-                    &bg.qk_norm_bwd,
-                    KernelRegistry::qk_norm_grid(b_s, heads, head_d),
-                );
-            }
-
-            // RoPE backward in-place on d_qkv
-            kernels.dispatch_prebaked_1d(
-                encoder,
-                "RoPE Backward",
-                &kernels.rope_pipeline,
-                &bg.rope_bwd,
-                (((self.config.head_dim as u32) / 2) * heads * b_s) as usize,
-            );
-
-            // Fused QKV proj backward:
-            // d_w_qkv = norm1_out^T x d_qkv
-            kernels.dispatch_gemm_backward_b(encoder, "QKV Backward dB", &bg.qkv_bwd_b, b_s, d, 3 * d);
-
-            // d_norm1_out = d_qkv x w_qkv^T
-            kernels.dispatch_gemm_backward_a(encoder, "QKV Backward dA", &bg.qkv_bwd_a, b_s, d, 3 * d);
-
-            // Attention Norm backward: backpropagates into prev_d_x
-            kernels.dispatch_prebaked(
-                encoder,
-                "RMSNorm 1 Backward",
-                &kernels.rmsnorm_backward_pipeline,
-                &bg.norm1_bwd,
-                (norm_groups, 1, 1),
-            );
-            kernels.dispatch_prebaked(encoder, "RMSNorm dGamma Sum", &kernels.column_sum_pipeline, &bg.norm1_gamma_sum, (d.div_ceil(64), 1, 1));
-
-            // Residual connection from attention: prev_d_x += d_attn_proj (128-bit vec4)
-            kernels.dispatch_prebaked_1d(
-                encoder,
-                "Residual 1 Backward",
-                &kernels.add_tensors_pipeline,
-                &bg.residual_bwd1,
-                ((b_s * d) / 4) as usize,
-            );
 
             // Distribute this block's input gradient to every source it was mixed from
             self.dispatch_mix_backward(kernels, encoder, l);
@@ -275,6 +170,21 @@ impl PolarisTransformer {
             &self.global_bind_groups.embed_bwd,
             (b_s * d) as usize,
         );
+
+        // The gates' chain rule, then the optional per-pass loss probe. Both are loop-only.
+        if let Some(bg) = &self.global_bind_groups.loop_gate_finalize {
+            let count = self.config.loop_scalar_count().max(1) as usize;
+            kernels.dispatch_prebaked_1d(
+                encoder,
+                "Loop Gate Finalize",
+                &kernels.loop_gate_finalize_pipeline,
+                bg,
+                count.div_ceil(64) * 64,
+            );
+        }
+        if self.pass_loss_probe && !self.global_bind_groups.pass_loss.is_empty() {
+            self.dispatch_pass_loss_probe(kernels, encoder);
+        }
     }
 
     /// Zero the loss scalar, every parameter gradient and the depth-mix accumulators.
@@ -301,6 +211,15 @@ impl PolarisTransformer {
         for l in 0..self.config.num_layers {
             encoder.clear_buffer(&self.d_mix[l].buffer, 0, None);
             encoder.clear_buffer(&self.layer_acts[l].d_mlp_down.buffer, 0, None);
+            for pass in &self.loop_passes[l] {
+                encoder.clear_buffer(&pass.acts.d_mlp_down.buffer, 0, None);
+            }
+        }
+        if let Some(raw) = &self.loop_gate_raw {
+            encoder.clear_buffer(&raw.buffer, 0, None);
+        }
+        for scalar in &self.pass_loss_scalar {
+            encoder.clear_buffer(&scalar.buffer, 0, None);
         }
     }
 
@@ -315,6 +234,31 @@ impl PolarisTransformer {
             &self.global_bind_groups.cross_entropy,
             (b_s, 1, 1),
         );
+    }
+
+    /// One final norm, LM head and cross-entropy per pass of the last block, each into its own
+    /// loss scalar. Runs after the backward, where `d_logits` is dead.
+    fn dispatch_pass_loss_probe(&self, kernels: &KernelRegistry, encoder: &mut CommandEncoder) {
+        let b_s = (self.batch_size * self.config.seq_len) as u32;
+        let d = self.config.hidden_dim as u32;
+        let vocab = self.config.vocab_size as u32;
+        for (p, nodes) in self.global_bind_groups.pass_loss.iter().enumerate() {
+            kernels.dispatch_prebaked(
+                encoder,
+                &format!("Pass {} Final RMSNorm", p + 1),
+                &kernels.rmsnorm_forward_pipeline,
+                &nodes.final_norm,
+                (b_s, 1, 1),
+            );
+            kernels.dispatch_gemm_forward(encoder, &format!("Pass {} LM Head", p + 1), &nodes.lm_head, b_s, d, vocab);
+            kernels.dispatch_prebaked(
+                encoder,
+                &format!("Pass {} CrossEntropy", p + 1),
+                kernels.cross_entropy_pipeline_for(self.config.vocab_size),
+                &nodes.cross_entropy,
+                (b_s, 1, 1),
+            );
+        }
     }
 
     /// Fast forward-only pass for real-time text inference on RX 580 (zero autograd overhead)
@@ -338,16 +282,12 @@ impl PolarisTransformer {
         self.dispatch_cross_entropy(kernels, encoder);
     }
 
-    /// The one forward body: embedding, every block, final norm, LM head. `forward_only`,
-    /// `loss_only` and `forward_backward_accum` all run exactly this sequence.
+    /// The one forward body: embedding, every block (applied `T` times), final norm, LM head.
+    /// `forward_only`, `loss_only` and `forward_backward_accum` all run exactly this sequence.
     fn forward_pass(&mut self, kernels: &KernelRegistry, encoder: &mut CommandEncoder) {
         let b_s = (self.batch_size * self.config.seq_len) as u32;
         let d = self.config.hidden_dim as u32;
-        let inter = self.config.intermediate_dim as u32;
         let vocab = self.config.vocab_size as u32;
-        let seq = self.config.seq_len as u32;
-        let heads = self.config.num_heads as u32;
-        let head_d = self.config.head_dim as u32;
 
         // The mixed input of a block is built by accumulating one term per source, so it has
         // to start at zero for every forward pass. Clearing it with the gradients would leave
@@ -366,97 +306,19 @@ impl PolarisTransformer {
             ((b_s * d) / 4) as usize,
         );
 
-        // Transformer Layer Blocks
+        // Transformer Layer Blocks, each applied `T` times over the same weights
         for l in 0..self.config.num_layers {
-            let bg = &self.layer_bind_groups[l];
-
             // Build the mixed input of this block from every earlier output
             self.dispatch_mix_forward(kernels, encoder, l);
 
-            // Attention Pre-Norm
-            kernels.dispatch_prebaked(
-                encoder,
-                "RMSNorm 1 Forward",
-                &kernels.rmsnorm_forward_pipeline,
-                &bg.norm1_fwd,
-                (b_s, 1, 1),
-            );
+            // First application: the dense graph's own bind groups, untouched
+            self.dispatch_block_forward(kernels, encoder, &self.layer_bind_groups[l][0]);
 
-            // Fused QKV Projection: [b_s, d] x [d, 3*d] -> [b_s, 3*d]
-            kernels.dispatch_gemm_forward(encoder, "QKV Projection Forward", &bg.qkv_fwd, b_s, d, 3 * d);
-
-            // In-place RoPE on Q and K slices inside QKV
-            kernels.dispatch_prebaked_1d(
-                encoder,
-                "RoPE Forward",
-                &kernels.rope_pipeline,
-                &bg.rope_fwd,
-                ((head_d / 2) * heads * b_s) as usize,
-            );
-
-            if self.config.qk_norm {
-                kernels.dispatch_prebaked(
-                    encoder,
-                    "QK-Norm Forward",
-                    kernels.qk_norm_forward_pipeline_for(self.config.head_dim),
-                    &bg.qk_norm_fwd,
-                    KernelRegistry::qk_norm_grid(b_s, heads, self.config.head_dim),
-                );
+            for p in 2..=self.loop_passes() {
+                let nodes = &self.layer_bind_groups[l][p - 1];
+                self.dispatch_pass_boundary_forward(kernels, encoder, nodes);
+                self.dispatch_block_forward(kernels, encoder, nodes);
             }
-
-            // Causal Self Attention (In-LDS Softmax + context accumulation)
-            kernels.dispatch_prebaked(
-                encoder,
-                "Causal Attention Forward",
-                kernels.attn_forward_pipeline_for(self.config.head_dim),
-                &bg.attn_fwd,
-                (seq.div_ceil(64), (self.batch_size * self.config.num_heads) as u32, 1),
-            );
-
-            // Attention Out projection: [b_s, d] x [d, d] -> [b_s, d]
-            kernels.dispatch_gemm_forward(encoder, "Attn Out Forward", &bg.out_fwd, b_s, d, d);
-
-            // Residual connection 1: attn_proj += cur_x (128-bit vec4)
-            kernels.dispatch_prebaked_1d(
-                encoder,
-                "Residual 1 Forward",
-                &kernels.add_tensors_pipeline,
-                &bg.residual1_fwd,
-                ((b_s * d) / 4) as usize,
-            );
-
-            // MLP Pre-Norm
-            kernels.dispatch_prebaked(
-                encoder,
-                "RMSNorm 2 Forward",
-                &kernels.rmsnorm_forward_pipeline,
-                &bg.norm2_fwd,
-                (b_s, 1, 1),
-            );
-
-            // Fused Gate-Up Projection: [b_s, d] x [d, 2*inter] -> [b_s, 2*inter]
-            kernels.dispatch_gemm_forward(encoder, "Gate-Up Forward", &bg.gate_up_fwd, b_s, d, 2 * inter);
-
-            // Fused SwiGLU Activation: gate_up -> swiglu_out (128-bit vec4)
-            kernels.dispatch_prebaked_1d(
-                encoder,
-                "SwiGLU Forward",
-                &kernels.swiglu_forward_pipeline,
-                &bg.swiglu_fwd,
-                ((b_s * inter) / 4) as usize,
-            );
-
-            // Down Projection: [b_s, inter] x [inter, d] -> [b_s, d]
-            kernels.dispatch_gemm_forward(encoder, "Down Forward", &bg.down_fwd, b_s, inter, d);
-
-            // Residual connection 2: mlp_down += attn_proj (128-bit vec4)
-            kernels.dispatch_prebaked_1d(
-                encoder,
-                "Residual 2 Forward",
-                &kernels.add_tensors_pipeline,
-                &bg.residual2_fwd,
-                ((b_s * d) / 4) as usize,
-            );
         }
 
         // Final RMSNorm
@@ -476,6 +338,371 @@ impl PolarisTransformer {
             b_s,
             d,
             vocab,
+        );
+    }
+
+    /// One application of one block: the twelve nodes a dense model runs, with the gated
+    /// residual substitutions when this pass has gates.
+    fn dispatch_block_forward(
+        &self,
+        kernels: &KernelRegistry,
+        encoder: &mut CommandEncoder,
+        nodes: &PassBindGroups,
+    ) {
+        let b_s = (self.batch_size * self.config.seq_len) as u32;
+        let d = self.config.hidden_dim as u32;
+        let inter = self.config.intermediate_dim as u32;
+        let seq = self.config.seq_len as u32;
+        let heads = self.config.num_heads as u32;
+        let head_d = self.config.head_dim as u32;
+        let bg = &nodes.block;
+
+        // Attention Pre-Norm
+        kernels.dispatch_prebaked(encoder, "RMSNorm 1 Forward", &kernels.rmsnorm_forward_pipeline, &bg.norm1_fwd, (b_s, 1, 1));
+
+        // Fused QKV Projection: [b_s, d] x [d, 3*d] -> [b_s, 3*d]
+        kernels.dispatch_gemm_forward(encoder, "QKV Projection Forward", &bg.qkv_fwd, b_s, d, 3 * d);
+
+        // In-place RoPE on Q and K slices inside QKV
+        kernels.dispatch_prebaked_1d(
+            encoder,
+            "RoPE Forward",
+            &kernels.rope_pipeline,
+            &bg.rope_fwd,
+            (((head_d / 2) * heads * b_s) as usize),
+        );
+
+        if self.config.qk_norm {
+            kernels.dispatch_prebaked(
+                encoder,
+                "QK-Norm Forward",
+                kernels.qk_norm_forward_pipeline_for(self.config.head_dim),
+                &bg.qk_norm_fwd,
+                KernelRegistry::qk_norm_grid(b_s, heads, self.config.head_dim),
+            );
+        }
+
+        // Causal Self Attention (In-LDS Softmax + context accumulation)
+        kernels.dispatch_prebaked(
+            encoder,
+            "Causal Attention Forward",
+            kernels.attn_forward_pipeline_for(self.config.head_dim),
+            &bg.attn_fwd,
+            (seq.div_ceil(64), (self.batch_size * self.config.num_heads) as u32, 1),
+        );
+
+        // Attention Out projection: [b_s, d] x [d, d] -> [b_s, d]. A gated pass writes the raw
+        // projection into its own buffer, because the gate's gradient needs it.
+        match &nodes.gate {
+            Some(g) => kernels.dispatch_gemm_forward(encoder, "Attn Out Forward (gated)", &g.out_fwd, b_s, d, d),
+            None => kernels.dispatch_gemm_forward(encoder, "Attn Out Forward", &bg.out_fwd, b_s, d, d),
+        }
+
+        // Residual connection 1: attn_proj += cur_x, or attn_proj = z + alpha_attn * proj
+        match &nodes.gate {
+            Some(g) => kernels.dispatch_prebaked_1d(
+                encoder,
+                "Residual 1 Forward (gated)",
+                &kernels.loop_scaled_add_pipeline,
+                &g.residual1,
+                ((b_s * d) / 4) as usize,
+            ),
+            None => kernels.dispatch_prebaked_1d(
+                encoder,
+                "Residual 1 Forward",
+                &kernels.add_tensors_pipeline,
+                &bg.residual1_fwd,
+                ((b_s * d) / 4) as usize,
+            ),
+        }
+
+        // MLP Pre-Norm
+        kernels.dispatch_prebaked(encoder, "RMSNorm 2 Forward", &kernels.rmsnorm_forward_pipeline, &bg.norm2_fwd, (b_s, 1, 1));
+
+        // Fused Gate-Up Projection: [b_s, d] x [d, 2*inter] -> [b_s, 2*inter]
+        kernels.dispatch_gemm_forward(encoder, "Gate-Up Forward", &bg.gate_up_fwd, b_s, d, 2 * inter);
+
+        // Fused SwiGLU Activation: gate_up -> swiglu_out (128-bit vec4)
+        kernels.dispatch_prebaked_1d(
+            encoder,
+            "SwiGLU Forward",
+            &kernels.swiglu_forward_pipeline,
+            &bg.swiglu_fwd,
+            ((b_s * inter) / 4) as usize,
+        );
+
+        // Down Projection: [b_s, inter] x [inter, d] -> [b_s, d]
+        match &nodes.gate {
+            Some(g) => kernels.dispatch_gemm_forward(encoder, "Down Forward (gated)", &g.down_fwd, b_s, inter, d),
+            None => kernels.dispatch_gemm_forward(encoder, "Down Forward", &bg.down_fwd, b_s, inter, d),
+        }
+
+        // Residual connection 2: mlp_down += attn_proj, or mlp_down = x_mid + alpha_ff * down
+        match &nodes.gate {
+            Some(g) => kernels.dispatch_prebaked_1d(
+                encoder,
+                "Residual 2 Forward (gated)",
+                &kernels.loop_scaled_add_pipeline,
+                &g.residual2,
+                ((b_s * d) / 4) as usize,
+            ),
+            None => kernels.dispatch_prebaked_1d(
+                encoder,
+                "Residual 2 Forward",
+                &kernels.add_tensors_pipeline,
+                &bg.residual2_fwd,
+                ((b_s * d) / 4) as usize,
+            ),
+        }
+    }
+
+    /// The loop boundary before pass `p > 1`: parameter-free RMSNorm on the previous pass's
+    /// state, then the input re-injection. Both are optional and each is skipped when off.
+    fn dispatch_pass_boundary_forward(
+        &self,
+        kernels: &KernelRegistry,
+        encoder: &mut CommandEncoder,
+        nodes: &PassBindGroups,
+    ) {
+        let Some(entry) = &nodes.entry else { return };
+        let b_s = (self.batch_size * self.config.seq_len) as u32;
+        let d = self.config.hidden_dim as u32;
+        if let Some(bg) = &entry.boundary_fwd {
+            kernels.dispatch_prebaked(encoder, "Loop Boundary RMSNorm", &kernels.rmsnorm_forward_pipeline, bg, (b_s, 1, 1));
+        }
+        if let Some(bg) = &entry.blend {
+            kernels.dispatch_prebaked_1d(
+                encoder,
+                "Loop Input Re-injection",
+                &kernels.loop_blend_pipeline,
+                bg,
+                ((b_s * d) / 4) as usize,
+            );
+        }
+    }
+
+    /// The pass boundary backwards: the injection's three gradients (the embedding, the weight
+    /// and the state that continues down) and then the boundary norm's.
+    fn dispatch_pass_boundary_backward(
+        &self,
+        kernels: &KernelRegistry,
+        encoder: &mut CommandEncoder,
+        nodes: &PassBindGroups,
+    ) {
+        let Some(entry) = &nodes.entry else { return };
+        let b_s = (self.batch_size * self.config.seq_len) as u32;
+        let d = self.config.hidden_dim as u32;
+        let vec4 = ((b_s * d) / 4) as usize;
+
+        if let Some(bg) = &entry.blend_dot {
+            kernels.dispatch_prebaked(
+                encoder,
+                "Loop Injection dW",
+                &kernels.loop_blend_dot_pipeline,
+                bg,
+                (SQNORM_GROUPS, 1, 1),
+            );
+        }
+        if let Some(bg) = &entry.embed_scale {
+            kernels.dispatch_prebaked_1d(encoder, "Loop Injection w*dz", &kernels.loop_scale_pipeline, bg, vec4);
+        }
+        if let Some(bg) = &entry.embed_bwd {
+            kernels.dispatch_prebaked_1d(
+                encoder,
+                "Loop Injection Embedding Backward",
+                &kernels.embedding_backward_pipeline,
+                bg,
+                (b_s * d) as usize,
+            );
+        }
+        if let Some(bg) = &entry.handoff {
+            kernels.dispatch_prebaked_1d(encoder, "Loop (1-w)*dz", &kernels.loop_scale_pipeline, bg, vec4);
+        }
+        if let Some(bg) = &entry.boundary_bwd {
+            let norm_groups = b_s.div_ceil(RMSNORM_BWD_ROWS as u32);
+            kernels.dispatch_prebaked(encoder, "Loop Boundary RMSNorm Backward", &kernels.rmsnorm_backward_pipeline, bg, (norm_groups, 1, 1));
+        }
+    }
+
+    /// One application of one block backwards: the forward in reverse, with the gate reductions
+    /// and the scaled copies inserted where a gated pass needs them.
+    fn dispatch_block_backward(
+        &self,
+        kernels: &KernelRegistry,
+        encoder: &mut CommandEncoder,
+        nodes: &PassBindGroups,
+    ) {
+        let b_s = (self.batch_size * self.config.seq_len) as u32;
+        let d = self.config.hidden_dim as u32;
+        let inter = self.config.intermediate_dim as u32;
+        let seq = self.config.seq_len as u32;
+        let heads = self.config.num_heads as u32;
+        let head_dim = self.config.head_dim;
+        let norm_groups = b_s.div_ceil(RMSNORM_BWD_ROWS as u32);
+        let bg = &nodes.block;
+        let vec4 = ((b_s * d) / 4) as usize;
+
+        // A gated pass scales the residual's gradient before it reaches the projection, and
+        // records `<dL/dx, f(x)>` for each gate.
+        if let Some(g) = &nodes.gate {
+            kernels.dispatch_prebaked_1d(encoder, "Loop d_down = alpha_ff * d_out", &kernels.loop_scale_pipeline, &g.d_down_scale, vec4);
+            kernels.dispatch_prebaked(encoder, "Loop FFN Gate dW", &kernels.loop_dot_pipeline, &g.gate_ff_dot, (SQNORM_GROUPS, 1, 1));
+        }
+
+        // MLP Down projection backward:
+        // d_w_down = swiglu_out^T x d_mlp_down
+        match &nodes.gate {
+            Some(g) => kernels.dispatch_gemm_backward_b(encoder, "Down Backward dB (gated)", &g.down_bwd_b, b_s, inter, d),
+            None => kernels.dispatch_gemm_backward_b(encoder, "Down Backward dB", &bg.down_bwd_b, b_s, inter, d),
+        }
+        if let Some(add) = &bg.down_bwd_add {
+            kernels.dispatch_prebaked_1d(encoder, "Down Backward dB Sum", &kernels.add_tensors_pipeline, add, (inter * d / 4) as usize);
+        }
+
+        // d_swiglu = d_mlp_down x w_down^T
+        match &nodes.gate {
+            Some(g) => kernels.dispatch_gemm_backward_a(encoder, "Down Backward dA (gated)", &g.down_bwd_a, b_s, inter, d),
+            None => kernels.dispatch_gemm_backward_a(encoder, "Down Backward dA", &bg.down_bwd_a, b_s, inter, d),
+        }
+
+        // Fused SwiGLU activation backward (128-bit vec4)
+        kernels.dispatch_prebaked_1d(
+            encoder,
+            "SwiGLU Backward",
+            &kernels.swiglu_backward_pipeline,
+            &bg.swiglu_bwd,
+            ((b_s * inter) / 4) as usize,
+        );
+
+        // Fused Gate-Up projection backward:
+        // d_w_gate_up = norm2_out^T x d_gate_up
+        kernels.dispatch_gemm_backward_b(encoder, "Gate-Up Backward dB", &bg.gate_up_bwd_b, b_s, d, 2 * inter);
+        if let Some(add) = &bg.gate_up_bwd_add {
+            kernels.dispatch_prebaked_1d(encoder, "Gate-Up Backward dB Sum", &kernels.add_tensors_pipeline, add, (d * 2 * inter / 4) as usize);
+        }
+
+        // d_norm2_out = d_gate_up x w_gate_up^T
+        kernels.dispatch_gemm_backward_a(encoder, "Gate-Up Backward dA", &bg.gate_up_bwd_a, b_s, d, 2 * inter);
+
+        // MLP Norm backward
+        kernels.dispatch_prebaked(
+            encoder,
+            "RMSNorm 2 Backward",
+            &kernels.rmsnorm_backward_pipeline,
+            &bg.norm2_bwd,
+            (norm_groups, 1, 1),
+        );
+        kernels.dispatch_prebaked(encoder, "RMSNorm dGamma Sum", &kernels.column_sum_pipeline, &bg.norm2_gamma_sum, (d.div_ceil(64), 1, 1));
+        if let Some(add) = &bg.norm2_gamma_add {
+            kernels.dispatch_prebaked_1d(encoder, "RMSNorm 2 dGamma Sum", &kernels.add_tensors_pipeline, add, (d / 4) as usize);
+        }
+
+        // Residual connection from down proj: d_attn_proj += d_mlp_down (128-bit vec4)
+        kernels.dispatch_prebaked_1d(
+            encoder,
+            "Residual 2 Backward",
+            &kernels.add_tensors_pipeline,
+            &bg.residual_bwd2,
+            ((b_s * d) / 4) as usize,
+        );
+
+        // Attention gates: the scaled copy the projection backwards read, and the gate's own
+        // gradient against the raw projection.
+        if let Some(g) = &nodes.gate {
+            kernels.dispatch_prebaked_1d(encoder, "Loop d_proj = alpha_attn * d_x_mid", &kernels.loop_scale_pipeline, &g.d_proj_scale, vec4);
+            kernels.dispatch_prebaked(encoder, "Loop Attention Gate dW", &kernels.loop_dot_pipeline, &g.gate_attn_dot, (SQNORM_GROUPS, 1, 1));
+        }
+
+        // Attention out proj backward:
+        // d_w_o = attn_context^T x d_attn_proj
+        match &nodes.gate {
+            Some(g) => kernels.dispatch_gemm_backward_b(encoder, "Attn Out Backward dB (gated)", &g.out_bwd_b, b_s, d, d),
+            None => kernels.dispatch_gemm_backward_b(encoder, "Attn Out Backward dB", &bg.out_bwd_b, b_s, d, d),
+        }
+        if let Some(add) = &bg.out_bwd_add {
+            kernels.dispatch_prebaked_1d(encoder, "Attn Out Backward dB Sum", &kernels.add_tensors_pipeline, add, (d * d / 4) as usize);
+        }
+
+        // d_attn_context = d_attn_proj x w_o^T
+        match &nodes.gate {
+            Some(g) => kernels.dispatch_gemm_backward_a(encoder, "Attn Out Backward dA (gated)", &g.out_bwd_a, b_s, d, d),
+            None => kernels.dispatch_gemm_backward_a(encoder, "Attn Out Backward dA", &bg.out_bwd_a, b_s, d, d),
+        }
+
+        // Flash attention backward: dQ per query row, then dK and dV per key row. dK and dV
+        // walk the same (query, key) pairs and recomputed S and P each, so the fused pass does
+        // it once and writes both slices. dQ keeps its own pass: a thread there owns a query
+        // row, not a key row, so its tile loop walks the other side.
+        //
+        // The fused pass is dispatched only where its four live register rows (k, v, dk, dv)
+        // leave the occupancy the dK/dV pair already had: below
+        // `ATTN_DKV_FUSED_MAX_HEAD_DIM` they are at most 64 VGPRs and the fusion is a straight
+        // win in instructions. At `head_dim = 32` the four rows are 128 VGPRs — one wave per
+        // SIMD instead of dK's two — and the fusion measured 11.56 ms against the pair's
+        // 10.22 (step 11, S=256, b=16, h=6; see `CAUSAL_ATTN_BACKWARD_DKV_WGSL`), so the pair
+        // stays. `attn_backward_dkv_pipeline_for` answers availability; this is profitability.
+        let attn_grid = (seq.div_ceil(64), (self.batch_size * self.config.num_heads) as u32, 1);
+        kernels.dispatch_prebaked(encoder, "Attention Backward dQ", kernels.attn_backward_dq_pipeline_for(head_dim), &bg.attn_bwd_q, attn_grid);
+        match kernels.attn_backward_dkv_pipeline_for(head_dim) {
+            Some(dkv) if head_dim <= KernelRegistry::ATTN_DKV_FUSED_MAX_HEAD_DIM => {
+                kernels.dispatch_prebaked(encoder, "Attention Backward dK+dV", dkv, &bg.attn_bwd_k, attn_grid)
+            }
+            _ => {
+                kernels.dispatch_prebaked(encoder, "Attention Backward dK", kernels.attn_backward_dk_pipeline_for(head_dim), &bg.attn_bwd_k, attn_grid);
+                kernels.dispatch_prebaked(encoder, "Attention Backward dV", kernels.attn_backward_dv_pipeline_for(head_dim), &bg.attn_bwd_v, attn_grid);
+            }
+        }
+
+        // QK-Norm backward in-place on d_qkv (undo the norm before undoing RoPE)
+        if self.config.qk_norm {
+            kernels.dispatch_prebaked(
+                encoder,
+                "QK-Norm Backward",
+                kernels.qk_norm_backward_pipeline_for(head_dim),
+                &bg.qk_norm_bwd,
+                KernelRegistry::qk_norm_grid(b_s, heads, head_dim),
+            );
+        }
+
+        // RoPE backward in-place on d_qkv
+        kernels.dispatch_prebaked_1d(
+            encoder,
+            "RoPE Backward",
+            &kernels.rope_pipeline,
+            &bg.rope_bwd,
+            (((self.config.head_dim as u32) / 2) * heads * b_s) as usize,
+        );
+
+        // Fused QKV proj backward:
+        // d_w_qkv = norm1_out^T x d_qkv
+        kernels.dispatch_gemm_backward_b(encoder, "QKV Backward dB", &bg.qkv_bwd_b, b_s, d, 3 * d);
+        if let Some(add) = &bg.qkv_bwd_add {
+            kernels.dispatch_prebaked_1d(encoder, "QKV Backward dB Sum", &kernels.add_tensors_pipeline, add, (d * 3 * d / 4) as usize);
+        }
+
+        // d_norm1_out = d_qkv x w_qkv^T
+        kernels.dispatch_gemm_backward_a(encoder, "QKV Backward dA", &bg.qkv_bwd_a, b_s, d, 3 * d);
+
+        // Attention Norm backward: backpropagates into prev_d_x
+        kernels.dispatch_prebaked(
+            encoder,
+            "RMSNorm 1 Backward",
+            &kernels.rmsnorm_backward_pipeline,
+            &bg.norm1_bwd,
+            (norm_groups, 1, 1),
+        );
+        kernels.dispatch_prebaked(encoder, "RMSNorm dGamma Sum", &kernels.column_sum_pipeline, &bg.norm1_gamma_sum, (d.div_ceil(64), 1, 1));
+        if let Some(add) = &bg.norm1_gamma_add {
+            kernels.dispatch_prebaked_1d(encoder, "RMSNorm 1 dGamma Sum", &kernels.add_tensors_pipeline, add, (d / 4) as usize);
+        }
+
+        // Residual connection from attention: prev_d_x += d_attn_proj (128-bit vec4)
+        kernels.dispatch_prebaked_1d(
+            encoder,
+            "Residual 1 Backward",
+            &kernels.add_tensors_pipeline,
+            &bg.residual_bwd1,
+            ((b_s * d) / 4) as usize,
         );
     }
 }

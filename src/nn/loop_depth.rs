@@ -33,41 +33,45 @@
 //! `RefLoopModel` is the reference implementation: forward, analytic backward through all `T`
 //! passes, in `f32` storage with `f64` dot-product accumulation. It is the specification the GPU
 //! dispatch graph has to reproduce op for op, and it is checkable on a machine with no GPU — which
-//! is the point: the numbers below are verified by finite differences here, so a future WGSL port
-//! has a ground truth instead of a guess.
+//! is the point: the numbers below are verified by finite differences here, so the WGSL port had
+//! a ground truth to be written against instead of a guess.
 //!
-//! # What the GPU port still needs
+//! # The GPU port
 //!
-//! `ModelConfig::LOOP_WIRED_IN_GPU_GRAPH` is false, and `ModelConfig::validate` refuses
-//! `loop_count > 1` because of it. Flipping it is the last step of the work below, not the first:
+//! Everything below exists in the dispatch graph and is checked against this file:
 //!
-//! - **Buffers.** One `LayerActivations` plus bind-group set per *pass* per block, all referencing
-//!   the same weight buffers — that is what "shared" means here, and it is why the extra VRAM is
-//!   activations, not parameters (the GoW / depth-mix buffers already have this shape).
-//! - **Forward.** For `t > 1`: parameter-free RMSNorm on the previous state, then
-//!   `z = w*e + (1-w)*h` (`loop_blend`: three inputs, one uniform scalar), then the block with
-//!   `x += alpha*y` in both residual adds (`residual_scale`: `add_tensors` with a scalar from a
-//!   uniform; pass 1 dispatches it with `alpha = 1`, so one pipeline serves gated and ungated
-//!   passes and T=1 stays the same arithmetic).
-//! - **Backward.** The layer's reverse order per pass, passes in reverse; `gemm_backward_b`
-//!   already accumulates into the weight gradient, so the block's gradient is the sum over passes
-//!   with no extra kernel. Two reductions are new: `d_alpha = <dx, y>` per gate, and
-//!   `da = <dz, e - h>` for the injection; `dz` then splits into `w * dz` scattered to
-//!   `embed.grad` and `(1-w) * dz` carried to the previous pass through the plain-norm backward.
-//! - **Decoder.** The KV cache currently holds one block application per layer; a looped model
-//!   needs either `T` slots per layer or the loop unrolled per token with the cache appended per
-//!   pass. Until that exists, generation and training would disagree, which is the one failure
-//!   this feature cannot tolerate.
-//! - **Checkpoint.** `inject` and the gate logits go at the end of the weight list in
-//!   `trainer::checkpoint_format`, and the four flags into the sidecar, the way `depth_mix` and
-//!   `supervised` did.
-//! - **Logging.** `LoopGates::per_pass()` into the metrics row every step. The recipe is explicit
-//!   that the LM loss does not show gate collapse while it happens, so a run that logs only the
-//!   loss cannot tell `R = 4` from `R = 1`.
-//! - **Schedule.** `OptimSpec::lr_for` is the one place the multiplier applies.
+//! - **Buffers.** `nn::model::LoopPass` holds one `LayerActivations` plus the loop's own rows per
+//!   *pass* per block, all referencing the same weight buffers — that is what "shared" means
+//!   here, and it is why the extra VRAM is activations, not parameters. The forward and backward
+//!   scratch a pass boundary does not need is not allocated (`Option` fields), so `T = 2` without
+//!   an injection owns no blend buffer at all.
+//! - **Forward.** `nn/forward.rs::dispatch_pass_boundary_forward` runs the parameter-free
+//!   RMSNorm (`RMSNORM_FORWARD_WGSL` with a gain of ones) and `LOOP_BLEND_WGSL`; a gated pass
+//!   scales both residual adds with `LOOP_SCALED_ADD_WGSL` and keeps the raw projection the gate
+//!   scaled. Pass 1 dispatches the dense graph's own nodes, so `T = 1` is the command stream it
+//!   always was and not "the same arithmetic".
+//! - **Backward.** The passes run in reverse and the block's weight gradients are summed over
+//!   all of them — the highest pass's `dB` stores into the parameter, every later one writes the
+//!   shared scratch and adds (`nn/model.rs::LayerBindGroups::*_bwd_add`). `LOOP_DOT_WGSL` and
+//!   `LOOP_BLEND_DOT_WGSL` reduce `dL/dalpha`, `LOOP_GATE_FINALIZE_WGSL` applies `sigmoid'`.
+//! - **Decoder.** `nn/decode.rs` bakes one row set per (block, pass) and the KV cache holds `T`
+//!   slots per block, so generation applies the block exactly as often as training did;
+//!   `nn/loop_tests.rs::looped_decode_matches_the_full_context_forward` holds the two to the
+//!   same logits, bit for bit, at `T = 4`.
+//! - **Checkpoint.** The scalars are the last slot of the weights walk and the recipe is in the
+//!   sidecar; `Trainer::resume_state` *refuses* a resume whose sidecar disagrees about the loop
+//!   instead of warning, because a looped checkpoint resumed dense is a different model.
+//! - **Logging.** `LoopGates::per_pass()` and the per-pass loss are the `loop_metrics` object of
+//!   every metrics row (`nn/forward.rs::dispatch_pass_loss_probe` + `trainer/loop_metrics.rs`).
+//! - **Schedule.** `Trainer::loop_lr_multiplier` applies `[optim] loop_lr_scale`, gated by the
+//!   model so a dense arm never inherits it.
 //!
-//! The acceptance test for the port is this reference: equal loss at `T = 1` bit for bit,
-//! `pass_losses()` and `per_pass_block_norm` equal to the GPU's within f32 noise at `T = 4`.
+//! The acceptance test for the port is this reference, and it is what
+//! `nn/loop_tests.rs::the_gpu_loop_is_the_cpu_reference` asserts: the same weights, the same
+//! batch, `T = 4` with all three mechanisms on, and every gradient — the shared block's, both
+//! token tables', the norm gains' and the loop's own scalars' — equal to `forward_backward` above
+//! to f32 noise. `T = 1` is held to the old graph separately, by the fingerprint test in
+//! `nn/tests.rs`, which compares bit patterns rather than tolerances.
 
 use anyhow::Result;
 

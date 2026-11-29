@@ -53,6 +53,34 @@ impl<'a> Trainer<'a> {
 
         // The device scalar is the cross-entropy of whatever ran last, which after an eval or a
         // probe is not the training loss; the loop keeps the logged value for this.
+        // The loop's scalars, as the probabilities an operator reads rather than the logits the
+        // optimizer holds. They are also in the weights file (its last slot) and that copy is
+        // what a resume uses; this one is for `inspect`, for a human reading the sidecar, and for
+        // the A/B report, which needs the gates of every arm without loading a model.
+        let mut shape = ModelShape::of(&self.model.config);
+        if let Some(gates) = &self.model.loop_gates {
+            let values = self.engine.read_buffer(&gates.val).await?;
+            let sigmoid = |i: usize| {
+                values.get(i).map(|&logit| crate::nn::loop_sigmoid(logit))
+            };
+            shape.loop_inject_weight = self.model.config.loop_inject_index().and_then(sigmoid);
+            let per_layer = (0..self.model.config.num_layers)
+                .map(|l| {
+                    let mut row = Vec::new();
+                    for pass in 2..=self.model.config.loop_spec().passes() {
+                        if let Some(a) = self.model.config.loop_attn_index(l, pass).and_then(sigmoid) {
+                            row.push(a);
+                        }
+                        if let Some(f) = self.model.config.loop_ff_index(l, pass).and_then(sigmoid) {
+                            row.push(f);
+                        }
+                    }
+                    row
+                })
+                .collect();
+            shape.loop_gate_weights = Some(per_layer);
+        }
+
         let manifest = CheckpointManifest {
             format_version: FORMAT_VERSION,
             step,
@@ -61,7 +89,7 @@ impl<'a> Trainer<'a> {
             has_optimizer_state: true,
             parameters: self.model.config.total_parameters(),
             vram_mb: self.engine.allocated_vram_mb(),
-            model_config: ModelShape::of(&self.model.config),
+            model_config: shape,
         };
         let sidecar = manifest_path(path);
         manifest.save(&sidecar)?;

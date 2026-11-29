@@ -16,6 +16,7 @@ mod accuracy;
 mod checkpoint;
 mod checkpoint_format;
 mod eval;
+mod loop_metrics;
 mod probe;
 mod profile;
 mod resume;
@@ -36,6 +37,10 @@ pub struct TrainingArgs {
     pub batch_size: usize,
     pub lr_max: f32,
     pub lr_min: f32,
+    /// Multiplier on the scheduled rate when the model loops (`[optim] loop_lr_scale`).
+    /// A recurrent net stacked `T` times wants a smaller rate than its dense twin; exact `1.0`
+    /// is the identity, so a dense run is untouched.
+    pub loop_lr_scale: f32,
     pub warmup_steps: usize,
     pub weight_decay: f32,
     pub max_grad_norm: f32,

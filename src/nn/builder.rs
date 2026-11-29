@@ -1,6 +1,7 @@
 use super::config::ModelConfig;
 use super::model::{
-    GlobalBindGroups, LayerActivations, LayerBindGroups, LayerWeights, OptimConfig, PolarisTransformer,
+    GatedNodes, GlobalBindGroups, LayerActivations, LayerBindGroups, LayerWeights, LoopEntryNodes,
+    LoopPass, OptimConfig, PassBindGroups, PassLossNodes, PolarisTransformer,
 };
 use super::muon::{MuonParam, MuonScratch};
 use super::param::Parameter;
@@ -24,6 +25,31 @@ struct Prebake<'a> {
     norm_partials: GpuBuffer,
     /// The split-K `dB` partials, shared by every `dB` node that splits.
     db_split_scratch: &'a GpuBuffer,
+    /// One weight gradient the size of the largest hidden matrix: a pass below the highest one
+    /// writes its `dB` here and adds it into the parameter's gradient, because the tile kernel
+    /// stores its result and the shared block collects one contribution per pass.
+    db_scratch: &'a GpuBuffer,
+    /// One norm gain (`hidden_dim` floats): the same accumulate-then-add trick for `column_sum`,
+    /// which also stores instead of adding.
+    gamma_scratch: &'a GpuBuffer,
+    /// The loop's scalars and their raw gradient, absent on a dense model.
+    loop_gates: Option<&'a Parameter>,
+    loop_raw: Option<&'a GpuBuffer>,
+    /// A gain of ones for the parameter-free boundary norm.
+    ones_gamma: Option<&'a GpuBuffer>,
+    /// The token embedding rows of every position: the re-injection's `e` and its derivative.
+    x_embed: &'a GpuBuffer,
+    /// The token table itself and the ids it was read with: the injection's gradient scatters
+    /// through the same kernel the dense embedding backward uses.
+    embed: &'a Parameter,
+    input_buf: &'a GpuBuffer,
+    /// The one uniform of that kernel, shared by the dense scatter and every pass's.
+    embed_bwd_uniform: wgpu::Buffer,
+    /// The per-pass loss probe's shared scratch: one normed row block and one logits row block,
+    /// reused by every pass because the probes run one after another.
+    pass_loss_x_norm: Option<&'a GpuBuffer>,
+    pass_loss_rsqrt: Option<&'a GpuBuffer>,
+    pass_loss_logits: Option<&'a GpuBuffer>,
     gamma_sum_uniform: wgpu::Buffer,
 }
 
@@ -124,6 +150,9 @@ impl<'a> Prebake<'a> {
     /// at 4 and, at 5, the uniform that tells the tree reduce how many slices to add. Both the
     /// node's bind group and the dispatch helper read the rule from
     /// `KernelRegistry::db_split_factor`, so the layout and the pipeline always agree.
+    ///
+    /// `db` is the *target*: the parameter's gradient for the pass that runs first, the shared
+    /// scratch for every pass after it (see `db_scratch`).
     fn gemm_bwd_b_bg(
         &self,
         node: &str,
@@ -175,12 +204,140 @@ impl<'a> Prebake<'a> {
         )
     }
 
+    /// `dst += src` over `count_vec4` whole `vec4`s: the same residual add for a buffer that is
+    /// not a `b_s x hidden_dim` stream (a weight gradient, a norm gain).
+    fn add_vec_bg(&self, node: &str, count_vec4: u32, src: &wgpu::Buffer, dst: &wgpu::Buffer) -> BindGroup {
+        let u = self.uniform(
+            node,
+            &AddTensorsUniforms { count_vec4, _pad0: 0, _pad1: 0, _pad2: 0 },
+        );
+        self.bind(
+            node,
+            &self.kernels.add_tensors_pipeline.get_bind_group_layout(0),
+            &[&u, src, dst],
+        )
+    }
+
     /// Bind group that sums the per-group dgamma partials of `grad` into `grad` itself
     fn gamma_sum(&self, grad: &GpuBuffer, node: &str) -> BindGroup {
         self.bind(
             node,
             &self.kernels.column_sum_pipeline.get_bind_group_layout(0),
             &[&self.gamma_sum_uniform, &self.norm_partials.buffer, &grad.buffer],
+        )
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Looped depth: one node per uniform, so a call site names the arithmetic it bakes.
+    // -----------------------------------------------------------------------------------------
+
+    fn loop_inject_index_of(&self) -> Option<usize> {
+        self.config.loop_inject_index()
+    }
+
+    fn loop_scalars(&self, node: &str) -> &wgpu::Buffer {
+        &self
+            .loop_gates
+            .unwrap_or_else(|| panic!("{node} asks for the loop scalars on a dense model"))
+            .val
+            .buffer
+    }
+
+    fn loop_raw_buf(&self, node: &str) -> &wgpu::Buffer {
+        &self
+            .loop_raw
+            .unwrap_or_else(|| panic!("{node} asks for the loop gradient on a dense model"))
+            .buffer
+    }
+
+    fn loop_uniform(&self, node: &str, idx: u32, mode: u32) -> wgpu::Buffer {
+        self.uniform(
+            node,
+            &LoopUniforms {
+                count_vec4: ((self.b_s * self.config.hidden_dim) / 4) as u32,
+                idx,
+                mode,
+                _pad: 0,
+            },
+        )
+    }
+
+    /// `dst = a + k * b`, `k` from the loop scalar at `idx`.
+    fn scaled_add_bg(
+        &self,
+        node: &str,
+        idx: u32,
+        mode: u32,
+        a: &wgpu::Buffer,
+        b: &wgpu::Buffer,
+        dst: &wgpu::Buffer,
+    ) -> BindGroup {
+        let u = self.loop_uniform(node, idx, mode);
+        self.bind(
+            node,
+            &self.kernels.loop_scaled_add_pipeline.get_bind_group_layout(0),
+            &[&u, self.loop_scalars(node), a, b, dst],
+        )
+    }
+
+    /// `dst = k * src`, `k` from the loop scalar at `idx` (modes 0, 1 and 2 of `LOOP_SCALE_WGSL`).
+    fn loop_scale_bg(
+        &self,
+        node: &str,
+        idx: u32,
+        mode: u32,
+        src: &wgpu::Buffer,
+        dst: &wgpu::Buffer,
+    ) -> BindGroup {
+        let u = self.loop_uniform(node, idx, mode);
+        self.bind(
+            node,
+            &self.kernels.loop_scale_pipeline.get_bind_group_layout(0),
+            &[&u, self.loop_scalars(node), src, dst],
+        )
+    }
+
+    /// `z = w * e + (1 - w) * h`.
+    fn blend_bg(
+        &self,
+        node: &str,
+        idx: u32,
+        e: &wgpu::Buffer,
+        h: &wgpu::Buffer,
+        z: &wgpu::Buffer,
+    ) -> BindGroup {
+        let u = self.loop_uniform(node, idx, 0);
+        self.bind(
+            node,
+            &self.kernels.loop_blend_pipeline.get_bind_group_layout(0),
+            &[&u, self.loop_scalars(node), e, h, z],
+        )
+    }
+
+    /// `raw[idx] += <a, b>`.
+    fn dot_bg(&self, node: &str, idx: u32, a: &wgpu::Buffer, b: &wgpu::Buffer) -> BindGroup {
+        let u = self.loop_uniform(node, idx, 0);
+        self.bind(
+            node,
+            &self.kernels.loop_dot_pipeline.get_bind_group_layout(0),
+            &[&u, self.loop_raw_buf(node), a, b],
+        )
+    }
+
+    /// `raw[inject] += <dz, e - h>`.
+    fn blend_dot_bg(
+        &self,
+        node: &str,
+        idx: u32,
+        dz: &wgpu::Buffer,
+        e: &wgpu::Buffer,
+        h: &wgpu::Buffer,
+    ) -> BindGroup {
+        let u = self.loop_uniform(node, idx, 0);
+        self.bind(
+            node,
+            &self.kernels.loop_blend_dot_pipeline.get_bind_group_layout(0),
+            &[&u, self.loop_raw_buf(node), dz, e, h],
         )
     }
 }
@@ -204,8 +361,8 @@ struct GlobalTensors<'a> {
 }
 
 /// Activations of one block, sized from the config. Naming stays per layer so the profiler
-/// and the VRAM report stay attributable.
-fn allocate_activations(ctx: &Prebake, l: usize) -> LayerActivations {
+/// and the VRAM report stay attributable; a loop pass adds its own index to the name.
+fn allocate_activations(ctx: &Prebake, tag: &str) -> LayerActivations {
     let engine = ctx.engine;
     let b_s = ctx.b_s;
     let d = ctx.config.hidden_dim;
@@ -215,27 +372,27 @@ fn allocate_activations(ctx: &Prebake, l: usize) -> LayerActivations {
     let batch_size = ctx.batch_size;
 
     LayerActivations {
-        norm1_out: engine.create_buffer(&format!("l{}_norm1_out", l), b_s * d),
-        rsqrt_norm1: engine.create_buffer(&format!("l{}_rsqrt1", l), b_s),
-        qkv: engine.create_buffer(&format!("l{}_qkv", l), b_s * 3 * d),
-        rsqrt_qk: engine.create_buffer(&format!("l{}_rsqrt_qk", l), b_s * heads * 2),
-        attn_lse: engine.create_buffer(&format!("l{}_attn_lse", l), batch_size * heads * seq),
-        attn_context: engine.create_buffer(&format!("l{}_context", l), b_s * d),
-        attn_proj: engine.create_buffer(&format!("l{}_proj", l), b_s * d),
-        norm2_out: engine.create_buffer(&format!("l{}_norm2_out", l), b_s * d),
-        rsqrt_norm2: engine.create_buffer(&format!("l{}_rsqrt2", l), b_s),
-        gate_up: engine.create_buffer(&format!("l{}_gate_up", l), b_s * 2 * inter),
-        swiglu_out: engine.create_buffer(&format!("l{}_swiglu", l), b_s * inter),
-        mlp_down: engine.create_buffer(&format!("l{}_down", l), b_s * d),
+        norm1_out: engine.create_buffer(&format!("{tag}_norm1_out"), b_s * d),
+        rsqrt_norm1: engine.create_buffer(&format!("{tag}_rsqrt1"), b_s),
+        qkv: engine.create_buffer(&format!("{tag}_qkv"), b_s * 3 * d),
+        rsqrt_qk: engine.create_buffer(&format!("{tag}_rsqrt_qk"), b_s * heads * 2),
+        attn_lse: engine.create_buffer(&format!("{tag}_attn_lse"), batch_size * heads * seq),
+        attn_context: engine.create_buffer(&format!("{tag}_context"), b_s * d),
+        attn_proj: engine.create_buffer(&format!("{tag}_proj"), b_s * d),
+        norm2_out: engine.create_buffer(&format!("{tag}_norm2_out"), b_s * d),
+        rsqrt_norm2: engine.create_buffer(&format!("{tag}_rsqrt2"), b_s),
+        gate_up: engine.create_buffer(&format!("{tag}_gate_up"), b_s * 2 * inter),
+        swiglu_out: engine.create_buffer(&format!("{tag}_swiglu"), b_s * inter),
+        mlp_down: engine.create_buffer(&format!("{tag}_down"), b_s * d),
 
-        d_mlp_down: engine.create_buffer(&format!("l{}_d_down", l), b_s * d),
-        d_swiglu: engine.create_buffer(&format!("l{}_d_swiglu", l), b_s * inter),
-        d_gate_up: engine.create_buffer(&format!("l{}_d_gate_up", l), b_s * 2 * inter),
-        d_norm2_out: engine.create_buffer(&format!("l{}_d_norm2", l), b_s * d),
-        d_attn_proj: engine.create_buffer(&format!("l{}_d_proj", l), b_s * d),
-        d_attn_context: engine.create_buffer(&format!("l{}_d_context", l), b_s * d),
-        d_qkv: engine.create_buffer(&format!("l{}_d_qkv", l), b_s * 3 * d),
-        d_norm1_out: engine.create_buffer(&format!("l{}_d_norm1", l), b_s * d),
+        d_mlp_down: engine.create_buffer(&format!("{tag}_d_down"), b_s * d),
+        d_swiglu: engine.create_buffer(&format!("{tag}_d_swiglu"), b_s * inter),
+        d_gate_up: engine.create_buffer(&format!("{tag}_d_gate_up"), b_s * 2 * inter),
+        d_norm2_out: engine.create_buffer(&format!("{tag}_d_norm2"), b_s * d),
+        d_attn_proj: engine.create_buffer(&format!("{tag}_d_proj"), b_s * d),
+        d_attn_context: engine.create_buffer(&format!("{tag}_d_context"), b_s * d),
+        d_qkv: engine.create_buffer(&format!("{tag}_d_qkv"), b_s * 3 * d),
+        d_norm1_out: engine.create_buffer(&format!("{tag}_d_norm1"), b_s * d),
     }
 }
 
@@ -262,13 +419,21 @@ fn allocate_weights(ctx: &Prebake, l: usize) -> LayerWeights {
 
 /// Weights and every bind group of block `l`: 12 for the forward pass, then the matching
 /// backward nodes in reverse order. Bindings mirror the dispatch order in `forward.rs`.
+///
+/// `in_x` is the block's input and `d_in_x` the buffer that receives the block's input gradient
+/// (the mixed input of the layer on pass 1, the pass boundary's state on every later pass).
+/// `accumulate` is set for a pass below the highest one: the four weight-gradient GEMMs and the
+/// two norm-gain reductions then write into the shared scratch and add themselves into the
+/// parameter, so the shared block's gradient is the sum over passes instead of the last pass.
 fn prebake_layer(
     ctx: &Prebake,
-    l: usize,
+    tag: &str,
+    weights: &LayerWeights,
     acts: &LayerActivations,
-    mix: &GpuBuffer,
-    d_mix: &GpuBuffer,
-) -> (LayerWeights, LayerBindGroups) {
+    in_x: &wgpu::Buffer,
+    d_in_x: &wgpu::Buffer,
+    accumulate: bool,
+) -> LayerBindGroups {
     let dev = &ctx.engine.device;
     let kernels = ctx.kernels;
     let b_s = ctx.b_s;
@@ -280,16 +445,14 @@ fn prebake_layer(
     let eps = ctx.config.eps;
     let batch_size = ctx.batch_size;
 
-    let weights = allocate_weights(ctx, l);
-
     // Every block reads the depth-mixed stream, and its input gradient lands in a
     // dedicated buffer that the mixing scatter then distributes to all sources.
-    let cur_x_buffer = &mix.buffer;
-    let prev_d_x_buffer = &d_mix.buffer;
+    let cur_x_buffer = in_x;
+    let prev_d_x_buffer = d_in_x;
 
     // 1. RMSNorm 1 Forward
     let norm1_fwd = ctx.normalise_bg(
-        "norm1_fwd",
+        &format!("{tag}_norm1_fwd"),
         cur_x_buffer,
         &weights.attn_norm.val.buffer,
         &acts.norm1_out.buffer,
@@ -298,7 +461,7 @@ fn prebake_layer(
 
     // 2. QKV Projection Forward: [b_s, d] x [d, 3*d] -> [b_s, 3*d]
     let qkv_fwd = ctx.gemm_fwd_bg(
-        "qkv_fwd",
+        &format!("{tag}_qkv_fwd"),
         d,
         3 * d,
         &acts.norm1_out.buffer,
@@ -307,7 +470,7 @@ fn prebake_layer(
     );
 
     // 3. RoPE Forward
-    let u_rope_fwd = make_uniform_buf(dev, "u_rope_fwd", &RoPEUniforms {
+    let u_rope_fwd = make_uniform_buf(dev, &format!("u_{tag}_rope_fwd"), &RoPEUniforms {
         batch_seq: b_s as u32,
         num_heads: heads as u32,
         head_dim: head_d as u32,
@@ -320,12 +483,12 @@ fn prebake_layer(
     let rope_fwd = make_bind_group(
         dev,
         &kernels.rope_pipeline.get_bind_group_layout(0),
-        "rope_fwd_bg",
+        &format!("{tag}_rope_fwd_bg"),
         &[&u_rope_fwd, &acts.qkv.buffer],
     );
 
     // 3b. QK-Norm (after RoPE; see QK_NORM_FORWARD_WGSL)
-    let u_qk_norm = make_uniform_buf(dev, "u_qk_norm", &QkNormUniforms {
+    let u_qk_norm = make_uniform_buf(dev, &format!("u_{tag}_qk_norm"), &QkNormUniforms {
         batch_seq: b_s as u32,
         num_heads: heads as u32,
         head_dim: head_d as u32,
@@ -334,20 +497,20 @@ fn prebake_layer(
     let qk_norm_fwd = make_bind_group(
         dev,
         &kernels.qk_norm_forward_pipeline_for(head_d).get_bind_group_layout(0),
-        "qk_norm_fwd_bg",
+        &format!("{tag}_qk_norm_fwd_bg"),
         &[&u_qk_norm, &acts.qkv.buffer, &acts.rsqrt_qk.buffer],
     );
     let qk_norm_bwd = make_bind_group(
         dev,
         &kernels.qk_norm_backward_pipeline_for(head_d).get_bind_group_layout(0),
-        "qk_norm_bwd_bg",
+        &format!("{tag}_qk_norm_bwd_bg"),
         &[&u_qk_norm, &acts.qkv.buffer, &acts.rsqrt_qk.buffer, &acts.d_qkv.buffer],
     );
 
     // 4. Attention Forward
     let mscale = ctx.config.attention_mscale as u32;
     let window = ctx.config.attention_window() as u32;
-    let u_attn_fwd = make_uniform_buf(dev, "u_attn_fwd", &AttnUniforms {
+    let u_attn_fwd = make_uniform_buf(dev, &format!("u_{tag}_attn_fwd"), &AttnUniforms {
         batch_size: batch_size as u32,
         seq_len: seq as u32,
         num_heads: heads as u32,
@@ -360,13 +523,13 @@ fn prebake_layer(
     let attn_fwd = make_bind_group(
         dev,
         &kernels.attn_forward_pipeline_for(head_d).get_bind_group_layout(0),
-        "attn_fwd_bg",
+        &format!("{tag}_attn_fwd_bg"),
         &[&u_attn_fwd, &acts.qkv.buffer, &acts.attn_context.buffer, &acts.attn_lse.buffer],
     );
 
     // 5. Out Projection Forward: [b_s, d] x [d, d] -> [b_s, d]
     let out_fwd = ctx.gemm_fwd_bg(
-        "out_fwd",
+        &format!("{tag}_out_fwd"),
         d,
         d,
         &acts.attn_context.buffer,
@@ -375,11 +538,11 @@ fn prebake_layer(
     );
 
     // 6. Residual 1 Forward: attn_proj += cur_x
-    let residual1_fwd = ctx.residual_bg("res1_fwd", cur_x_buffer, &acts.attn_proj.buffer);
+    let residual1_fwd = ctx.residual_bg(&format!("{tag}_res1_fwd"), cur_x_buffer, &acts.attn_proj.buffer);
 
     // 7. RMSNorm 2 Forward
     let norm2_fwd = ctx.normalise_bg(
-        "norm2_fwd",
+        &format!("{tag}_norm2_fwd"),
         &acts.attn_proj.buffer,
         &weights.mlp_norm.val.buffer,
         &acts.norm2_out.buffer,
@@ -388,7 +551,7 @@ fn prebake_layer(
 
     // 8. Fused Gate-Up Forward: [b_s, d] x [d, 2*inter] -> [b_s, 2*inter]
     let gate_up_fwd = ctx.gemm_fwd_bg(
-        "gate_up_fwd",
+        &format!("{tag}_gate_up_fwd"),
         d,
         2 * inter,
         &acts.norm2_out.buffer,
@@ -397,7 +560,7 @@ fn prebake_layer(
     );
 
     // 9. Fused SwiGLU Forward
-    let u_swiglu_fwd = make_uniform_buf(dev, "u_swiglu_fwd", &SwiGLUUniforms {
+    let u_swiglu_fwd = make_uniform_buf(dev, &format!("u_{tag}_swiglu_fwd"), &SwiGLUUniforms {
         rows: b_s as u32,
         inter_dim_vec4: (inter / 4) as u32,
         _pad0: 0,
@@ -406,13 +569,13 @@ fn prebake_layer(
     let swiglu_fwd = make_bind_group(
         dev,
         &kernels.swiglu_forward_pipeline.get_bind_group_layout(0),
-        "swiglu_fwd_bg",
+        &format!("{tag}_swiglu_fwd_bg"),
         &[&u_swiglu_fwd, &acts.gate_up.buffer, &acts.swiglu_out.buffer],
     );
 
     // 10. Down Projection Forward: [b_s, inter] x [inter, d] -> [b_s, d]
     let down_fwd = ctx.gemm_fwd_bg(
-        "down_fwd",
+        &format!("{tag}_down_fwd"),
         inter,
         d,
         &acts.swiglu_out.buffer,
@@ -421,25 +584,39 @@ fn prebake_layer(
     );
 
     // 11. Residual 2 Forward: mlp_down += attn_proj
-    let residual2_fwd = ctx.residual_bg("res2_fwd", &acts.attn_proj.buffer, &acts.mlp_down.buffer);
+    let residual2_fwd = ctx.residual_bg(&format!("{tag}_res2_fwd"), &acts.attn_proj.buffer, &acts.mlp_down.buffer);
 
     // -----------------------------------------------------------------
     // BACKWARD PASS BIND GROUPS
     // -----------------------------------------------------------------
 
+    // The four weight gradients and the two norm gains of a pass below the highest one land in
+    // the shared scratch and are added into the parameter afterwards.
+    let (down_db, gate_up_db, out_db, qkv_db) = if accumulate {
+        let scratch = &ctx.db_scratch.buffer;
+        (scratch, scratch, scratch, scratch)
+    } else {
+        (
+            &weights.w_down.grad.buffer,
+            &weights.w_gate_up.grad.buffer,
+            &weights.w_o.grad.buffer,
+            &weights.w_qkv.grad.buffer,
+        )
+    };
+
     // 12. Down Projection Backward B: d_w_down = swiglu_out^T x d_mlp_down
     let down_bwd_b = ctx.gemm_bwd_b_bg(
-        "down_bwd_b",
+        &format!("{tag}_down_bwd_b"),
         inter,
         d,
         &acts.swiglu_out.buffer,
         &acts.d_mlp_down.buffer,
-        &weights.w_down.grad.buffer,
+        down_db,
     );
 
     // 13. Down Projection Backward A: d_swiglu = d_mlp_down x w_down^T
     let down_bwd_a = ctx.gemm_bwd_a_bg(
-        "down_bwd_a",
+        &format!("{tag}_down_bwd_a"),
         inter,
         d,
         &acts.d_mlp_down.buffer,
@@ -448,7 +625,7 @@ fn prebake_layer(
     );
 
     // 14. Fused SwiGLU Backward
-    let u_swiglu_bwd = make_uniform_buf(dev, "u_swiglu_bwd", &SwiGLUUniforms {
+    let u_swiglu_bwd = make_uniform_buf(dev, &format!("u_{tag}_swiglu_bwd"), &SwiGLUUniforms {
         rows: b_s as u32,
         inter_dim_vec4: (inter / 4) as u32,
         _pad0: 0,
@@ -457,23 +634,23 @@ fn prebake_layer(
     let swiglu_bwd = make_bind_group(
         dev,
         &kernels.swiglu_backward_pipeline.get_bind_group_layout(0),
-        "swiglu_bwd_bg",
+        &format!("{tag}_swiglu_bwd_bg"),
         &[&u_swiglu_bwd, &acts.d_swiglu.buffer, &acts.gate_up.buffer, &acts.d_gate_up.buffer],
     );
 
     // 15. Fused Gate-Up Backward B: d_w_gate_up = norm2_out^T x d_gate_up
     let gate_up_bwd_b = ctx.gemm_bwd_b_bg(
-        "gate_up_bwd_b",
+        &format!("{tag}_gate_up_bwd_b"),
         d,
         2 * inter,
         &acts.norm2_out.buffer,
         &acts.d_gate_up.buffer,
-        &weights.w_gate_up.grad.buffer,
+        gate_up_db,
     );
 
     // 16. Fused Gate-Up Backward A: d_norm2_out = d_gate_up x w_gate_up^T
     let gate_up_bwd_a = ctx.gemm_bwd_a_bg(
-        "gate_up_bwd_a",
+        &format!("{tag}_gate_up_bwd_a"),
         d,
         2 * inter,
         &acts.d_gate_up.buffer,
@@ -483,31 +660,43 @@ fn prebake_layer(
 
     // 17. RMSNorm 2 Backward
     let norm2_bwd = ctx.normalise_bwd_bg(
-        "norm2_bwd",
+        &format!("{tag}_norm2_bwd"),
         &acts.d_norm2_out.buffer,
         &acts.attn_proj.buffer,
         &weights.mlp_norm.val.buffer,
         &acts.rsqrt_norm2.buffer,
         &acts.d_attn_proj.buffer,
     );
-    let norm2_gamma_sum = ctx.gamma_sum(&weights.mlp_norm.grad, "norm2_gamma_sum");
+    let norm2_gamma_sum = if accumulate {
+        ctx.gamma_sum(ctx.gamma_scratch, &format!("{tag}_norm2_gamma_sum"))
+    } else {
+        ctx.gamma_sum(&weights.mlp_norm.grad, &format!("{tag}_norm2_gamma_sum"))
+    };
+    let norm2_gamma_add = accumulate.then(|| {
+        ctx.add_vec_bg(
+            &format!("{tag}_norm2_gamma_add"),
+            (d / 4) as u32,
+            &ctx.gamma_scratch.buffer,
+            &weights.mlp_norm.grad.buffer,
+        )
+    });
 
     // 18. Residual Backward 2: d_attn_proj += d_mlp_down
-    let residual_bwd2 = ctx.residual_bg("res_bwd2", &acts.d_mlp_down.buffer, &acts.d_attn_proj.buffer);
+    let residual_bwd2 = ctx.residual_bg(&format!("{tag}_res_bwd2"), &acts.d_mlp_down.buffer, &acts.d_attn_proj.buffer);
 
     // 19. Out Projection Backward B: d_w_o = attn_context^T x d_attn_proj
     let out_bwd_b = ctx.gemm_bwd_b_bg(
-        "out_bwd_b",
+        &format!("{tag}_out_bwd_b"),
         d,
         d,
         &acts.attn_context.buffer,
         &acts.d_attn_proj.buffer,
-        &weights.w_o.grad.buffer,
+        out_db,
     );
 
     // 20. Out Projection Backward A: d_attn_context = d_attn_proj x w_o^T
     let out_bwd_a = ctx.gemm_bwd_a_bg(
-        "out_bwd_a",
+        &format!("{tag}_out_bwd_a"),
         d,
         d,
         &acts.d_attn_proj.buffer,
@@ -516,7 +705,7 @@ fn prebake_layer(
     );
 
     // 21. Attention Backward
-    let u_attn_bwd = make_uniform_buf(dev, "u_attn_bwd", &AttnUniforms {
+    let u_attn_bwd = make_uniform_buf(dev, &format!("u_{tag}_attn_bwd"), &AttnUniforms {
         batch_size: batch_size as u32,
         seq_len: seq as u32,
         num_heads: heads as u32,
@@ -531,13 +720,13 @@ fn prebake_layer(
     let attn_bwd_q = make_bind_group(
         dev,
         &kernels.attn_backward_dq_pipeline_for(head_d).get_bind_group_layout(0),
-        "attn_bwd_q_bg",
+        &format!("{tag}_attn_bwd_q_bg"),
         &[&u_attn_bwd, &acts.d_attn_context.buffer, &acts.qkv.buffer, &acts.attn_context.buffer, &acts.attn_lse.buffer, &acts.d_qkv.buffer],
     );
     let attn_bwd_k = make_bind_group(
         dev,
         &kernels.attn_backward_dk_pipeline_for(head_d).get_bind_group_layout(0),
-        "attn_bwd_k_bg",
+        &format!("{tag}_attn_bwd_k_bg"),
         &[&u_attn_bwd, &acts.d_attn_context.buffer, &acts.qkv.buffer, &acts.attn_context.buffer, &acts.attn_lse.buffer, &acts.d_qkv.buffer],
     );
     // The fused dK+dV pass (`CAUSAL_ATTN_BACKWARD_DKV_WGSL`) declares exactly these six bindings
@@ -549,12 +738,12 @@ fn prebake_layer(
     let attn_bwd_v = make_bind_group(
         dev,
         &kernels.attn_backward_dv_pipeline_for(head_d).get_bind_group_layout(0),
-        "attn_bwd_v_bg",
+        &format!("{tag}_attn_bwd_v_bg"),
         &[&u_attn_bwd, &acts.d_attn_context.buffer, &acts.qkv.buffer, &acts.attn_lse.buffer, &acts.d_qkv.buffer],
     );
 
     // 22. RoPE Backward: sign = -1.0
-    let u_rope_bwd = make_uniform_buf(dev, "u_rope_bwd", &RoPEUniforms {
+    let u_rope_bwd = make_uniform_buf(dev, &format!("u_{tag}_rope_bwd"), &RoPEUniforms {
         batch_seq: b_s as u32,
         num_heads: heads as u32,
         head_dim: head_d as u32,
@@ -569,23 +758,23 @@ fn prebake_layer(
     let rope_bwd = make_bind_group(
         dev,
         &kernels.rope_pipeline.get_bind_group_layout(0),
-        "rope_bwd_bg",
+        &format!("{tag}_rope_bwd_bg"),
         &[&u_rope_bwd, &acts.d_qkv.buffer],
     );
 
     // 23. QKV Projection Backward B: d_w_qkv = norm1_out^T x d_qkv
     let qkv_bwd_b = ctx.gemm_bwd_b_bg(
-        "qkv_bwd_b",
+        &format!("{tag}_qkv_bwd_b"),
         d,
         3 * d,
         &acts.norm1_out.buffer,
         &acts.d_qkv.buffer,
-        &weights.w_qkv.grad.buffer,
+        qkv_db,
     );
 
     // 24. QKV Projection Backward A: d_norm1_out = d_qkv x w_qkv^T
     let qkv_bwd_a = ctx.gemm_bwd_a_bg(
-        "qkv_bwd_a",
+        &format!("{tag}_qkv_bwd_a"),
         d,
         3 * d,
         &acts.d_qkv.buffer,
@@ -595,19 +784,42 @@ fn prebake_layer(
 
     // 25. RMSNorm 1 Backward
     let norm1_bwd = ctx.normalise_bwd_bg(
-        "norm1_bwd",
+        &format!("{tag}_norm1_bwd"),
         &acts.d_norm1_out.buffer,
         cur_x_buffer,
         &weights.attn_norm.val.buffer,
         &acts.rsqrt_norm1.buffer,
         prev_d_x_buffer,
     );
-    let norm1_gamma_sum = ctx.gamma_sum(&weights.attn_norm.grad, "norm1_gamma_sum");
+    let norm1_gamma_sum = if accumulate {
+        ctx.gamma_sum(ctx.gamma_scratch, &format!("{tag}_norm1_gamma_sum"))
+    } else {
+        ctx.gamma_sum(&weights.attn_norm.grad, &format!("{tag}_norm1_gamma_sum"))
+    };
+    let norm1_gamma_add = accumulate.then(|| {
+        ctx.add_vec_bg(
+            &format!("{tag}_norm1_gamma_add"),
+            (d / 4) as u32,
+            &ctx.gamma_scratch.buffer,
+            &weights.attn_norm.grad.buffer,
+        )
+    });
 
     // 26. Residual Backward 1: prev_d_x += d_attn_proj
-    let residual_bwd1 = ctx.residual_bg("res_bwd1", &acts.d_attn_proj.buffer, prev_d_x_buffer);
+    let residual_bwd1 = ctx.residual_bg(&format!("{tag}_res_bwd1"), &acts.d_attn_proj.buffer, prev_d_x_buffer);
 
-    let bind_groups = LayerBindGroups {
+    let (down_bwd_add, gate_up_bwd_add, out_bwd_add, qkv_bwd_add) = if accumulate {
+        (
+            Some(ctx.add_vec_bg(&format!("{tag}_down_bwd_add"), (inter * d / 4) as u32, &ctx.db_scratch.buffer, &weights.w_down.grad.buffer)),
+            Some(ctx.add_vec_bg(&format!("{tag}_gate_up_bwd_add"), (d * 2 * inter / 4) as u32, &ctx.db_scratch.buffer, &weights.w_gate_up.grad.buffer)),
+            Some(ctx.add_vec_bg(&format!("{tag}_out_bwd_add"), (d * d / 4) as u32, &ctx.db_scratch.buffer, &weights.w_o.grad.buffer)),
+            Some(ctx.add_vec_bg(&format!("{tag}_qkv_bwd_add"), (d * 3 * d / 4) as u32, &ctx.db_scratch.buffer, &weights.w_qkv.grad.buffer)),
+        )
+    } else {
+        (None, None, None, None)
+    };
+
+    LayerBindGroups {
         norm1_fwd,
         qkv_fwd,
         rope_fwd,
@@ -640,9 +852,364 @@ fn prebake_layer(
         norm1_bwd,
         norm1_gamma_sum,
         residual_bwd1,
+        down_bwd_add,
+        gate_up_bwd_add,
+        out_bwd_add,
+        qkv_bwd_add,
+        norm1_gamma_add,
+        norm2_gamma_add,
+    }
+}
+
+/// The nodes a gated pass adds to `prebake_layer`'s graph, for the 1-based `pass` of `layer`.
+///
+/// A gated residual is `x + alpha * f(x)` with the *raw* `f(x)` kept, because the gate's gradient
+/// is `<dL/dx, f(x)>`: the projection therefore lands in its own buffer and the sum is formed
+/// after it, and the two projection backwards read `alpha` times the residual's gradient.
+fn prebake_gates(
+    ctx: &Prebake,
+    tag: &str,
+    weights: &LayerWeights,
+    acts: &LayerActivations,
+    pass: &LoopPass,
+    in_x: &wgpu::Buffer,
+    attn_idx: usize,
+    ff_idx: usize,
+    accumulate: bool,
+) -> GatedNodes {
+    let d = ctx.config.hidden_dim;
+    let inter = ctx.config.intermediate_dim;
+    let proj_raw = pass.proj_raw.as_ref().expect("a gated pass has a raw projection buffer");
+    let down_raw = pass.down_raw.as_ref().expect("a gated pass has a raw down buffer");
+    let d_down = pass.d_down.as_ref().expect("a gated pass has a scaled down gradient");
+    let d_proj = pass.d_proj.as_ref().expect("a gated pass has a scaled projection gradient");
+
+    // Forward: the projections land in their own buffers and the residuals sum them in.
+    let out_fwd = ctx.gemm_fwd_bg(
+        &format!("{tag}_out_fwd_raw"),
+        d,
+        d,
+        &acts.attn_context.buffer,
+        &weights.w_o.val.buffer,
+        &proj_raw.buffer,
+    );
+    let residual1 = ctx.scaled_add_bg(
+        &format!("{tag}_res1_gated"),
+        attn_idx as u32,
+        0,
+        in_x,
+        &proj_raw.buffer,
+        &acts.attn_proj.buffer,
+    );
+    let down_fwd = ctx.gemm_fwd_bg(
+        &format!("{tag}_down_fwd_raw"),
+        inter,
+        d,
+        &acts.swiglu_out.buffer,
+        &weights.w_down.val.buffer,
+        &down_raw.buffer,
+    );
+    let residual2 = ctx.scaled_add_bg(
+        &format!("{tag}_res2_gated"),
+        ff_idx as u32,
+        0,
+        &acts.attn_proj.buffer,
+        &down_raw.buffer,
+        &acts.mlp_down.buffer,
+    );
+
+    // Backward: the gate dots, the two scaled copies the projections read.
+    let d_down_scale = ctx.loop_scale_bg(
+        &format!("{tag}_d_down_scale"),
+        ff_idx as u32,
+        0,
+        &acts.d_mlp_down.buffer,
+        &d_down.buffer,
+    );
+    let d_proj_scale = ctx.loop_scale_bg(
+        &format!("{tag}_d_proj_scale"),
+        attn_idx as u32,
+        0,
+        &acts.d_attn_proj.buffer,
+        &d_proj.buffer,
+    );
+    // The same target rule the ungated node follows: the parameter's gradient on the highest
+    // pass, the shared scratch on every pass below it. One `*_bwd_add` per pass then folds it in,
+    // whichever of the two variants ran.
+    let down_db = if accumulate { &ctx.db_scratch.buffer } else { &weights.w_down.grad.buffer };
+    let out_db = if accumulate { &ctx.db_scratch.buffer } else { &weights.w_o.grad.buffer };
+    let down_bwd_b = ctx.gemm_bwd_b_bg(
+        &format!("{tag}_down_bwd_b_gated"),
+        inter,
+        d,
+        &acts.swiglu_out.buffer,
+        &d_down.buffer,
+        down_db,
+    );
+    let down_bwd_a = ctx.gemm_bwd_a_bg(
+        &format!("{tag}_down_bwd_a_gated"),
+        inter,
+        d,
+        &d_down.buffer,
+        &weights.w_down.val.buffer,
+        &acts.d_swiglu.buffer,
+    );
+    let out_bwd_b = ctx.gemm_bwd_b_bg(
+        &format!("{tag}_out_bwd_b_gated"),
+        d,
+        d,
+        &acts.attn_context.buffer,
+        &d_proj.buffer,
+        out_db,
+    );
+    let out_bwd_a = ctx.gemm_bwd_a_bg(
+        &format!("{tag}_out_bwd_a_gated"),
+        d,
+        d,
+        &d_proj.buffer,
+        &weights.w_o.val.buffer,
+        &acts.d_attn_context.buffer,
+    );
+    let gate_ff_dot = ctx.dot_bg(
+        &format!("{tag}_gate_ff_dot"),
+        ff_idx as u32,
+        &acts.d_mlp_down.buffer,
+        &down_raw.buffer,
+    );
+    let gate_attn_dot = ctx.dot_bg(
+        &format!("{tag}_gate_attn_dot"),
+        attn_idx as u32,
+        &acts.d_attn_proj.buffer,
+        &proj_raw.buffer,
+    );
+
+    GatedNodes {
+        out_fwd,
+        residual1,
+        down_fwd,
+        residual2,
+        d_down_scale,
+        d_proj_scale,
+        down_bwd_b,
+        down_bwd_a,
+        out_bwd_b,
+        out_bwd_a,
+        gate_ff_dot,
+        gate_attn_dot,
+    }
+}
+
+/// The nodes one pass boundary adds: the parameter-free norm, the blend, and the three gradients
+/// that leave the pass. `prev_out` is the state the previous pass produced, `dz` this pass's
+/// block-input gradient and `d_prev` the buffer the previous pass reads as its output gradient.
+fn prebake_entry(
+    ctx: &Prebake,
+    tag: &str,
+    config: &ModelConfig,
+    pass: &LoopPass,
+    prev_out: &wgpu::Buffer,
+    x_embed: &wgpu::Buffer,
+    dz: &wgpu::Buffer,
+    d_prev: &wgpu::Buffer,
+) -> LoopEntryNodes {
+    let ones = ctx.ones_gamma.expect("a looped model owns the ones gain").buffer.clone();
+    let h_norm = pass.h_norm.as_ref();
+    let inject_idx = config.loop_inject_index();
+    // Only a pass with the boundary norm has an `1/rms` to read; the norm and its backward are
+    // the two nodes that use it, and both are conditional on the same flag.
+    let rsqrt_bound = pass.rsqrt_bound.as_ref();
+
+    let boundary_fwd = match (h_norm, rsqrt_bound) {
+        (Some(h), Some(rsqrt)) => Some(ctx.normalise_bg(
+            &format!("{tag}_boundary_fwd"),
+            prev_out,
+            &ones,
+            &h.buffer,
+            &rsqrt.buffer,
+        )),
+        _ => None,
     };
 
-    (weights, bind_groups)
+    // What the blend mixes the input with: the boundary norm's output when that ran, the
+    // previous pass's state itself when the loop reinjects without normalising.
+    let blend_h: &wgpu::Buffer = match h_norm {
+        Some(h) => &h.buffer,
+        None => prev_out,
+    };
+
+    let blend = match inject_idx {
+        Some(idx) => Some(ctx.blend_bg(
+            &format!("{tag}_blend"),
+            idx as u32,
+            x_embed,
+            blend_h,
+            &pass.z.as_ref().expect("an injected pass has z").buffer,
+        )),
+        None => None,
+    };
+
+    let embed_bwd = match (&pass.d_embed_scale, ctx.loop_inject_index_of()) {
+        (Some(scaled), Some(_)) => Some(ctx.bind(
+            &format!("{tag}_embed_bwd"),
+            &ctx.kernels.embedding_backward_pipeline.get_bind_group_layout(0),
+            &[&ctx.embed_bwd_uniform, &ctx.input_buf.buffer, &scaled.buffer, &ctx.embed.grad.buffer],
+        )),
+        _ => None,
+    };
+
+    // The boundary norm's backward reads `(1 - w) * dz` when the input was re-injected and `dz`
+    // itself when it was not: the norm is the last thing between the pass and the previous one,
+    // so it is always the node that writes the previous pass's output gradient.
+    let boundary_bwd = rsqrt_bound.map(|rsqrt| {
+        let dy = match &pass.dz_scaled {
+            Some(scaled) => &scaled.buffer,
+            None => dz,
+        };
+        ctx.normalise_bwd_bg(
+            &format!("{tag}_boundary_bwd"),
+            dy,
+            prev_out,
+            &ones,
+            &rsqrt.buffer,
+            d_prev,
+        )
+    });
+
+    match inject_idx {
+        Some(idx) => {
+            let handoff = match &pass.dz_scaled {
+                // `(1 - w) * dz` goes to the norm's backward through the scaled buffer.
+                Some(scaled) => {
+                    ctx.loop_scale_bg(&format!("{tag}_dz_scale"), idx as u32, 1, dz, &scaled.buffer)
+                }
+                // No boundary norm: `(1 - w) * dz` is the previous pass's output gradient.
+                None => ctx.loop_scale_bg(&format!("{tag}_dz_scale"), idx as u32, 1, dz, d_prev),
+            };
+            LoopEntryNodes {
+                boundary_fwd,
+                blend,
+                blend_dot: Some(ctx.blend_dot_bg(
+                    &format!("{tag}_blend_dot"),
+                    idx as u32,
+                    dz,
+                    x_embed,
+                    blend_h,
+                )),
+                embed_scale: Some(ctx.loop_scale_bg(
+                    &format!("{tag}_embed_scale"),
+                    idx as u32,
+                    0,
+                    dz,
+                    &pass.d_embed_scale.as_ref().expect("an injected pass scatters w*dz").buffer,
+                )),
+                embed_bwd,
+                handoff: Some(handoff),
+                boundary_bwd,
+            }
+        }
+        // Boundary norm without re-injection: the norm's backward reads `dz` itself, so there is
+        // nothing to scale and no hand-off node.
+        None => LoopEntryNodes {
+            boundary_fwd,
+            blend,
+            blend_dot: None,
+            embed_scale: None,
+            embed_bwd: None,
+            handoff: None,
+            boundary_bwd,
+        },
+    }
+}
+
+/// One application of a block beyond the first: its activations, its nodes, the gate nodes when
+/// the pass is gated and the boundary nodes when the pass has any.
+///
+/// This is where "shared weights, separate activations" is decided: `weights` is the block's one
+/// set of six parameters, and everything this function allocates is activation.
+#[allow(clippy::too_many_arguments)]
+fn build_loop_pass(
+    ctx: &Prebake,
+    tag: &str,
+    l: usize,
+    p: usize,
+    weights: &LayerWeights,
+    first_acts: &LayerActivations,
+    prev_out: &wgpu::Buffer,
+    prev_d_out: &wgpu::Buffer,
+) -> (LoopPass, PassBindGroups) {
+    let engine = ctx.engine;
+    let b_s = ctx.b_s;
+    let d = ctx.config.hidden_dim;
+    let config = ctx.config;
+    let spec = config.loop_spec();
+    let gated = config.loop_attn_index(l, p).is_some() && config.loop_ff_index(l, p).is_some();
+    let inject = spec.input_inject;
+    let boundary = spec.boundary_norm;
+    let acts = allocate_activations(ctx, tag);
+    let at = |what: &str| engine.create_buffer(&format!("{tag}_{what}"), b_s * d);
+
+    let pass = LoopPass {
+        acts,
+        z: inject.then(|| at("z")),
+        h_norm: boundary.then(|| at("h_norm")),
+        rsqrt_bound: boundary.then(|| engine.create_buffer(&format!("{tag}_rsqrt_bound"), b_s)),
+        proj_raw: gated.then(|| at("proj_raw")),
+        down_raw: gated.then(|| at("down_raw")),
+        dz: (inject || boundary).then(|| at("dz")),
+        dz_scaled: (inject && boundary).then(|| at("dz_scaled")),
+        d_embed_scale: inject.then(|| at("d_embed_scale")),
+        d_down: gated.then(|| at("d_down")),
+        d_proj: gated.then(|| at("d_proj")),
+    };
+
+    // The block input: the blend's output, else the boundary norm's, else the previous pass's
+    // output itself (no copy, and `norm1` reads it where it lies).
+    let in_x: &wgpu::Buffer = match (&pass.z, &pass.h_norm) {
+        (Some(z), _) => &z.buffer,
+        (None, Some(h)) => &h.buffer,
+        (None, None) => prev_out,
+    };
+    // The block-input gradient: its own buffer when the pass boundary still has to transform it,
+    // otherwise straight into the previous pass's output gradient.
+    let d_in_x: &wgpu::Buffer = match &pass.dz {
+        Some(dz) => &dz.buffer,
+        None => prev_d_out,
+    };
+
+    let block = prebake_layer(ctx, tag, weights, &pass.acts, in_x, d_in_x, true);
+    let _ = first_acts;
+
+    let gate = if gated {
+        Some(prebake_gates(
+            ctx,
+            tag,
+            weights,
+            &pass.acts,
+            &pass,
+            in_x,
+            config.loop_attn_index(l, p).expect("gated"),
+            config.loop_ff_index(l, p).expect("gated"),
+            true,
+        ))
+    } else {
+        None
+    };
+
+    let entry = match &pass.dz {
+        Some(dz) => Some(prebake_entry(
+            ctx,
+            tag,
+            config,
+            &pass,
+            prev_out,
+            &ctx.x_embed.buffer,
+            &dz.buffer,
+            prev_d_out,
+        )),
+        None => None,
+    };
+
+    (pass, PassBindGroups { block, gate, entry })
 }
 
 /// One forward and one backward bind group per (layer, source) pair of the depth-mixing
@@ -651,7 +1218,8 @@ fn prebake_mix(
     ctx: &Prebake,
     alpha: &Parameter,
     tensors: &GlobalTensors,
-    acts: &[LayerActivations],
+    outs: &[&wgpu::Buffer],
+    d_outs: &[&wgpu::Buffer],
     mix: &[GpuBuffer],
     d_mix: &[GpuBuffer],
 ) -> (Vec<Vec<BindGroup>>, Vec<Vec<BindGroup>>) {
@@ -666,30 +1234,32 @@ fn prebake_mix(
         let mut bwd_row = Vec::with_capacity(l + 1);
         for j in 0..=l {
             let idx = (l * ctx.config.num_layers + j) as u32;
-            let u_mix = make_uniform_buf(dev, "u_mix", &MixUniforms {
+            let u_mix = make_uniform_buf(dev, &format!("u_mix_l{l}_j{j}"), &MixUniforms {
                 count_vec4,
                 idx,
                 _pad0: 0,
                 _pad1: 0,
             });
 
-            let (src_x, dst_dx) = if j == 0 {
+            // A block's contribution to a later block's input is the output of its *last* pass:
+            // the loop's product is what the next block reads.
+            let (src_x, dst_dx): (&wgpu::Buffer, &wgpu::Buffer) = if j == 0 {
                 (&tensors.x_embed.buffer, &tensors.d_x.buffer)
             } else {
-                (&acts[j - 1].mlp_down.buffer, &acts[j - 1].d_mlp_down.buffer)
+                (outs[j - 1], d_outs[j - 1])
             };
 
             fwd_row.push(make_bind_group(
                 dev,
                 &kernels.mix_axpby_pipeline.get_bind_group_layout(0),
-                "mix_fwd_bg",
+                &format!("mix_l{l}_j{j}_fwd_bg"),
                 &[&u_mix, &alpha.val.buffer, src_x, &mix[l].buffer],
             ));
 
             bwd_row.push(make_bind_group(
                 dev,
                 &kernels.mix_dot_pipeline.get_bind_group_layout(0),
-                "mix_bwd_bg",
+                &format!("mix_l{l}_j{j}_bwd_bg"),
                 &[&u_mix, &alpha.val.buffer, &alpha.grad.buffer, &d_mix[l].buffer, src_x, dst_dx],
             ));
         }
@@ -701,11 +1271,13 @@ fn prebake_mix(
 }
 
 /// Embedding, final norm, LM head and the cross-entropy that ties them together. Reads the
-/// last block's output, so it can only run after every layer exists.
+/// last block's last pass, so it can only run after every layer exists.
 fn prebake_global(
     ctx: &Prebake,
     tensors: &GlobalTensors,
     last_acts: &LayerActivations,
+    pass_outs: &[&GpuBuffer],
+    pass_loss_scalars: &[GpuBuffer],
 ) -> GlobalBindGroups {
     let dev = &ctx.engine.device;
     let kernels = ctx.kernels;
@@ -793,17 +1365,11 @@ fn prebake_global(
     let final_norm_gamma_sum = ctx.gamma_sum(&tensors.final_norm.grad, "final_norm_gamma_sum");
 
     // 8. Embedding Backward
-    let u_embed_bwd = make_uniform_buf(dev, "u_embed_bwd", &EmbeddingBackwardUniforms {
-        num_tokens: b_s as u32,
-        dim: d as u32,
-        vocab_size: vocab as u32,
-        _pad: 0,
-    });
     let embed_bwd = make_bind_group(
         dev,
         &kernels.embedding_backward_pipeline.get_bind_group_layout(0),
         "embed_bwd_bg",
-        &[&u_embed_bwd, &tensors.input_buf.buffer, &tensors.d_x.buffer, &tensors.embed.grad.buffer],
+        &[&ctx.embed_bwd_uniform, &tensors.input_buf.buffer, &tensors.d_x.buffer, &tensors.embed.grad.buffer],
     );
 
     // 9. Weight tying. The head stays a parameter with its own buffers, so every node above is
@@ -840,6 +1406,72 @@ fn prebake_global(
         (None, None)
     };
 
+    // 10. The per-pass loss probe and the loop scalars' gradient. Both exist only when the model
+    //     loops; a dense model has one `pass_out` and neither is built.
+    //
+    //     The probe's cross-entropy writes the training `d_logits` buffer, which is dead by the
+    //     time the probe runs (the trainer dispatches it after the backward) and which the next
+    //     step's cross-entropy overwrites anyway. Its loss goes to a dedicated one-float scalar
+    //     per pass, so the passes are readable separately instead of as one sum.
+    let pass_loss = if ctx.config.loop_spec().enabled() && pass_outs.len() == pass_loss_scalars.len() {
+        let x_norm = ctx.pass_loss_x_norm.expect("a looped model has the probe's scratch");
+        let rsqrt = ctx.pass_loss_rsqrt.expect("a looped model has the probe's rsqrt");
+        let probe_logits = ctx.pass_loss_logits.expect("a looped model has the probe's logits");
+        pass_outs
+            .iter()
+            .zip(pass_loss_scalars)
+            .enumerate()
+            .map(|(p, (out, scalar))| {
+                let final_norm = ctx.normalise_bg(
+                    &format!("pass_loss_norm{p}"),
+                    &out.buffer,
+                    &tensors.final_norm.val.buffer,
+                    &x_norm.buffer,
+                    &rsqrt.buffer,
+                );
+                let lm_head = ctx.gemm_fwd_bg(
+                    &format!("pass_loss_lm_head{p}"),
+                    d,
+                    vocab,
+                    &x_norm.buffer,
+                    &tensors.lm_head.val.buffer,
+                    &probe_logits.buffer,
+                );
+                let cross_entropy = make_bind_group(
+                    dev,
+                    &kernels.cross_entropy_layout(vocab),
+                    &format!("pass_loss_ce{p}_bg"),
+                    &[&u_ce, &probe_logits.buffer, &tensors.target_buf.buffer, &tensors.d_logits.buffer, &scalar.buffer],
+                );
+                PassLossNodes { final_norm, lm_head, cross_entropy }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let loop_gate_finalize = ctx.loop_gates.map(|gates| {
+        let u = ctx.uniform(
+            "loop_gate_finalize",
+            &LoopCountUniforms {
+                count: ctx.config.loop_scalar_count() as u32,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            },
+        );
+        ctx.bind(
+            "loop_gate_finalize",
+            &kernels.loop_gate_finalize_pipeline.get_bind_group_layout(0),
+            &[
+                &u,
+                &gates.val.buffer,
+                &ctx.loop_raw.expect("a looped model has a raw gradient").buffer,
+                &gates.grad.buffer,
+            ],
+        )
+    });
+
     GlobalBindGroups {
         embed_fwd,
         final_norm_fwd,
@@ -852,6 +1484,8 @@ fn prebake_global(
         embed_bwd,
         tie_refresh,
         tie_fold,
+        pass_loss,
+        loop_gate_finalize,
     }
 }
 
@@ -896,6 +1530,8 @@ impl PolarisTransformer {
         let b_s = batch_size * config.seq_len;
         let d = config.hidden_dim;
         let vocab = config.vocab_size;
+        let spec = config.loop_spec();
+        let passes = spec.passes();
 
         // 1. Token buffers the trainer uploads into every step
         let dummy_tokens = vec![0u32; b_s];
@@ -928,6 +1564,31 @@ impl PolarisTransformer {
         }
         let alpha = Parameter::new(engine, kernels, &grad_sq, "depth_alpha", alpha_elements, &alpha_init);
 
+        // The loop's scalars, drawn from the recipe's own initial values rather than the random
+        // stream: `w = 0.99` and every gate at `0.5` are what the measurements started from, so
+        // they are part of the arithmetic, not of the seeding.
+        let loop_gates = spec.enabled().then(|| {
+            let mut init = vec![0.0f32; config.loop_scalar_elements()];
+            if let Some(i) = config.loop_inject_index() {
+                init[i] = crate::nn::loop_depth::INJECT_LOGIT_AT_0_99;
+            }
+            for l in 0..config.num_layers {
+                for p in 2..=passes {
+                    for idx in [config.loop_attn_index(l, p), config.loop_ff_index(l, p)].into_iter().flatten() {
+                        init[idx] = crate::nn::loop_depth::GATE_LOGIT_AT_HALF;
+                    }
+                }
+            }
+            Parameter::new(engine, kernels, &grad_sq, "loop_gates", config.loop_scalar_elements(), &init)
+        });
+        let loop_gate_raw = spec.enabled().then(|| {
+            engine.create_buffer("loop_gate_raw", config.loop_scalar_elements())
+        });
+        let ones_gamma = spec.enabled().then(|| {
+            let ones = vec![1.0f32; d];
+            engine.create_buffer_init("loop_ones_gamma", &ones)
+        });
+
         // 3. The depth-mixed residual stream and its gradient, one pair per block
         let mut mix = Vec::with_capacity(config.num_layers);
         let mut d_mix = Vec::with_capacity(config.num_layers);
@@ -946,6 +1607,23 @@ impl PolarisTransformer {
         let d_x = engine.create_buffer("d_x", b_s * d);
         let d_x_head = engine.create_buffer("d_x_head", b_s * d);
 
+        // The per-pass loss probe: one scalar per pass of the last block, plus the scratch its
+        // norm, head and logits row reuse. Only a looped model has them.
+        let pass_loss_scalar: Vec<GpuBuffer> = if spec.enabled() {
+            (1..=passes).map(|p| engine.create_buffer(&format!("pass_loss_scalar_p{p}"), 1)).collect()
+        } else {
+            Vec::new()
+        };
+        let (pass_loss_x_norm, pass_loss_rsqrt, pass_loss_logits) = if spec.enabled() {
+            (
+                Some(engine.create_buffer("pass_loss_x_norm", b_s * d)),
+                Some(engine.create_buffer("pass_loss_rsqrt", b_s)),
+                Some(engine.create_buffer("pass_loss_logits", b_s * vocab)),
+            )
+        } else {
+            (None, None, None)
+        };
+
         let final_norm = Parameter::ones(engine, kernels, &grad_sq, "final_norm", d);
         let lm_head = Parameter::zeros(engine, kernels, &grad_sq, "lm_head", d * vocab);
 
@@ -960,6 +1638,15 @@ impl PolarisTransformer {
             .max()
             .unwrap_or(1);
         let db_split_scratch = engine.create_buffer("db_split_partials", db_partials);
+        // One weight gradient the size of the *largest* hidden matrix, for the passes that must
+        // add instead of store: gate_up is `d x 2*inter`, which is wider than `qkv`'s `d x 3*d`
+        // as soon as `2*inter > 3*d`, and a scratch sized for qkv would overrun it.
+        let db_scratch_elements = [d * 3 * d, d * d, d * 2 * config.intermediate_dim, config.intermediate_dim * d]
+            .into_iter()
+            .max()
+            .unwrap_or(1);
+        let db_scratch = engine.create_buffer("db_accum_scratch", db_scratch_elements);
+        let gamma_scratch = engine.create_buffer("gamma_accum_scratch", d);
         let ctx = Prebake {
             engine,
             kernels,
@@ -969,6 +1656,23 @@ impl PolarisTransformer {
             grad_sq: &grad_sq,
             norm_partials: engine.create_buffer("norm_dgamma_partials", norm_groups * d),
             db_split_scratch: &db_split_scratch,
+            db_scratch: &db_scratch,
+            gamma_scratch: &gamma_scratch,
+            loop_gates: loop_gates.as_ref(),
+            loop_raw: loop_gate_raw.as_ref(),
+            ones_gamma: ones_gamma.as_ref(),
+            x_embed: &x_embed,
+            embed: &embed,
+            input_buf: &input_buf,
+            embed_bwd_uniform: make_uniform_buf(&engine.device, "u_embed_bwd", &EmbeddingBackwardUniforms {
+                num_tokens: b_s as u32,
+                dim: d as u32,
+                vocab_size: vocab as u32,
+                _pad: 0,
+            }),
+            pass_loss_x_norm: pass_loss_x_norm.as_ref(),
+            pass_loss_rsqrt: pass_loss_rsqrt.as_ref(),
+            pass_loss_logits: pass_loss_logits.as_ref(),
             gamma_sum_uniform: make_uniform_buf(&engine.device, "u_gamma_sum", &ColumnSumUniforms {
                 rows: norm_groups as u32,
                 cols: d as u32,
@@ -977,19 +1681,61 @@ impl PolarisTransformer {
             }),
         };
 
-        // 6. Per-layer weights, activations and bind groups
+        // 6. Per-layer weights, activations and bind groups. The weights are drawn once per
+        //    block and every pass shares them; the activations are one set per (block, pass),
+        //    because the backward needs each pass's own QKV, SwiGLU output and gate projections.
         let mut layers = Vec::with_capacity(config.num_layers);
         let mut layer_acts = Vec::with_capacity(config.num_layers);
-        let mut layer_bind_groups = Vec::with_capacity(config.num_layers);
+        let mut layer_passes: Vec<Vec<LoopPass>> = Vec::with_capacity(config.num_layers);
+        let mut layer_bind_groups: Vec<Vec<PassBindGroups>> = Vec::with_capacity(config.num_layers);
         for l in 0..config.num_layers {
-            let acts = allocate_activations(&ctx, l);
-            let (weights, bind_groups) = prebake_layer(&ctx, l, &acts, &mix[l], &d_mix[l]);
-            layers.push(weights);
+            let weights = allocate_weights(&ctx, l);
+            let acts = allocate_activations(&ctx, &format!("l{l}"));
+            // The first pass of a looped model's block adds its weight gradient to the block's
+            // own instead of storing over it: it is one of `T` contributors to the same weights.
+            let first = prebake_layer(
+                &ctx,
+                &format!("l{l}p1"),
+                &weights,
+                &acts,
+                &mix[l].buffer,
+                &d_mix[l].buffer,
+                passes > 1,
+            );
+            layer_bind_groups.push(vec![PassBindGroups { block: first, gate: None, entry: None }]);
             layer_acts.push(acts);
-            layer_bind_groups.push(bind_groups);
+            layers.push(weights);
+            layer_passes.push(Vec::new());
         }
 
-        // 7. Depth-mixing bind groups, one pair per (layer, source)
+        // The loop passes read the previous pass's output, so they are built after every block's
+        // first pass exists, one block at a time: pass `p` of block `l` reads pass `p-1`.
+        for l in 0..config.num_layers {
+            for p in 2..=passes {
+                let (prev_out, prev_d_out) = if p == 2 {
+                    (&layer_acts[l].mlp_down, &layer_acts[l].d_mlp_down)
+                } else {
+                    let prev = &layer_passes[l][p - 3];
+                    (&prev.acts.mlp_down, &prev.acts.d_mlp_down)
+                };
+                let tag = format!("l{l}p{p}");
+                let (pass, nodes) = build_loop_pass(
+                    &ctx,
+                    &tag,
+                    l,
+                    p,
+                    &layers[l],
+                    &layer_acts[l],
+                    &prev_out.buffer,
+                    &prev_d_out.buffer,
+                );
+                layer_passes[l].push(pass);
+                layer_bind_groups[l].push(nodes);
+            }
+        }
+
+        // 7. Depth-mixing bind groups, one pair per (layer, source); a source is the last pass
+        //    of the block that produced it.
         let global_tensors = GlobalTensors {
             input_buf: &input_buf,
             target_buf: &target_buf,
@@ -1005,12 +1751,37 @@ impl PolarisTransformer {
             d_x: &d_x,
             d_x_head: &d_x_head,
         };
+        let outs: Vec<&wgpu::Buffer> = (0..config.num_layers)
+            .map(|l| -> &wgpu::Buffer {
+                match layer_passes[l].last() {
+                    Some(pass) => &pass.acts.mlp_down.buffer,
+                    None => &layer_acts[l].mlp_down.buffer,
+                }
+            })
+            .collect();
+        let d_outs: Vec<&wgpu::Buffer> = (0..config.num_layers)
+            .map(|l| -> &wgpu::Buffer {
+                match layer_passes[l].last() {
+                    Some(pass) => &pass.acts.d_mlp_down.buffer,
+                    None => &layer_acts[l].d_mlp_down.buffer,
+                }
+            })
+            .collect();
         let (mix_fwd_bg, mix_bwd_bg) =
-            prebake_mix(&ctx, &alpha, &global_tensors, &layer_acts, &mix, &d_mix);
+            prebake_mix(&ctx, &alpha, &global_tensors, &outs, &d_outs, &mix, &d_mix);
 
-        // 8. Everything outside the block stack; the final norm and LM head read the last block
-        let last_acts = layer_acts.last().expect("num_layers is validated to be at least 1");
-        let global_bind_groups = prebake_global(&ctx, &global_tensors, last_acts);
+        // 8. Everything outside the block stack; the final norm and LM head read the last pass
+        let last_l = config.num_layers - 1;
+        let last_acts: &LayerActivations = match layer_passes[last_l].last() {
+            Some(pass) => &pass.acts,
+            None => &layer_acts[last_l],
+        };
+        // The per-pass probe reads every pass of the last block; a dense model has one.
+        let mut pass_outs: Vec<&GpuBuffer> = Vec::with_capacity(passes);
+        pass_outs.push(&layer_acts[last_l].mlp_down);
+        pass_outs.extend(layer_passes[last_l].iter().map(|pass| &pass.acts.mlp_down));
+        let global_bind_groups =
+            prebake_global(&ctx, &global_tensors, last_acts, &pass_outs, &pass_loss_scalar);
 
         // 9. Muon state for the hidden matrices
         let (muon_scratch, muon) = build_muon(engine, kernels, &grad_sq, &layers, &config);
@@ -1031,6 +1802,10 @@ impl PolarisTransformer {
             optim: OptimConfig::default(),
             embed,
             alpha,
+            loop_gates,
+            loop_gate_raw,
+            pass_loss_scalar,
+            ones_gamma,
             layers,
             final_norm,
             lm_head,
@@ -1038,6 +1813,7 @@ impl PolarisTransformer {
             target_buf,
             x_embed,
             layer_acts,
+            loop_passes: layer_passes,
             mix,
             d_mix,
             x_final_norm,
@@ -1056,6 +1832,7 @@ impl PolarisTransformer {
             mix_bwd_bg,
             global_bind_groups,
             batch_size,
+            pass_loss_probe: false,
         })
     }
 }

@@ -20,7 +20,7 @@
 //! disagrees: a trace that does not reproduce the kernels is worse than no trace at all.
 
 use crate::cli::TraceArgs;
-use crate::cmd::generate::{read_sidecar, resolve_default_asset};
+use crate::cmd::generate::{apply_loop, read_sidecar, resolve_default_asset};
 use crate::data::{BpeTokenizer, ByteTokenizer, Tokenizer};
 use crate::kernels::KernelRegistry;
 use crate::nn::{ModelConfig, PolarisTransformer};
@@ -110,6 +110,7 @@ pub async fn run_trace(
     config.tie_embeddings = arch.tie_embeddings;
     config.train_depth_mix = arch.depth_mix;
     config.attention_mscale = arch.attention_mscale;
+    apply_loop(&mut config, &arch);
 
     // The model keeps its own copy of the config; this one stays the trace's reference for the
     // mask, the window and the shapes every readback is sliced with.

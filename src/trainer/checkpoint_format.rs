@@ -224,6 +224,31 @@ pub struct ModelShape {
     /// text it always did.
     #[serde(default)]
     pub attention_mscale: bool,
+    /// Looped depth: `T` applications of every block. `#[serde(default)]` = 1, so every sidecar
+    /// written before the loop existed reads as the dense model it is and keeps generating what
+    /// it always did. A non-default value here is load-bearing: the decoder applies the block `T`
+    /// times, and `Trainer::resume_state` refuses a resume whose sidecar disagrees with the run's
+    /// own config rather than warning about it, because a resumed looped run that quietly became
+    /// dense is not a degraded run, it is a different model.
+    #[serde(default = "one_loop_pass")]
+    pub loop_count: usize,
+    #[serde(default)]
+    pub loop_gates: bool,
+    #[serde(default)]
+    pub loop_input_inject: bool,
+    #[serde(default)]
+    pub loop_boundary_norm: bool,
+    /// Informational, like `parameters`: the scalars themselves are in the weights file (the
+    /// last slot), and this is what a human or `inspect` reads to see where the gates ended up.
+    /// Written as the *weights*, `sigmoid(logit)`, not as the logits the optimizer holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_inject_weight: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_gate_weights: Option<Vec<Vec<f32>>>,
+}
+
+fn one_loop_pass() -> usize {
+    1
 }
 
 impl ModelShape {
@@ -241,6 +266,22 @@ impl ModelShape {
             train_depth_mix: config.train_depth_mix,
             tie_embeddings: config.tie_embeddings,
             attention_mscale: config.attention_mscale,
+            loop_count: config.loop_count,
+            loop_gates: config.loop_gates,
+            loop_input_inject: config.loop_input_inject,
+            loop_boundary_norm: config.loop_boundary_norm,
+            loop_inject_weight: None,
+            loop_gate_weights: None,
+        }
+    }
+
+    /// The recipe this sidecar describes, as the type the model validates.
+    pub fn loop_spec(&self) -> crate::nn::LoopSpec {
+        crate::nn::LoopSpec {
+            count: self.loop_count,
+            gates: self.loop_gates,
+            input_inject: self.loop_input_inject,
+            boundary_norm: self.loop_boundary_norm,
         }
     }
 
@@ -279,7 +320,26 @@ impl ModelShape {
         if self.attention_mscale != config.attention_mscale {
             out.push("attention_mscale");
         }
+        if self.loop_count != config.loop_count {
+            out.push("loop_count");
+        }
+        if self.loop_gates != config.loop_gates {
+            out.push("loop_gates");
+        }
+        if self.loop_input_inject != config.loop_input_inject {
+            out.push("loop_input_inject");
+        }
+        if self.loop_boundary_norm != config.loop_boundary_norm {
+            out.push("loop_boundary_norm");
+        }
         out
+    }
+
+    /// Fields whose disagreement makes a resume *wrong* rather than merely surprising. The loop
+    /// is here because the number of block applications changes the function: resuming a
+    /// `T = 4` checkpoint as dense trains and generates a different model from the same weights.
+    pub fn is_fatal_drift(field: &str) -> bool {
+        matches!(field, "loop_count" | "loop_gates" | "loop_input_inject" | "loop_boundary_norm")
     }
 }
 
@@ -303,6 +363,12 @@ pub struct WeightLayout {
     pub hidden_dim: usize,
     pub intermediate_dim: usize,
     pub num_layers: usize,
+    /// The loop, because it adds a slot to the walk: `loop_count`, the two gate flags and the
+    /// injection flag decide whether that slot exists and how long it is.
+    pub loop_count: usize,
+    pub loop_gates: bool,
+    pub loop_input_inject: bool,
+    pub loop_boundary_norm: bool,
 }
 
 impl WeightLayout {
@@ -312,6 +378,10 @@ impl WeightLayout {
             hidden_dim: shape.hidden_dim,
             intermediate_dim: shape.intermediate_dim,
             num_layers: shape.num_layers,
+            loop_count: shape.loop_count,
+            loop_gates: shape.loop_gates,
+            loop_input_inject: shape.loop_input_inject,
+            loop_boundary_norm: shape.loop_boundary_norm,
         }
     }
 
@@ -319,6 +389,32 @@ impl WeightLayout {
     /// kernels index as `vec4`, so the writer rounds it up.
     pub fn alpha_elements(&self) -> usize {
         (self.num_layers * self.num_layers).div_ceil(4) * 4
+    }
+
+    /// The loop's scalar table: the injection logit plus two gate logits per gated pass per
+    /// block, in the layout `ModelConfig::loop_*_index` bakes, padded to whole `vec4`s the way
+    /// every parameter buffer is. Zero for a dense model, whose weights file ends at `alpha`.
+    pub fn loop_elements(&self) -> usize {
+        self.loop_scalars().div_ceil(4) * 4
+    }
+
+    /// The loop's real scalar count before the padding: the injection logit plus two gate logits
+    /// per gated pass per block. What `ModelConfig::total_parameters` charges.
+    pub fn loop_scalars(&self) -> usize {
+        let spec = self.loop_spec();
+        if !spec.enabled() {
+            return 0;
+        }
+        usize::from(spec.input_inject) + self.num_layers * 2 * spec.gated_passes()
+    }
+
+    fn loop_spec(&self) -> crate::nn::LoopSpec {
+        crate::nn::LoopSpec {
+            count: self.loop_count,
+            gates: self.loop_gates,
+            input_inject: self.loop_input_inject,
+            boundary_norm: self.loop_boundary_norm,
+        }
     }
 
     /// f32 values in the whole weights file: the sum of `weights()`.
@@ -329,7 +425,11 @@ impl WeightLayout {
     /// The model's parameter count: everything except the depth-mixing scalars, which the
     /// kernels divide by rather than multiply, and which the manifest reports separately.
     pub fn parameters(&self) -> usize {
-        self.total_elements().saturating_sub(self.alpha_elements())
+        // The alpha table is reported apart from the weights; the loop's slot is a parameter and
+        // only its `vec4` padding is not one.
+        self.total_elements()
+            .saturating_sub(self.alpha_elements())
+            .saturating_sub(self.loop_elements() - self.loop_scalars())
     }
 
     /// Every tensor in the weights file, in save order.
@@ -349,6 +449,9 @@ impl WeightLayout {
         out.push(slot("final_norm".into(), d));
         out.push(slot("lm_head".into(), d * v));
         out.push(slot("alpha".into(), self.alpha_elements()));
+        if self.loop_elements() > 0 {
+            out.push(slot("loop".into(), self.loop_elements()));
+        }
         out
     }
 
@@ -390,6 +493,7 @@ impl WeightLayout {
             "w_down" => Some((i, d)),
             "lm_head" => Some((d, v)),
             "alpha" => Some((self.alpha_elements(), 1)),
+            "loop" => Some((self.loop_elements(), 1)),
             _ => None,
         }
     }
@@ -413,11 +517,17 @@ pub fn infer_vocab(
     }
     // Solve against the walk itself: with `vocab_size = 0` the two vocab terms vanish and the
     // remainder is the fixed part, so this cannot disagree with what `weights()` lists.
+    // The dense walk: a file with loop scalars and no sidecar cannot be told from one written by
+    // a different architecture, and guessing would hand the trainer the wrong vocabulary.
     let fixed = WeightLayout {
         vocab_size: 0,
         hidden_dim,
         intermediate_dim,
         num_layers,
+        loop_count: 1,
+        loop_gates: false,
+        loop_input_inject: false,
+        loop_boundary_norm: false,
     }
     .total_elements();
     let rest = elements.checked_sub(fixed)?;
@@ -604,7 +714,56 @@ pub fn read_moments(path: &Path, sizes: &[usize], momentum_sizes: &[usize]) -> R
 
 #[cfg(test)]
 mod tests {
-    use super::ModelShape;
+    use super::*;
+
+    /// The sidecar is the only place a resumed run learns its own depth from, and the loop's
+    /// keys are load-bearing: a `T = 4` checkpoint resumed as dense trains and generates a
+    /// different function from the same weights, so the walk, the parameter count and the drift
+    /// report all have to agree about the loop before any of it can be trusted.
+    #[test]
+    fn the_loop_slot_is_in_the_walk_and_the_sidecar_says_which_recipe_wrote_it() {
+        let mut config = crate::nn::ModelConfig::new(256, 8, 8, 1, 2, 32);
+        config.loop_count = 4;
+        config.loop_gates = true;
+        config.loop_input_inject = true;
+        config.loop_boundary_norm = true;
+        let shape = ModelShape::of(&config);
+
+        // The sidecar carries the recipe, not just the shape.
+        assert_eq!(shape.loop_count, 4);
+        assert!(shape.loop_gates && shape.loop_input_inject && shape.loop_boundary_norm);
+        let json = serde_json::to_string(&shape).unwrap();
+        let back: ModelShape = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.loop_spec(), config.loop_spec());
+        assert!(ModelShape::is_fatal_drift("loop_count"));
+
+        // The walk grows by one slot, and its element count is exactly what the model charges:
+        // `total_parameters` counts scalars, the slot is padded to whole vec4s.
+        let layout = WeightLayout::of(&shape);
+        assert_eq!(layout.loop_elements(), 8, "1 injection + 6 gate logits, padded to 8");
+        assert_eq!(layout.weights().last().map(|s| s.name.as_str()), Some("loop"));
+        assert_eq!(layout.parameters(), 4568 + 7);
+        assert_eq!(layout.total_elements(), 4568 + 4 + 8);
+
+        // A dense model's walk is the one every existing checkpoint has: it ends at `alpha`.
+        let dense = WeightLayout::of(&ModelShape::of(&crate::nn::ModelConfig::new(256, 8, 8, 1, 2, 32)));
+        assert_eq!(dense.loop_elements(), 0);
+        assert_eq!(dense.weights().last().map(|s| s.name.as_str()), Some("alpha"));
+    }
+
+    /// A sidecar written before looped depth existed has no loop keys at all, and it must read as
+    /// the dense model it is: one pass, no gates, no injection, no boundary norm.
+    #[test]
+    fn a_sidecar_without_the_loop_keys_is_dense() {
+        let json = r#"{"vocab_size":256,"hidden_dim":8,"intermediate_dim":8,"num_layers":1,
+                       "num_heads":2,"head_dim":4,"seq_len":32,"eps":1e-5,"qk_norm":true,
+                       "train_depth_mix":false}"#;
+        let shape: ModelShape = serde_json::from_str(json).unwrap();
+        assert_eq!(shape.loop_count, 1);
+        assert!(!shape.loop_gates && !shape.loop_input_inject && !shape.loop_boundary_norm);
+        assert!(!shape.loop_spec().enabled());
+        assert_eq!(WeightLayout::of(&shape).loop_elements(), 0);
+    }
 
     /// The 451k-parameter reference model's sidecar, written before the multi-scale flag existed:
     /// no `attention_mscale` key. It has to keep loading, and it has to decode with the standard

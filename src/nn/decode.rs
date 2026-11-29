@@ -9,6 +9,19 @@
 //! groups — `m = 1`, `rows = 1`, one RoPE dispatch at an explicit `pos` — against the *same*
 //! weight buffers the model already owns. No parameter is copied and no checkpoint code changes.
 //!
+//! # Looped depth: the decoder runs the same `T` applications
+//!
+//! A looped model must generate with the depth it was trained with. The decoder therefore holds
+//! one set of rows and bind groups per *(block, pass)*, exactly as the trainer does, and the
+//! cache holds `T` key/value slots per block instead of one: pass `p` of block `l` attends over
+//! the keys *it* wrote, which is what the batched kernel sees (every row of a pass reads the
+//! previous passes' `qkv` of that pass only — the passes are separate attention calls over the
+//! same positions, not one call over more positions).
+//!
+//! The loop's boundary runs between two passes: the parameter-free RMSNorm, then
+//! `z = w*e + (1-w)*h`, and both residual adds are scaled by their gate. At `loop_count = 1`
+//! none of it exists and the dispatch list is the dense one.
+//!
 //! # Why the answer is bit-identical to the full-context forward
 //!
 //! Attention is where an incremental decoder usually stops agreeing with the batched pass, and
@@ -24,6 +37,8 @@
 //!   `m x k x n` product is the same floating-point number for every `m`, and the per-shape
 //!   variant choice only looks at `(k, n)`.
 //! - RoPE at `pos`, RMSNorm on one row and QK-Norm on one `(token, head)` are row-local.
+//! - the loop's own nodes (`LOOP_BLEND_WGSL`, `LOOP_SCALED_ADD_WGSL`) are element-wise and read
+//!   the same scalars the trainer bakes, so one row through them is that row of the batch.
 //!
 //! The one thing that is *not* reproduced is the tile staging in LDS, which only moves bytes.
 //!
@@ -40,7 +55,7 @@ use super::KvCache;
 use super::model::PolarisTransformer;
 use super::uniforms::{
     make_bind_group, make_uniform_buf, AddTensorsUniforms, EmbeddingForwardUniforms, GemmUniforms,
-    MixUniforms, QkNormUniforms, RmsNormUniforms, SwiGLUUniforms,
+    LoopUniforms, MixUniforms, QkNormUniforms, RmsNormUniforms, SwiGLUUniforms,
 };
 use crate::kernels::{KernelRegistry, RMSNORM_BWD_ROWS};
 use crate::vulkan::{GpuBuffer, VulkanEngine};
@@ -66,9 +81,9 @@ struct DecodeUniforms {
     _pad0: u32,
 }
 
-/// The single-row activations of one block. Every one of them is a row of the matching buffer in
-/// `LayerActivations`, and every kernel that reads them is the same kernel the training graph
-/// dispatches, only with `rows = 1` in its uniform.
+/// The single-row activations of one block application. Every one of them is a row of the
+/// matching buffer in `LayerActivations`, and every kernel that reads them is the same kernel the
+/// training graph dispatches, only with `rows = 1` in its uniform.
 struct LayerRows {
     /// depth-mixed input of this block, `[1, d]`
     mix: GpuBuffer,
@@ -87,6 +102,18 @@ struct LayerRows {
     mlp_down: GpuBuffer,
 }
 
+/// The loop state of one pass: the same buffers `LoopPass` holds in the trainer.
+struct LoopRows {
+    /// block input after the boundary norm and the re-injection
+    z: GpuBuffer,
+    /// the boundary norm's output and its per-row `1/rms`
+    h_norm: GpuBuffer,
+    rsqrt_bound: GpuBuffer,
+    /// raw projections, which a gated residual keeps because its gate scaled them
+    proj_raw: GpuBuffer,
+    down_raw: GpuBuffer,
+}
+
 /// One node of the decoded graph. Baked once; nothing here is rebuilt per token.
 struct LayerBindings {
     norm1: BindGroup,
@@ -102,13 +129,30 @@ struct LayerBindings {
     swiglu: BindGroup,
     down: BindGroup,
     residual2: BindGroup,
+    /// The gated variants: the projection lands in its own row and the residual is scaled.
+    out_gated: Option<BindGroup>,
+    down_gated: Option<BindGroup>,
+    residual1_gated: Option<BindGroup>,
+    residual2_gated: Option<BindGroup>,
     /// `mix[l] += alpha[l][j] * X_j`, one per source: the embedding first, then blocks `0..l`.
     mix: Vec<BindGroup>,
 }
 
-struct DecodeLayer {
+/// The pass boundary of a looped model: the parameter-free norm and the re-injection.
+struct EntryBindings {
+    boundary: BindGroup,
+    blend: Option<BindGroup>,
+}
+
+struct DecodePass {
     rows: LayerRows,
+    loop_rows: Option<LoopRows>,
     bg: LayerBindings,
+    entry: Option<EntryBindings>,
+}
+
+struct DecodeLayer {
+    passes: Vec<DecodePass>,
 }
 
 /// One-token decode graph plus its KV cache, built from an already loaded model.
@@ -159,6 +203,8 @@ impl Decoder {
         let qk_norm = model.config.qk_norm;
         let attention_mscale = model.config.attention_mscale as u32;
         let attention_window = model.config.attention_window() as u32;
+        let passes = model.loop_passes();
+        let spec = model.loop_spec();
 
         let device = &engine.device;
         let vec4 = (d / 4) as u32;
@@ -199,35 +245,60 @@ impl Decoder {
                 },
             )
         };
+        let gate_uniform = |node: &str, idx: usize| {
+            make_uniform_buf(
+                device,
+                node,
+                &LoopUniforms { count_vec4: vec4, idx: idx as u32, mode: 0, _pad: 0 },
+            )
+        };
 
-        let kv = KvCache::new(engine, num_layers, heads, head_dim, seq_len);
+        // The parameter-free boundary norm is the ordinary RMSNorm with a gain of ones.
+        let ones_gamma = spec.enabled().then(|| engine.create_buffer_init("decode_ones_gamma", &vec![1.0f32; d]));
 
-        // Activations first: a block's depth-mix sources are the earlier blocks' `mlp_down`.
-        let mut rows: Vec<LayerRows> = Vec::with_capacity(num_layers);
+        let kv = KvCache::new(engine, num_layers * passes, heads, head_dim, seq_len);
+
+        // Rows first, then the bind groups: a block's sources are the earlier blocks' last pass.
+        let mut rows_of: Vec<Vec<LayerRows>> = Vec::with_capacity(num_layers);
+        let mut loop_rows_of: Vec<Vec<Option<LoopRows>>> = Vec::with_capacity(num_layers);
         for l in 0..num_layers {
-            rows.push(LayerRows {
-                mix: engine.create_buffer(&format!("dec{l}_mix"), d),
-                norm1_out: engine.create_buffer(&format!("dec{l}_norm1_out"), d),
-                rsqrt1: engine.create_buffer(&format!("dec{l}_rsqrt1"), 1),
-                qkv: engine.create_buffer(&format!("dec{l}_qkv"), 3 * d),
-                rsqrt_qk: engine.create_buffer(&format!("dec{l}_rsqrt_qk"), heads * 2),
-                attn_context: engine.create_buffer(&format!("dec{l}_context"), d),
-                attn_lse: engine.create_buffer(&format!("dec{l}_lse"), heads),
-                attn_proj: engine.create_buffer(&format!("dec{l}_proj"), d),
-                norm2_out: engine.create_buffer(&format!("dec{l}_norm2_out"), d),
-                rsqrt2: engine.create_buffer(&format!("dec{l}_rsqrt2"), 1),
-                gate_up: engine.create_buffer(&format!("dec{l}_gate_up"), 2 * inter),
-                swiglu_out: engine.create_buffer(&format!("dec{l}_swiglu"), inter),
-                mlp_down: engine.create_buffer(&format!("dec{l}_down"), d),
-            });
+            let mut rows_row = Vec::with_capacity(passes);
+            let mut loop_row = Vec::with_capacity(passes);
+            for p in 1..=passes {
+                let tag = format!("dec_l{l}p{p}");
+                rows_row.push(LayerRows {
+                    mix: engine.create_buffer(&format!("{tag}_mix"), d),
+                    norm1_out: engine.create_buffer(&format!("{tag}_norm1_out"), d),
+                    rsqrt1: engine.create_buffer(&format!("{tag}_rsqrt1"), 1),
+                    qkv: engine.create_buffer(&format!("{tag}_qkv"), 3 * d),
+                    rsqrt_qk: engine.create_buffer(&format!("{tag}_rsqrt_qk"), heads * 2),
+                    attn_context: engine.create_buffer(&format!("{tag}_context"), d),
+                    attn_lse: engine.create_buffer(&format!("{tag}_lse"), heads),
+                    attn_proj: engine.create_buffer(&format!("{tag}_proj"), d),
+                    norm2_out: engine.create_buffer(&format!("{tag}_norm2_out"), d),
+                    rsqrt2: engine.create_buffer(&format!("{tag}_rsqrt2"), 1),
+                    gate_up: engine.create_buffer(&format!("{tag}_gate_up"), 2 * inter),
+                    swiglu_out: engine.create_buffer(&format!("{tag}_swiglu"), inter),
+                    mlp_down: engine.create_buffer(&format!("{tag}_down"), d),
+                });
+                loop_row.push((p > 1).then(|| LoopRows {
+                    z: engine.create_buffer(&format!("{tag}_z"), d),
+                    h_norm: engine.create_buffer(&format!("{tag}_h_norm"), d),
+                    rsqrt_bound: engine.create_buffer(&format!("{tag}_rsqrt_bound"), 1),
+                    proj_raw: engine.create_buffer(&format!("{tag}_proj_raw"), d),
+                    down_raw: engine.create_buffer(&format!("{tag}_down_raw"), d),
+                }));
+            }
+            rows_of.push(rows_row);
+            loop_rows_of.push(loop_row);
         }
 
-        // Then the bind groups, now that every source buffer exists.
-        let mut bindings: Vec<LayerBindings> = Vec::with_capacity(num_layers);
+        // Then the bind groups, now that every row buffer exists. The passes are paired with
+        // their rows in a third walk: a later block's depth mix reads an earlier block's rows,
+        // so no row may be moved out before every mix bind group is baked.
+        let mut built_of: Vec<Vec<(LayerBindings, Option<EntryBindings>)>> = Vec::with_capacity(num_layers);
         for l in 0..num_layers {
-            let row = &rows[l];
             let w = &model.layers[l];
-
             let mut mix = Vec::with_capacity(l + 1);
             for j in 0..=l {
                 let u = make_uniform_buf(
@@ -240,177 +311,308 @@ impl Decoder {
                         _pad1: 0,
                     },
                 );
-                let src = if j == 0 { &x_embed } else { &rows[j - 1].mlp_down };
+                let src = if j == 0 {
+                    &x_embed
+                } else {
+                    &rows_of[j - 1][passes - 1].mlp_down
+                };
                 mix.push(make_bind_group(
                     device,
                     &kernels.mix_axpby_pipeline.get_bind_group_layout(0),
-                    "dec_mix_bg",
-                    &[&u, &model.alpha.val.buffer, &src.buffer, &row.mix.buffer],
+                    &format!("dec_l{l}_j{j}_mix_bg"),
+                    &[&u, &model.alpha.val.buffer, &src.buffer, &rows_of[l][0].mix.buffer],
                 ));
             }
 
-            let norm1 = make_bind_group(
-                device,
-                &kernels.rmsnorm_forward_pipeline.get_bind_group_layout(0),
-                "dec_norm1_bg",
-                &[
-                    &norm_uniforms("u_dec_norm1"),
-                    &row.mix.buffer,
-                    &w.attn_norm.val.buffer,
-                    &row.norm1_out.buffer,
-                    &row.rsqrt1.buffer,
-                ],
-            );
+            let mut built: Vec<(LayerBindings, Option<EntryBindings>)> = Vec::with_capacity(passes);
+            for p in 1..=passes {
+                let tag = format!("dec_l{l}p{p}");
+                let gated = model.config.loop_attn_index(l, p).is_some() && model.config.loop_ff_index(l, p).is_some();
+                // The block input of this pass.
+                let in_x: &wgpu::Buffer = if p == 1 {
+                    &rows_of[l][0].mix.buffer
+                } else {
+                    let lr = loop_rows_of[l][p - 1].as_ref().expect("a looped pass has rows");
+                    if spec.input_inject {
+                        &lr.z.buffer
+                    } else if spec.boundary_norm {
+                        &lr.h_norm.buffer
+                    } else {
+                        &rows_of[l][p - 2].mlp_down.buffer
+                    }
+                };
+                let rows = &rows_of[l][p - 1];
 
-            let qkv = make_bind_group(
-                device,
-                &kernels.gemm_forward_layout(d, 3 * d),
-                "dec_qkv_bg",
-                &[
-                    &make_uniform_buf(device, "u_dec_qkv", &gemm_uniform(d, 3 * d)),
-                    &row.norm1_out.buffer,
-                    &w.w_qkv.val.buffer,
-                    &row.qkv.buffer,
-                ],
-            );
+                let norm1 = make_bind_group(
+                    device,
+                    &kernels.rmsnorm_forward_pipeline.get_bind_group_layout(0),
+                    &format!("{tag}_norm1_bg"),
+                    &[
+                        &norm_uniforms("u_dec_norm1"),
+                        in_x,
+                        &w.attn_norm.val.buffer,
+                        &rows.norm1_out.buffer,
+                        &rows.rsqrt1.buffer,
+                    ],
+                );
 
-            let rope = make_bind_group(
-                device,
-                &kernels.rope_at_pipeline.get_bind_group_layout(0),
-                "dec_rope_bg",
-                &[&uniform, &row.qkv.buffer],
-            );
+                let qkv = make_bind_group(
+                    device,
+                    &kernels.gemm_forward_layout(d, 3 * d),
+                    &format!("{tag}_qkv_bg"),
+                    &[
+                        &make_uniform_buf(device, "u_dec_qkv", &gemm_uniform(d, 3 * d)),
+                        &rows.norm1_out.buffer,
+                        &w.w_qkv.val.buffer,
+                        &rows.qkv.buffer,
+                    ],
+                );
 
-            let qk_norm = make_bind_group(
-                device,
-                &kernels.qk_norm_forward_pipeline.get_bind_group_layout(0),
-                "dec_qk_norm_bg",
-                &[
-                    &make_uniform_buf(
+                let rope = make_bind_group(
+                    device,
+                    &kernels.rope_at_pipeline.get_bind_group_layout(0),
+                    &format!("{tag}_rope_bg"),
+                    &[&uniform, &rows.qkv.buffer],
+                );
+
+                let qk_norm = make_bind_group(
+                    device,
+                    &kernels.qk_norm_forward_pipeline.get_bind_group_layout(0),
+                    &format!("{tag}_qk_norm_bg"),
+                    &[
+                        &make_uniform_buf(
+                            device,
+                            "u_dec_qk_norm",
+                            &QkNormUniforms {
+                                batch_seq: 1,
+                                num_heads: heads as u32,
+                                head_dim: head_dim as u32,
+                                eps,
+                            },
+                        ),
+                        &rows.qkv.buffer,
+                        &rows.rsqrt_qk.buffer,
+                    ],
+                );
+
+                // Pass `p` of block `l` owns cache slot `l * T + p - 1`.
+                let slot = l * passes + (p - 1);
+                let append = make_bind_group(
+                    device,
+                    &kernels.kv_append_pipeline.get_bind_group_layout(0),
+                    &format!("{tag}_kv_append_bg"),
+                    &[&uniform, &rows.qkv.buffer, &kv.k(slot).buffer, &kv.v(slot).buffer],
+                );
+
+                let attn = make_bind_group(
+                    device,
+                    &kernels.attn_decode_pipeline_for(head_dim).get_bind_group_layout(0),
+                    &format!("{tag}_attn_bg"),
+                    &[
+                        &uniform,
+                        &rows.qkv.buffer,
+                        &kv.k(slot).buffer,
+                        &kv.v(slot).buffer,
+                        &rows.attn_context.buffer,
+                        &rows.attn_lse.buffer,
+                    ],
+                );
+
+                let out = make_bind_group(
+                    device,
+                    &kernels.gemm_forward_layout(d, d),
+                    &format!("{tag}_out_bg"),
+                    &[
+                        &make_uniform_buf(device, "u_dec_out", &gemm_uniform(d, d)),
+                        &rows.attn_context.buffer,
+                        &w.w_o.val.buffer,
+                        &rows.attn_proj.buffer,
+                    ],
+                );
+
+                let residual1 = residual_bg(device, kernels, &format!("{tag}_res1"), in_x, &rows.attn_proj.buffer, vec4);
+
+                let norm2 = make_bind_group(
+                    device,
+                    &kernels.rmsnorm_forward_pipeline.get_bind_group_layout(0),
+                    &format!("{tag}_norm2_bg"),
+                    &[
+                        &norm_uniforms("u_dec_norm2"),
+                        &rows.attn_proj.buffer,
+                        &w.mlp_norm.val.buffer,
+                        &rows.norm2_out.buffer,
+                        &rows.rsqrt2.buffer,
+                    ],
+                );
+
+                let gate_up = make_bind_group(
+                    device,
+                    &kernels.gemm_forward_layout(d, 2 * inter),
+                    &format!("{tag}_gate_up_bg"),
+                    &[
+                        &make_uniform_buf(device, "u_dec_gate_up", &gemm_uniform(d, 2 * inter)),
+                        &rows.norm2_out.buffer,
+                        &w.w_gate_up.val.buffer,
+                        &rows.gate_up.buffer,
+                    ],
+                );
+
+                let swiglu = make_bind_group(
+                    device,
+                    &kernels.swiglu_forward_pipeline.get_bind_group_layout(0),
+                    &format!("{tag}_swiglu_bg"),
+                    &[
+                        &make_uniform_buf(
+                            device,
+                            "u_dec_swiglu",
+                            &SwiGLUUniforms { rows: 1, inter_dim_vec4: inter_vec4, _pad0: 0, _pad1: 0 },
+                        ),
+                        &rows.gate_up.buffer,
+                        &rows.swiglu_out.buffer,
+                    ],
+                );
+
+                let down = make_bind_group(
+                    device,
+                    &kernels.gemm_forward_layout(inter, d),
+                    &format!("{tag}_down_bg"),
+                    &[
+                        &make_uniform_buf(device, "u_dec_down", &gemm_uniform(inter, d)),
+                        &rows.swiglu_out.buffer,
+                        &w.w_down.val.buffer,
+                        &rows.mlp_down.buffer,
+                    ],
+                );
+
+                let residual2 = residual_bg(device, kernels, &format!("{tag}_res2"), &rows.attn_proj.buffer, &rows.mlp_down.buffer, vec4);
+
+                // The gated variants, when this pass has gates.
+                let gate_buf = model.loop_gates.as_ref().map(|p| &p.val.buffer);
+                let (out_gated, down_gated, residual1_gated, residual2_gated) = match (gated, &loop_rows_of[l][p - 1], gate_buf) {
+                    (true, Some(lr), Some(gates)) => {
+                        let attn_idx = model.config.loop_attn_index(l, p).expect("gated");
+                        let ff_idx = model.config.loop_ff_index(l, p).expect("gated");
+                        let out_g = make_bind_group(
+                            device,
+                            &kernels.gemm_forward_layout(d, d),
+                            &format!("{tag}_out_gated_bg"),
+                            &[
+                                &make_uniform_buf(device, "u_dec_out", &gemm_uniform(d, d)),
+                                &rows.attn_context.buffer,
+                                &w.w_o.val.buffer,
+                                &lr.proj_raw.buffer,
+                            ],
+                        );
+                        let res1 = scaled_add_bg(
+                            device,
+                            kernels,
+                            &format!("{tag}_res1_gated"),
+                            gates,
+                            &gate_uniform("u_dec_res1_gate", attn_idx),
+                            in_x,
+                            &lr.proj_raw.buffer,
+                            &rows.attn_proj.buffer,
+                        );
+                        let down_g = make_bind_group(
+                            device,
+                            &kernels.gemm_forward_layout(inter, d),
+                            &format!("{tag}_down_gated_bg"),
+                            &[
+                                &make_uniform_buf(device, "u_dec_down", &gemm_uniform(inter, d)),
+                                &rows.swiglu_out.buffer,
+                                &w.w_down.val.buffer,
+                                &lr.down_raw.buffer,
+                            ],
+                        );
+                        let res2 = scaled_add_bg(
+                            device,
+                            kernels,
+                            &format!("{tag}_res2_gated"),
+                            gates,
+                            &gate_uniform("u_dec_res2_gate", ff_idx),
+                            &rows.attn_proj.buffer,
+                            &lr.down_raw.buffer,
+                            &rows.mlp_down.buffer,
+                        );
+                        (Some(out_g), Some(down_g), Some(res1), Some(res2))
+                    }
+                    _ => (None, None, None, None),
+                };
+
+                // The pass boundary: the norm, then the blend.
+                let entry = if p > 1 {
+                    let lr = loop_rows_of[l][p - 1].as_ref().expect("a looped pass has rows");
+                    let prev = &rows_of[l][p - 2].mlp_down;
+                    let ones = ones_gamma.as_ref().expect("a looped model has the ones gain");
+                    let boundary = make_bind_group(
                         device,
-                        "u_dec_qk_norm",
-                        &QkNormUniforms {
-                            batch_seq: 1,
-                            num_heads: heads as u32,
-                            head_dim: head_dim as u32,
-                            eps,
-                        },
-                    ),
-                    &row.qkv.buffer,
-                    &row.rsqrt_qk.buffer,
-                ],
-            );
+                        &kernels.rmsnorm_forward_pipeline.get_bind_group_layout(0),
+                        &format!("{tag}_boundary_bg"),
+                        &[
+                            &norm_uniforms("u_dec_boundary"),
+                            &prev.buffer,
+                            &ones.buffer,
+                            &lr.h_norm.buffer,
+                            &lr.rsqrt_bound.buffer,
+                        ],
+                    );
+                    let blend = match (model.config.loop_inject_index(), gate_buf) {
+                        (Some(idx), Some(gates)) => Some(make_bind_group(
+                            device,
+                            &kernels.loop_blend_pipeline.get_bind_group_layout(0),
+                            &format!("{tag}_blend_bg"),
+                            &[
+                                &gate_uniform("u_dec_blend", idx),
+                                gates,
+                                &x_embed.buffer,
+                                &lr.h_norm.buffer,
+                                &lr.z.buffer,
+                            ],
+                        )),
+                        _ => None,
+                    };
+                    Some(EntryBindings { boundary, blend })
+                } else {
+                    None
+                };
 
-            let append = make_bind_group(
-                device,
-                &kernels.kv_append_pipeline.get_bind_group_layout(0),
-                "dec_kv_append_bg",
-                &[&uniform, &row.qkv.buffer, &kv.k(l).buffer, &kv.v(l).buffer],
-            );
+                // The depth mix is a layer-level node, not a pass-level one: it belongs to the
+                // first pass's bindings and every later pass carries an empty list.
+                let bg = LayerBindings {
+                    mix: if p == 1 { std::mem::take(&mut mix) } else { Vec::new() },
+                    norm1,
+                    qkv,
+                    rope,
+                    qk_norm,
+                    append,
+                    attn,
+                    out,
+                    residual1,
+                    norm2,
+                    gate_up,
+                    swiglu,
+                    down,
+                    residual2,
+                    out_gated,
+                    down_gated,
+                    residual1_gated,
+                    residual2_gated,
+                };
+                built.push((bg, entry));
+            }
 
-            let attn = make_bind_group(
-                device,
-                &kernels.attn_decode_pipeline_for(head_dim).get_bind_group_layout(0),
-                "dec_attn_bg",
-                &[
-                    &uniform,
-                    &row.qkv.buffer,
-                    &kv.k(l).buffer,
-                    &kv.v(l).buffer,
-                    &row.attn_context.buffer,
-                    &row.attn_lse.buffer,
-                ],
-            );
+            built_of.push(built);
+        }
 
-            let out = make_bind_group(
-                device,
-                &kernels.gemm_forward_layout(d, d),
-                "dec_out_bg",
-                &[
-                    &make_uniform_buf(device, "u_dec_out", &gemm_uniform(d, d)),
-                    &row.attn_context.buffer,
-                    &w.w_o.val.buffer,
-                    &row.attn_proj.buffer,
-                ],
-            );
-
-            let residual1 = residual_bg(device, kernels, "dec_res1", &row.mix, &row.attn_proj, vec4);
-
-            let norm2 = make_bind_group(
-                device,
-                &kernels.rmsnorm_forward_pipeline.get_bind_group_layout(0),
-                "dec_norm2_bg",
-                &[
-                    &norm_uniforms("u_dec_norm2"),
-                    &row.attn_proj.buffer,
-                    &w.mlp_norm.val.buffer,
-                    &row.norm2_out.buffer,
-                    &row.rsqrt2.buffer,
-                ],
-            );
-
-            let gate_up = make_bind_group(
-                device,
-                &kernels.gemm_forward_layout(d, 2 * inter),
-                "dec_gate_up_bg",
-                &[
-                    &make_uniform_buf(device, "u_dec_gate_up", &gemm_uniform(d, 2 * inter)),
-                    &row.norm2_out.buffer,
-                    &w.w_gate_up.val.buffer,
-                    &row.gate_up.buffer,
-                ],
-            );
-
-            let swiglu = make_bind_group(
-                device,
-                &kernels.swiglu_forward_pipeline.get_bind_group_layout(0),
-                "dec_swiglu_bg",
-                &[
-                    &make_uniform_buf(
-                        device,
-                        "u_dec_swiglu",
-                        &SwiGLUUniforms {
-                            rows: 1,
-                            inter_dim_vec4: inter_vec4,
-                            _pad0: 0,
-                            _pad1: 0,
-                        },
-                    ),
-                    &row.gate_up.buffer,
-                    &row.swiglu_out.buffer,
-                ],
-            );
-
-            let down = make_bind_group(
-                device,
-                &kernels.gemm_forward_layout(inter, d),
-                "dec_down_bg",
-                &[
-                    &make_uniform_buf(device, "u_dec_down", &gemm_uniform(inter, d)),
-                    &row.swiglu_out.buffer,
-                    &w.w_down.val.buffer,
-                    &row.mlp_down.buffer,
-                ],
-            );
-
-            let residual2 = residual_bg(device, kernels, "dec_res2", &row.attn_proj, &row.mlp_down, vec4);
-
-            bindings.push(LayerBindings {
-                norm1,
-                qkv,
-                rope,
-                qk_norm,
-                append,
-                attn,
-                out,
-                residual1,
-                norm2,
-                gate_up,
-                swiglu,
-                down,
-                residual2,
-                mix,
-            });
+        let mut layers: Vec<DecodeLayer> = Vec::with_capacity(num_layers);
+        for (l, built) in built_of.into_iter().enumerate() {
+            let mut passes_vec = Vec::with_capacity(passes);
+            let rows_row = std::mem::take(&mut rows_of[l]);
+            let loop_row = std::mem::take(&mut loop_rows_of[l]);
+            for ((bg, entry), (rows, loop_rows)) in built.into_iter().zip(rows_row.into_iter().zip(loop_row)) {
+                passes_vec.push(DecodePass { rows, loop_rows, bg, entry });
+            }
+            layers.push(DecodeLayer { passes: passes_vec });
         }
 
         let embed_bg = make_bind_group(
@@ -434,8 +636,8 @@ impl Decoder {
             ],
         );
 
-        // The final norm and the LM head read the last block's output, so they come last.
-        let last = &rows[num_layers - 1];
+        // The final norm and the LM head read the last block's last pass, so they come last.
+        let last = &layers[num_layers - 1].passes[passes - 1].rows;
         let final_norm_bg = make_bind_group(
             device,
             &kernels.rmsnorm_forward_pipeline.get_bind_group_layout(0),
@@ -460,12 +662,6 @@ impl Decoder {
                 &logits.buffer,
             ],
         );
-
-        let layers = rows
-            .into_iter()
-            .zip(bindings)
-            .map(|(rows, bg)| DecodeLayer { rows, bg })
-            .collect();
 
         Self {
             hidden_dim: d,
@@ -494,6 +690,11 @@ impl Decoder {
     /// The `[1, vocab]` logits row the last `step` wrote. Read it back after submitting.
     pub fn logits(&self) -> &GpuBuffer {
         &self.logits
+    }
+
+    /// Block applications per token of the graph this decoder was built from.
+    pub fn passes(&self) -> usize {
+        self.layers.first().map_or(1, |l| l.passes.len())
     }
 
     /// Append `token` at `pos` and run one decode step into `encoder`.
@@ -549,100 +750,88 @@ impl Decoder {
         );
 
         for layer in &self.layers {
-            // A block's input is accumulated with `+=` from every source, exactly as in
-            // `dispatch_mix_forward`, so it starts at zero.
-            encoder.clear_buffer(&layer.rows.mix.buffer, 0, None);
-            for bg in &layer.bg.mix {
+            for (p, pass) in layer.passes.iter().enumerate() {
+                if p == 0 {
+                    // A block's input is accumulated with `+=` from every source, exactly as in
+                    // `dispatch_mix_forward`, so it starts at zero.
+                    encoder.clear_buffer(&pass.rows.mix.buffer, 0, None);
+                    for bg in &pass.bg.mix {
+                        kernels.dispatch_prebaked_1d(
+                            encoder,
+                            "Decode Depth Mix Forward",
+                            &kernels.mix_axpby_pipeline,
+                            bg,
+                            vec4,
+                        );
+                    }
+                } else if let Some(entry) = &pass.entry {
+                    kernels.dispatch_prebaked(
+                        encoder,
+                        "Decode Loop Boundary RMSNorm",
+                        &kernels.rmsnorm_forward_pipeline,
+                        &entry.boundary,
+                        (1, 1, 1),
+                    );
+                    if let Some(bg) = &entry.blend {
+                        kernels.dispatch_prebaked_1d(
+                            encoder,
+                            "Decode Loop Input Re-injection",
+                            &kernels.loop_blend_pipeline,
+                            bg,
+                            vec4,
+                        );
+                    }
+                }
+
+                let bg = &pass.bg;
+                kernels.dispatch_prebaked(encoder, "Decode RMSNorm 1 Forward", &kernels.rmsnorm_forward_pipeline, &bg.norm1, (1, 1, 1));
+                kernels.dispatch_gemm_forward(encoder, "Decode QKV Projection", &bg.qkv, 1, d, 3 * d);
                 kernels.dispatch_prebaked_1d(
                     encoder,
-                    "Decode Depth Mix Forward",
-                    &kernels.mix_axpby_pipeline,
-                    bg,
-                    vec4,
+                    "Decode RoPE Forward",
+                    &kernels.rope_at_pipeline,
+                    &bg.rope,
+                    ((self.head_dim / 2) * self.num_heads) as usize,
                 );
-            }
-
-            kernels.dispatch_prebaked(
-                encoder,
-                "Decode RMSNorm 1 Forward",
-                &kernels.rmsnorm_forward_pipeline,
-                &layer.bg.norm1,
-                (1, 1, 1),
-            );
-
-            kernels.dispatch_gemm_forward(encoder, "Decode QKV Projection", &layer.bg.qkv, 1, d, 3 * d);
-
-            kernels.dispatch_prebaked_1d(
-                encoder,
-                "Decode RoPE Forward",
-                &kernels.rope_at_pipeline,
-                &layer.bg.rope,
-                ((self.head_dim / 2) * self.num_heads) as usize,
-            );
-
-            if self.qk_norm {
+                if self.qk_norm {
+                    kernels.dispatch_prebaked(encoder, "Decode QK-Norm Forward", &kernels.qk_norm_forward_pipeline, &bg.qk_norm, (1, heads, 1));
+                }
+                kernels.dispatch_prebaked_1d(encoder, "Decode KV Append", &kernels.kv_append_pipeline, &bg.append, vec4);
                 kernels.dispatch_prebaked(
                     encoder,
-                    "Decode QK-Norm Forward",
-                    &kernels.qk_norm_forward_pipeline,
-                    &layer.bg.qk_norm,
-                    (1, heads, 1),
+                    "Decode Causal Attention Forward",
+                    kernels.attn_decode_pipeline_for(self.head_dim),
+                    &bg.attn,
+                    (heads.div_ceil(64), 1, 1),
                 );
+
+                match &bg.out_gated {
+                    Some(g) => kernels.dispatch_gemm_forward(encoder, "Decode Attn Out Forward (gated)", g, 1, d, d),
+                    None => kernels.dispatch_gemm_forward(encoder, "Decode Attn Out Forward", &bg.out, 1, d, d),
+                }
+                match &bg.residual1_gated {
+                    Some(g) => kernels.dispatch_prebaked_1d(encoder, "Decode Residual 1 Forward (gated)", &kernels.loop_scaled_add_pipeline, g, vec4),
+                    None => kernels.dispatch_prebaked_1d(encoder, "Decode Residual 1 Forward", &kernels.add_tensors_pipeline, &bg.residual1, vec4),
+                }
+
+                kernels.dispatch_prebaked(encoder, "Decode RMSNorm 2 Forward", &kernels.rmsnorm_forward_pipeline, &bg.norm2, (1, 1, 1));
+                kernels.dispatch_gemm_forward(encoder, "Decode Gate-Up Forward", &bg.gate_up, 1, d, 2 * inter);
+                kernels.dispatch_prebaked_1d(
+                    encoder,
+                    "Decode SwiGLU Forward",
+                    &kernels.swiglu_forward_pipeline,
+                    &bg.swiglu,
+                    (self.intermediate_dim / 4) as usize,
+                );
+                match &bg.down_gated {
+                    Some(g) => kernels.dispatch_gemm_forward(encoder, "Decode Down Forward (gated)", g, 1, inter, d),
+                    None => kernels.dispatch_gemm_forward(encoder, "Decode Down Forward", &bg.down, 1, inter, d),
+                }
+                match &bg.residual2_gated {
+                    Some(g) => kernels.dispatch_prebaked_1d(encoder, "Decode Residual 2 Forward (gated)", &kernels.loop_scaled_add_pipeline, g, vec4),
+                    None => kernels.dispatch_prebaked_1d(encoder, "Decode Residual 2 Forward", &kernels.add_tensors_pipeline, &bg.residual2, vec4),
+                }
             }
-
-            kernels.dispatch_prebaked_1d(
-                encoder,
-                "Decode KV Append",
-                &kernels.kv_append_pipeline,
-                &layer.bg.append,
-                vec4,
-            );
-
-            kernels.dispatch_prebaked(
-                encoder,
-                "Decode Causal Attention Forward",
-                kernels.attn_decode_pipeline_for(self.head_dim),
-                &layer.bg.attn,
-                (heads.div_ceil(64), 1, 1),
-            );
-
-            kernels.dispatch_gemm_forward(encoder, "Decode Attn Out Forward", &layer.bg.out, 1, d, d);
-
-            kernels.dispatch_prebaked_1d(
-                encoder,
-                "Decode Residual 1 Forward",
-                &kernels.add_tensors_pipeline,
-                &layer.bg.residual1,
-                vec4,
-            );
-
-            kernels.dispatch_prebaked(
-                encoder,
-                "Decode RMSNorm 2 Forward",
-                &kernels.rmsnorm_forward_pipeline,
-                &layer.bg.norm2,
-                (1, 1, 1),
-            );
-
-            kernels.dispatch_gemm_forward(encoder, "Decode Gate-Up Forward", &layer.bg.gate_up, 1, d, 2 * inter);
-
-            kernels.dispatch_prebaked_1d(
-                encoder,
-                "Decode SwiGLU Forward",
-                &kernels.swiglu_forward_pipeline,
-                &layer.bg.swiglu,
-                (self.intermediate_dim / 4) as usize,
-            );
-
-            kernels.dispatch_gemm_forward(encoder, "Decode Down Forward", &layer.bg.down, 1, inter, d);
-
-            kernels.dispatch_prebaked_1d(
-                encoder,
-                "Decode Residual 2 Forward",
-                &kernels.add_tensors_pipeline,
-                &layer.bg.residual2,
-                vec4,
-            );
         }
 
         kernels.dispatch_prebaked(
@@ -679,8 +868,8 @@ fn residual_bg(
     device: &wgpu::Device,
     kernels: &KernelRegistry,
     node: &str,
-    src: &GpuBuffer,
-    dst: &GpuBuffer,
+    src: &wgpu::Buffer,
+    dst: &wgpu::Buffer,
     count_vec4: u32,
 ) -> BindGroup {
     let u = make_uniform_buf(
@@ -697,6 +886,25 @@ fn residual_bg(
         device,
         &kernels.add_tensors_pipeline.get_bind_group_layout(0),
         &format!("{node}_bg"),
-        &[&u, &src.buffer, &dst.buffer],
+        &[&u, src, dst],
+    )
+}
+
+/// `dst = a + alpha * b` on one row: the gated residual of a looped pass.
+fn scaled_add_bg(
+    device: &wgpu::Device,
+    kernels: &KernelRegistry,
+    node: &str,
+    gates: &wgpu::Buffer,
+    uniform: &wgpu::Buffer,
+    a: &wgpu::Buffer,
+    b: &wgpu::Buffer,
+    dst: &wgpu::Buffer,
+) -> BindGroup {
+    make_bind_group(
+        device,
+        &kernels.loop_scaled_add_pipeline.get_bind_group_layout(0),
+        &format!("{node}_bg"),
+        &[uniform, gates, a, b, dst],
     )
 }

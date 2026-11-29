@@ -6,10 +6,10 @@ use anyhow::Result;
 
 impl PolarisTransformer {
     /// Every weight tensor in the frozen checkpoint order: `embed`, then per layer
-    /// `attn_norm, w_qkv, w_o, mlp_norm, w_gate_up, w_down`, then `final_norm`, `lm_head` and
-    /// the depth-mixing `alpha`. The second element is the tensor's slot in `self.muon`, where
-    /// its momentum lives, for the four hidden matrices of a layer and `None` for everything
-    /// else.
+    /// `attn_norm, w_qkv, w_o, mlp_norm, w_gate_up, w_down`, then `final_norm`, `lm_head`, the
+    /// depth-mixing `alpha` and — for a looped model — the loop's scalars. The second element is
+    /// the tensor's slot in `self.muon`, where its momentum lives, for the four hidden matrices
+    /// of a layer and `None` for everything else.
     ///
     /// One list, not two: the weights file and the optimizer-state file are both sliced along
     /// this walk, so the moment arrays can never land on the wrong tensor.
@@ -29,6 +29,11 @@ impl PolarisTransformer {
         out.push((&self.final_norm, None));
         out.push((&self.lm_head, None));
         out.push((&self.alpha, None));
+        // The injection logit and the gate logits go last, so a checkpoint written before looped
+        // depth existed still loads as the dense model it is: the file simply ends at `alpha`.
+        if let Some(gates) = &self.loop_gates {
+            out.push((gates, None));
+        }
         out
     }
 
@@ -84,18 +89,39 @@ impl PolarisTransformer {
         };
 
         let params = self.weights_in_save_order();
-        let last = params.len().saturating_sub(1);
-        for (i, (param, _)) in params.iter().enumerate() {
+        // Two optional tails have existed: the depth-mixing scalars (added with that mechanism)
+        // and the loop's scalars (added with this one). A file that ends exactly on either
+        // boundary is an older checkpoint of the same architecture and keeps its initialisation
+        // for whatever is missing; anything shorter is a different model, which `read_param`
+        // names.
+        let total: usize = params.iter().map(|(p, _)| p.elements).sum();
+        let loop_len = self.loop_gates.as_ref().map_or(0, |g| g.elements);
+        let alpha_len = self.alpha.elements;
+        let ends = [total - loop_len - alpha_len, total - loop_len];
+        for (param, _) in params.iter() {
             if let Err(err) = read_param(&param.val) {
-                // Depth-mixing scalars sit at the very end; checkpoints written before the
-                // mechanism existed stop right here and keep their identity initialisation.
-                // Anywhere else a short file is a different architecture, which read_param
-                // already spelled out.
-                if i == last {
+                if ends.contains(&floats.len()) {
                     break;
                 }
                 return Err(err);
             }
+        }
+        if floats.len() != total && !ends.contains(&floats.len()) {
+            anyhow::bail!(
+                "Checkpoint {} holds {} f32 values while this model has {total}: the file is longer                  than the model it is being read into",
+                path.display(),
+                floats.len()
+            );
+        }
+        // A looped run cannot be resumed dense: the scalars are initialised, the graph applies the
+        // block `T` times and the checkpoint's own loop is what the sidecar describes. The
+        // trainer refuses a resume whose sidecar disagrees; here the silent case — a file with no
+        // loop scalars loaded into a looped model — is named.
+        if self.loop_gates.is_some() && floats.len() < total {
+            println!(
+                "  ⚠️  {} has no loop scalars: the loop's gates and the injection weight start at                  their recipe values (w = 0.99, gates = 0.5) and were never trained",
+                path.display()
+            );
         }
 
         // Weight tying: the head slot was read above like every other tensor, and is now replaced

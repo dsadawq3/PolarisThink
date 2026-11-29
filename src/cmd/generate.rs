@@ -39,25 +39,82 @@ pub(crate) struct SidecarArch {
     /// Absent in a sidecar written before the flag existed: the standard attention, which is
     /// what those weights were trained on.
     pub attention_mscale: bool,
+    /// Looped depth, which is part of the function and not a training setting: a `T = 4`
+    /// checkpoint decoded by a graph that applies the block once answers as a different model.
+    /// Absent in a sidecar written before the loop existed, and then it is the dense `T = 1`.
+    pub loop_count: usize,
+    pub loop_gates: bool,
+    pub loop_input_inject: bool,
+    pub loop_boundary_norm: bool,
 }
 
 pub(crate) fn read_sidecar(checkpoint: &Path) -> Option<SidecarArch> {
     let text = std::fs::read_to_string(checkpoint.with_extension("json")).ok()?;
-    let parsed: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let c = parsed.get("model_config")?;
-    let num = |key: &str| c.get(key).and_then(|v| v.as_u64()).map(|v| v as usize);
-    Some(SidecarArch {
-        vocab_size: num("vocab_size")?,
-        hidden_dim: num("hidden_dim")?,
-        intermediate_dim: num("intermediate_dim")?,
-        num_layers: num("num_layers")?,
-        num_heads: num("num_heads")?,
-        seq_len: num("seq_len")?,
-        qk_norm: c.get("qk_norm").and_then(|v| v.as_bool()).unwrap_or(true),
-        depth_mix: c.get("train_depth_mix").and_then(|v| v.as_bool()).unwrap_or(false),
-        tie_embeddings: c.get("tie_embeddings").and_then(|v| v.as_bool()).unwrap_or(false),
-        attention_mscale: c.get("attention_mscale").and_then(|v| v.as_bool()).unwrap_or(false),
-    })
+    SidecarArch::parse(&text)
+}
+
+impl SidecarArch {
+    /// The `model_config` object of a sidecar, or `None` when a required shape key is missing.
+    /// Split from the file I/O so the defaults for the graph switches a sidecar may not carry
+    /// are testable without a checkpoint on disk.
+    fn parse(text: &str) -> Option<Self> {
+        let parsed: serde_json::Value = serde_json::from_str(text).ok()?;
+        let c = parsed.get("model_config")?;
+        let num = |key: &str| c.get(key).and_then(|v| v.as_u64()).map(|v| v as usize);
+        let flag = |key: &str| c.get(key).and_then(|v| v.as_bool()).unwrap_or(false);
+        Some(SidecarArch {
+            vocab_size: num("vocab_size")?,
+            hidden_dim: num("hidden_dim")?,
+            intermediate_dim: num("intermediate_dim")?,
+            num_layers: num("num_layers")?,
+            num_heads: num("num_heads")?,
+            seq_len: num("seq_len")?,
+            qk_norm: c.get("qk_norm").and_then(|v| v.as_bool()).unwrap_or(true),
+            depth_mix: flag("train_depth_mix"),
+            tie_embeddings: flag("tie_embeddings"),
+            attention_mscale: flag("attention_mscale"),
+            loop_count: num("loop_count").unwrap_or(1),
+            loop_gates: flag("loop_gates"),
+            loop_input_inject: flag("loop_input_inject"),
+            loop_boundary_norm: flag("loop_boundary_norm"),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SidecarArch;
+
+    /// Generation must rebuild the graph the weights were trained on. The loop is the switch this
+    /// is easiest to get silently wrong — a `T = 4` checkpoint decoded by a density-1 graph
+    /// produces fluent text from a model nobody trained — so the sidecar reader is held to both
+    /// sides of it here, with no checkpoint and no device.
+    #[test]
+    fn the_sidecar_carries_the_loop_and_defaults_to_dense() {
+        let dense = r#"{"model_config":{"vocab_size":256,"hidden_dim":8,"intermediate_dim":8,
+                         "num_layers":1,"num_heads":2,"seq_len":64,"qk_norm":true,
+                         "train_depth_mix":false}}"#;
+        let arch = SidecarArch::parse(dense).expect("a sidecar without loop keys is still readable");
+        assert_eq!(arch.loop_count, 1, "a missing loop_count is the dense model it describes");
+        assert!(!arch.loop_gates && !arch.loop_input_inject && !arch.loop_boundary_norm);
+
+        let looped = r#"{"model_config":{"vocab_size":256,"hidden_dim":8,"intermediate_dim":8,
+                          "num_layers":1,"num_heads":2,"seq_len":64,"qk_norm":true,
+                          "loop_count":4,"loop_gates":true,"loop_input_inject":true,
+                          "loop_boundary_norm":true,"loop_inject_weight":0.989}}"#;
+        let arch = SidecarArch::parse(looped).expect("a looped sidecar parses");
+        assert_eq!(arch.loop_count, 4);
+        assert!(arch.loop_gates && arch.loop_input_inject && arch.loop_boundary_norm);
+    }
+}
+
+/// The loop fields of a config built from a sidecar. One function so `generate`, `trace` and
+/// `analyse` cannot disagree about what a checkpoint's depth is.
+pub(crate) fn apply_loop(config: &mut ModelConfig, arch: &SidecarArch) {
+    config.loop_count = arch.loop_count.max(1);
+    config.loop_gates = arch.loop_gates;
+    config.loop_input_inject = arch.loop_input_inject;
+    config.loop_boundary_norm = arch.loop_boundary_norm;
 }
 
 /// Where the logits of the next token come from.
@@ -201,6 +258,16 @@ pub async fn run_generation(
     // A multi-scale checkpoint decoded with one frequency and one window is a different
     // attention, so this one comes from the sidecar like the other two graph switches.
     let attention_mscale = arch.as_ref().map(|a| a.attention_mscale).unwrap_or(false);
+    // The loop is the fourth graph switch and the least forgiving: a `T = 4` checkpoint decoded
+    // with one pass is a model nobody trained, and nothing about the text would say so.
+    if let Some(arch) = arch.as_ref() {
+        if arch.loop_count > 1 {
+            println!(
+                "  🔁 Looped depth from the checkpoint: T = {} (gates {}, injection {}, boundary norm {})",
+                arch.loop_count, arch.loop_gates, arch.loop_input_inject, arch.loop_boundary_norm
+            );
+        }
+    }
     let batch_size = 1;
 
     if let Some(ref bp) = bpe_path {
@@ -220,6 +287,9 @@ pub async fn run_generation(
         config.tie_embeddings = tie_embeddings;
         config.train_depth_mix = depth_mix;
         config.attention_mscale = attention_mscale;
+        if let Some(arch) = arch.as_ref() {
+            apply_loop(&mut config, arch);
+        }
 
         let mut model = PolarisTransformer::new(engine, kernels, config, batch_size)?;
         model.load_checkpoint(engine, kernels, &args.checkpoint)?;
@@ -339,6 +409,9 @@ pub async fn run_generation(
     config.tie_embeddings = tie_embeddings;
     config.train_depth_mix = depth_mix;
     config.attention_mscale = attention_mscale;
+    if let Some(arch) = arch.as_ref() {
+        apply_loop(&mut config, arch);
+    }
 
     let mut model = PolarisTransformer::new(engine, kernels, config, batch_size)?;
     model.load_checkpoint(engine, kernels, &args.checkpoint)?;

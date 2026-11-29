@@ -73,7 +73,9 @@ impl<'a> Trainer<'a> {
             let d = self.model.config.hidden_dim as u32;
             let inter = self.model.config.intermediate_dim as u32;
             for l in 0..self.model.config.num_layers {
-                let bg = &self.model.layer_bind_groups[l];
+                // The first pass of the block: the timing is about the GEMM shapes, which every
+                // pass of a loop shares.
+                let bg = &self.model.layer_bind_groups[l][0].block;
                 self.kernels.dispatch_gemm_forward(&mut enc_gemm, "QKV", &bg.qkv_fwd, b_s, d, 3 * d);
                 self.kernels.dispatch_gemm_forward(&mut enc_gemm, "Out", &bg.out_fwd, b_s, d, d);
                 self.kernels.dispatch_gemm_forward(&mut enc_gemm, "GateUp", &bg.gate_up_fwd, b_s, d, 2 * inter);
@@ -88,7 +90,7 @@ impl<'a> Trainer<'a> {
             let mut enc_attn = self.engine.device.create_command_encoder(&CommandEncoderDescriptor { label: None });
             let seq = self.model.config.seq_len as u32;
             for l in 0..self.model.config.num_layers {
-                let bg = &self.model.layer_bind_groups[l];
+                let bg = &self.model.layer_bind_groups[l][0].block;
                 self.kernels.dispatch_prebaked(&mut enc_attn, "Attn", self.kernels.attn_forward_pipeline_for(self.model.config.head_dim), &bg.attn_fwd, (seq.div_ceil(64), (self.model.batch_size * self.model.config.num_heads) as u32, 1));
             }
             self.engine.queue.submit(std::iter::once(enc_attn.finish()));

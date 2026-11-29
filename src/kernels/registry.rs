@@ -97,6 +97,10 @@ use super::gemm::*;
 use super::loss::{
     CE_VC_MARKER, CROSS_ENTROPY_REGISTER_WGSL, CROSS_ENTROPY_WGSL, GRAD_SQNORM_WGSL,
 };
+use super::loopops::{
+    LOOP_BLEND_DOT_WGSL, LOOP_BLEND_WGSL, LOOP_DOT_WGSL, LOOP_GATE_FINALIZE_WGSL,
+    LOOP_SCALED_ADD_WGSL, LOOP_SCALE_WGSL,
+};
 use super::mix::{ADD_TENSORS_WGSL, MIX_AXPBY_WGSL, MIX_DOT_WGSL};
 use super::norm::{
     COLUMN_SUM_WGSL, QK_HD_MARKER, QK_NORM_BACKWARD_WGSL, QK_NORM_FORWARD_WGSL,
@@ -170,6 +174,15 @@ pub struct KernelRegistry {
     pub axpby_pipeline: ComputePipeline,
     pub mix_axpby_pipeline: ComputePipeline,
     pub mix_dot_pipeline: ComputePipeline,
+    /// Looped depth (`nn::loop_depth`, `kernels/loopops.rs`): the gated residual, the input
+    /// re-injection, the scaled gradient copies, the two gate reductions and the chain rule
+    /// that turns them into `dL/dtheta`. Never dispatched at `loop_count = 1`.
+    pub loop_scaled_add_pipeline: ComputePipeline,
+    pub loop_blend_pipeline: ComputePipeline,
+    pub loop_scale_pipeline: ComputePipeline,
+    pub loop_dot_pipeline: ComputePipeline,
+    pub loop_blend_dot_pipeline: ComputePipeline,
+    pub loop_gate_finalize_pipeline: ComputePipeline,
     pub muon_update_pipeline: ComputePipeline,
     /// Incremental decoding, one token per dispatch: position encoding at an explicit `pos`,
     /// the KV-cache append, and the cached attention (which has its own per-width variants).
@@ -775,6 +788,12 @@ struct ElementwisePipelines {
     mix_dot: ComputePipeline,
     transpose: ComputePipeline,
     transpose_add: ComputePipeline,
+    loop_scaled_add: ComputePipeline,
+    loop_blend: ComputePipeline,
+    loop_scale: ComputePipeline,
+    loop_dot: ComputePipeline,
+    loop_blend_dot: ComputePipeline,
+    loop_gate_finalize: ComputePipeline,
 }
 
 impl KernelRegistry {
@@ -952,6 +971,12 @@ impl KernelRegistry {
             mix_dot: engine.create_compute_pipeline("Mix Dot", MIX_DOT_WGSL, "main")?,
             transpose: engine.create_compute_pipeline("Transpose", TRANSPOSE_WGSL, "main")?,
             transpose_add: engine.create_compute_pipeline("Transpose Add", TRANSPOSE_ADD_WGSL, "main")?,
+            loop_scaled_add: engine.create_compute_pipeline("Loop Scaled Add", LOOP_SCALED_ADD_WGSL, "main")?,
+            loop_blend: engine.create_compute_pipeline("Loop Blend", LOOP_BLEND_WGSL, "main")?,
+            loop_scale: engine.create_compute_pipeline("Loop Scale", LOOP_SCALE_WGSL, "main")?,
+            loop_dot: engine.create_compute_pipeline("Loop Dot", LOOP_DOT_WGSL, "main")?,
+            loop_blend_dot: engine.create_compute_pipeline("Loop Blend Dot", LOOP_BLEND_DOT_WGSL, "main")?,
+            loop_gate_finalize: engine.create_compute_pipeline("Loop Gate Finalize", LOOP_GATE_FINALIZE_WGSL, "main")?,
         })
     }
 }
@@ -1007,6 +1032,12 @@ impl KernelRegistry {
             axpby_pipeline: optim.axpby,
             mix_axpby_pipeline: elementwise.mix_axpby,
             mix_dot_pipeline: elementwise.mix_dot,
+            loop_scaled_add_pipeline: elementwise.loop_scaled_add,
+            loop_blend_pipeline: elementwise.loop_blend,
+            loop_scale_pipeline: elementwise.loop_scale,
+            loop_dot_pipeline: elementwise.loop_dot,
+            loop_blend_dot_pipeline: elementwise.loop_blend_dot,
+            loop_gate_finalize_pipeline: elementwise.loop_gate_finalize,
             muon_update_pipeline: optim.muon_update,
             rope_at_pipeline: elementwise.rope_at,
             kv_append_pipeline: elementwise.kv_append,

@@ -40,6 +40,81 @@ pub struct LayerActivations {
     pub d_norm1_out: GpuBuffer,
 }
 
+/// One application of a block beyond the first: its own activations plus the state the loop
+/// boundary of that pass reads and writes.
+///
+/// Every buffer here is a per-pass activation, not a parameter: the block's weights are the same
+/// six `Parameter`s for every pass, which is what "shared" means. The optional fields are absent
+/// exactly when the corresponding mechanism is off, so `T = 2` with no injection allocates no
+/// blend buffer and no blend bind group at all.
+pub struct LoopPass {
+    /// The block's own activations for this pass.
+    pub acts: LayerActivations,
+    /// The block input `z` of this pass, after the boundary norm and the re-injection. Absent
+    /// when neither mechanism is on: `norm1` then reads the previous pass's output directly.
+    pub z: Option<GpuBuffer>,
+    /// Parameter-free boundary norm of the previous pass's output, and its `1/rms` per row.
+    pub h_norm: Option<GpuBuffer>,
+    pub rsqrt_bound: Option<GpuBuffer>,
+    /// Raw attention and MLP projection outputs, kept because each gate's gradient is the dot
+    /// product of the residual's gradient with the projection the gate scaled.
+    pub proj_raw: Option<GpuBuffer>,
+    pub down_raw: Option<GpuBuffer>,
+    /// Gradient of this pass's block input. Absent when it is written straight into the
+    /// previous pass's `d_mlp_down` (no re-injection and no boundary norm).
+    pub dz: Option<GpuBuffer>,
+    /// `(1 - w) * dz`: what the boundary norm's backward takes. Absent when the hand-off is a
+    /// plain copy into `d_mlp_down` of the previous pass.
+    pub dz_scaled: Option<GpuBuffer>,
+    /// `w * dz`, scattered into the embedding gradient.
+    pub d_embed_scale: Option<GpuBuffer>,
+    /// `alpha_ff * d_out` and `alpha_attn * d_x_mid`: the gradients the projections' backward
+    /// GEMMs read once a gate has scaled them.
+    pub d_down: Option<GpuBuffer>,
+    pub d_proj: Option<GpuBuffer>,
+}
+
+/// The nodes a gated pass adds. Every one of them is absent on pass 1 and on a loop without
+/// gates, which is why the dense graph keeps its exact command stream.
+pub struct GatedNodes {
+    /// `proj -> attn_proj` half: the raw attention projection lands in `proj_raw`, then
+    /// `attn_proj = z + alpha_attn * proj_raw`.
+    pub out_fwd: BindGroup,
+    pub residual1: BindGroup,
+    /// `down -> mlp_down`: `mlp_down = attn_proj + alpha_ff * down_raw`.
+    pub down_fwd: BindGroup,
+    pub residual2: BindGroup,
+    pub d_down_scale: BindGroup,
+    pub d_proj_scale: BindGroup,
+    pub down_bwd_b: BindGroup,
+    pub down_bwd_a: BindGroup,
+    pub out_bwd_b: BindGroup,
+    pub out_bwd_a: BindGroup,
+    pub gate_ff_dot: BindGroup,
+    pub gate_attn_dot: BindGroup,
+}
+
+/// The nodes one pass boundary adds: the norm, the blend and the three gradients they hand back.
+pub struct LoopEntryNodes {
+    /// `h_norm = rmsnorm(out_{p-1})` with a gain of ones (parameter-free).
+    pub boundary_fwd: Option<BindGroup>,
+    /// `z = w * e + (1 - w) * h_norm`.
+    pub blend: Option<BindGroup>,
+    /// `raw[inject] += <dz, e - h_norm>`.
+    pub blend_dot: Option<BindGroup>,
+    /// `d_embed_scale = w * dz`, scattered into the embedding gradient.
+    pub embed_scale: Option<BindGroup>,
+    /// The scatter itself: `embed.grad += lookup(inputs, d_embed_scale)`. It is the global
+    /// embedding-backward node bound to the pass's scaled gradient instead of `d_x`.
+    pub embed_bwd: Option<BindGroup>,
+    /// The hand-off to the previous pass: `(1 - w) * dz` when the input was re-injected, written
+    /// into the previous pass's `d_mlp_down` when there is no boundary norm and into the scratch
+    /// the boundary norm's backward reads when there is.
+    pub handoff: Option<BindGroup>,
+    /// `d_mlp_down[p-1] = rmsnorm_backward(dz_scaled, out_{p-1})`.
+    pub boundary_bwd: Option<BindGroup>,
+}
+
 pub struct LayerBindGroups {
     // Forward pass
     pub norm1_fwd: BindGroup,
@@ -76,6 +151,28 @@ pub struct LayerBindGroups {
     pub norm1_bwd: BindGroup,
     pub norm1_gamma_sum: BindGroup,
     pub residual_bwd1: BindGroup,
+
+    /// Present for a pass that is not the highest one: its four weight gradients land in the
+    /// shared `dB` scratch and are added into the parameter's gradient, because the shared block
+    /// receives one contribution per pass and the GEMM writes its result instead of accumulating.
+    pub down_bwd_add: Option<BindGroup>,
+    pub gate_up_bwd_add: Option<BindGroup>,
+    pub out_bwd_add: Option<BindGroup>,
+    pub qkv_bwd_add: Option<BindGroup>,
+    /// Same idea for the two norm gains: `column_sum` stores, so a pass below the highest one
+    /// sums into a scratch and adds.
+    pub norm1_gamma_add: Option<BindGroup>,
+    pub norm2_gamma_add: Option<BindGroup>,
+}
+
+/// Everything one application of block `l` dispatches: the block's nodes, plus whatever the
+/// loop added to this application.
+pub struct PassBindGroups {
+    pub block: LayerBindGroups,
+    /// `None` on the first pass and on a loop whose gates are off.
+    pub gate: Option<GatedNodes>,
+    /// `None` on the first pass and on a dense model.
+    pub entry: Option<LoopEntryNodes>,
 }
 
 pub struct GlobalBindGroups {
@@ -96,6 +193,21 @@ pub struct GlobalBindGroups {
     /// was before the option existed.
     pub tie_refresh: Option<BindGroup>,
     pub tie_fold: Option<BindGroup>,
+
+    /// The looped model's per-pass loss probe: one final norm, LM head and cross-entropy per pass
+    /// of the last block, reading that pass's output. Only built when the loop is on, and only
+    /// dispatched on the steps the trainer asks for a per-pass row.
+    pub pass_loss: Vec<PassLossNodes>,
+    /// `raw[i] * a * (1 - a)`: the loop scalars' gradient, written after the last pass.
+    pub loop_gate_finalize: Option<BindGroup>,
+}
+
+/// One `(final norm, LM head, cross-entropy)` triple of the per-pass loss probe, writing into its
+/// own one-float loss scalar so the passes do not sum into each other.
+pub struct PassLossNodes {
+    pub final_norm: BindGroup,
+    pub lm_head: BindGroup,
+    pub cross_entropy: BindGroup,
 }
 
 /// Optimizer hyperparameters, settable from the CLI after the model is built.
@@ -123,6 +235,18 @@ pub struct PolarisTransformer {
     /// block j-1 (j == 0 is the embedding) on the way into block l. Identity at init,
     /// which makes the mixed model bit-identical to the plain residual chain.
     pub alpha: Parameter,
+    /// The loop's trainable scalars in logit space: the injection logit and two gate logits per
+    /// gated pass per block (see `ModelConfig::loop_*_index` for the layout). `None` when the
+    /// model is dense, in which case not one byte of the loop exists.
+    pub loop_gates: Option<Parameter>,
+    /// The raw `dL/dalpha` accumulations the gate dots write: same layout as `loop_gates`, read
+    /// by `loop_gate_finalize` to produce the parameter's real gradient.
+    pub loop_gate_raw: Option<GpuBuffer>,
+    /// One float per pass of the last block: the per-pass loss probe's output.
+    pub pass_loss_scalar: Vec<GpuBuffer>,
+    /// A gain of ones, the boundary norm's gamma: the parameter-free norm is the ordinary one
+    /// with this buffer bound, so there is no second RMSNorm kernel to keep in sync.
+    pub ones_gamma: Option<GpuBuffer>,
     pub layers: Vec<LayerWeights>,
     pub final_norm: Parameter,
     pub lm_head: Parameter,
@@ -131,7 +255,10 @@ pub struct PolarisTransformer {
     pub input_buf: GpuBuffer,
     pub target_buf: GpuBuffer,
     pub x_embed: GpuBuffer,
+    /// The first pass of every block: the graph a dense model has, unchanged.
     pub layer_acts: Vec<LayerActivations>,
+    /// Passes 2..=T of every block, empty when `loop_count = 1`.
+    pub loop_passes: Vec<Vec<LoopPass>>,
     /// Mixed input of every block (the depth-mixed residual stream, one per layer)
     pub mix: Vec<GpuBuffer>,
     /// Gradient of each mixed input
@@ -156,7 +283,8 @@ pub struct PolarisTransformer {
     pub subspace: Option<SubspaceState>,
 
     // Pre-Baked BindGroups for Zero-CPU-Allocation Dispatch
-    pub layer_bind_groups: Vec<LayerBindGroups>,
+    /// `[layer][pass]`: the dispatch graph of one application, with the pass's own inputs baked.
+    pub layer_bind_groups: Vec<Vec<PassBindGroups>>,
     /// [layer][source] forward mix bind groups (mix[l] += alpha[l][j] * X_j)
     pub mix_fwd_bg: Vec<Vec<BindGroup>>,
     /// [layer][source] backward mix bind groups (dX_j += alpha[l][j] * d_mix[l])
@@ -165,4 +293,47 @@ pub struct PolarisTransformer {
 
     // Precomputed dispatch grid dimensions
     pub batch_size: usize,
+    /// Whether the per-pass loss probe runs at the end of the next `forward_backward_accum`.
+    /// The trainer sets it on the steps it is about to log; the graph itself never decides.
+    pub pass_loss_probe: bool,
+}
+
+impl PolarisTransformer {
+    /// Block applications per token.
+    pub fn loop_passes(&self) -> usize {
+        self.config.loop_spec().passes()
+    }
+
+    /// The loop as the recipe's type, the way the trainer and the metrics row read it.
+    pub fn loop_spec(&self) -> crate::nn::LoopSpec {
+        self.config.loop_spec()
+    }
+
+    /// `(w, alpha_attn, alpha_ff)` of block `layer`'s 1-based `pass`, read from the host's copy of
+    /// the gate values. `None` for a dense model.
+    pub async fn loop_gate_values(
+        &self,
+        engine: &crate::vulkan::VulkanEngine,
+        layer: usize,
+    ) -> Option<Vec<(f32, f32, f32)>> {
+        let gates = self.loop_gates.as_ref()?;
+        let values = engine.read_buffer(&gates.val).await.ok()?;
+        let spec = self.config.loop_spec();
+        let sigmoid = |i: Option<usize>| match i.and_then(|i| values.get(i)) {
+            Some(&logit) => crate::nn::loop_depth::sigmoid(logit),
+            None => 1.0,
+        };
+        let w = sigmoid(self.config.loop_inject_index());
+        Some(
+            (1..=spec.passes())
+                .map(|pass| {
+                    (
+                        w,
+                        sigmoid(self.config.loop_attn_index(layer, pass)),
+                        sigmoid(self.config.loop_ff_index(layer, pass)),
+                    )
+                })
+                .collect(),
+        )
+    }
 }
