@@ -1,0 +1,23 @@
+{
+  "format_version": 2,
+  "step": 60000,
+  "tokens_seen": 46080000,
+  "last_logged_loss": 0.4854437,
+  "has_optimizer_state": true,
+  "parameters": 41120,
+  "vram_mb": 8.675392150878906,
+  "model_config": {
+    "vocab_size": 320,
+    "hidden_dim": 32,
+    "intermediate_dim": 64,
+    "num_layers": 2,
+    "num_heads": 2,
+    "head_dim": 16,
+    "seq_len": 12,
+    "eps": 0.00001,
+    "qk_norm": true,
+    "train_depth_mix": false,
+    "tie_embeddings": false,
+    "attention_mscale": false
+  }
+}

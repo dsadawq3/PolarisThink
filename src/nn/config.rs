@@ -81,7 +81,26 @@ pub struct ModelConfig {
     /// A checkpoint whose sidecar predates the flag decodes with the standard attention: see
     /// `trainer::checkpoint_format::ModelShape::attention_mscale`.
     pub attention_mscale: bool,
+    /// Looped (weight-shared) depth: `T` applications of the same block. 1 = off, the dense chain.
+    ///
+    /// The recipe (`nn::LoopSpec`) and its CPU reference are in `nn/loop_depth.rs`; this is only
+    /// the configuration. Depth in applications instead of parameters is what lets a ~5k model be
+    /// `T` times deeper than it is wide in weights, at `T - 1` gate pairs plus one scalar of cost.
+    pub loop_count: usize,
+    /// Per-pass residual gates, pass 1 ungated (`sigmoid(theta)`, start 0.5, no weight decay).
+    pub loop_gates: bool,
+    /// Input re-injection `z_t = w*e + (1-w)*h_{t-1}`, `w = sigmoid(a)`, `a` starts at `w = 0.99`.
+    pub loop_input_inject: bool,
+    /// Parameter-free RMSNorm on the state between passes. Not applied at `T = 1`.
+    pub loop_boundary_norm: bool,
 }
+
+/// Whether this build's GPU dispatch graph applies the shared block `loop_count` times.
+///
+/// The recipe, the reference and the tests are in `nn/loop_depth.rs`; the WGSL graph still runs
+/// each block once, so `loop_count > 1` is refused by `validate` instead of being silently ignored
+/// by the trainer. Flipping this constant is the single switch a graph that loops has to change.
+pub const LOOP_WIRED_IN_GPU_GRAPH: bool = false;
 
 impl ModelConfig {
     pub fn new(
@@ -116,6 +135,10 @@ impl ModelConfig {
             train_depth_mix: false,
             tie_embeddings: false,
             attention_mscale: false,
+            loop_count: 1,
+            loop_gates: false,
+            loop_input_inject: false,
+            loop_boundary_norm: false,
         }
     }
 
@@ -189,7 +212,44 @@ impl ModelConfig {
             "--intermediate-dim ({}) must be a multiple of 4: SwiGLU reads gate_up as vec4",
             self.intermediate_dim
         );
+        let loops = self.loop_spec();
+        loops.validate()?;
+        if loops.enabled() && !LOOP_WIRED_IN_GPU_GRAPH {
+            anyhow::bail!(
+                "loop_count = {} asks for {} applications of every block, but the GPU dispatch \
+                 graph of this build runs each block once: the recipe, its parameters and its \
+                 gradient-checked CPU reference live in src/nn/loop_depth.rs, and wiring them \
+                 into the graph is what flips ModelConfig::LOOP_WIRED_IN_GPU_GRAPH. Refusing the \
+                 config rather than training a dense model under a looped name; use loop_count = 1 \
+                 (the default) or {}",
+                loops.passes(),
+                loops.passes(),
+                loops.summary()
+            );
+        }
         Ok(())
+    }
+
+    /// The loop as a validated `LoopSpec`. Kept as a projection instead of a stored field so there
+    /// is one copy of the four knobs and no way for them to disagree.
+    pub fn loop_spec(&self) -> crate::nn::LoopSpec {
+        crate::nn::LoopSpec {
+            count: self.loop_count,
+            gates: self.loop_gates,
+            input_inject: self.loop_input_inject,
+            boundary_norm: self.loop_boundary_norm,
+        }
+    }
+
+    /// Block applications per token: `num_layers * T`. What the loop buys for the parameter cost.
+    pub fn logical_depth(&self) -> usize {
+        self.loop_spec().logical_depth(self.num_layers)
+    }
+
+    /// The weights the loop adds: one injection logit and two gate logits per gated pass.
+    /// The boundary norm is parameter-free, so it costs nothing here or in a checkpoint.
+    pub fn loop_extra_parameters(&self) -> usize {
+        self.loop_spec().extra_parameters()
     }
 
     /// Parameters the model trains, which is one table fewer when the token table is tied: the
@@ -206,7 +266,11 @@ impl ModelConfig {
         let final_norm_params = self.hidden_dim;
         let lm_head_params = if self.tie_embeddings { 0 } else { self.hidden_dim * self.vocab_size };
 
-        embedding_params + (self.num_layers * per_layer) + final_norm_params + lm_head_params
+        embedding_params
+            + (self.num_layers * per_layer)
+            + final_norm_params
+            + lm_head_params
+            + self.loop_extra_parameters()
     }
 }
 
@@ -225,5 +289,55 @@ mod tests {
         assert_eq!(window(64), 16);
         assert_eq!(window(32), 16);
         assert_eq!(window(8), 16);
+    }
+
+    /// Looped depth is off unless asked for, the accounting of what it costs is the recipe's, and
+    /// the number matches the CPU reference in `nn/loop_depth.rs` down to the last scalar. The
+    /// shape is the A/B's 5k model: vocab 256, hidden 8, one block, untied head.
+    #[test]
+    fn the_loop_is_off_by_default_and_costs_one_scalar_per_pass() {
+        let mut config = ModelConfig::new(256, 8, 8, 1, 2, 32);
+        assert_eq!(config.loop_count, 1);
+        assert!(!config.loop_spec().enabled());
+        assert_eq!(config.total_parameters(), 4568);
+        assert_eq!(config.logical_depth(), 1);
+        assert_eq!(config.loop_extra_parameters(), 0);
+
+        // The full recipe at T = 4: injection logit + 2 gates x 3 gated passes, nothing else.
+        config.loop_count = 4;
+        config.loop_gates = true;
+        config.loop_input_inject = true;
+        config.loop_boundary_norm = true;
+        assert_eq!(config.loop_extra_parameters(), 7);
+        assert_eq!(config.total_parameters(), 4575);
+        assert_eq!(config.logical_depth(), 4);
+        assert!(config.total_parameters() < 5_000);
+
+        // Four distinct blocks would be 5960 parameters: the loop is the depth, not the weights.
+        let dense_four = ModelConfig::new(256, 8, 8, 4, 2, 32);
+        assert_eq!(dense_four.total_parameters(), 5960);
+        assert_eq!(dense_four.logical_depth(), 4);
+    }
+
+    /// A looped config is refused while the graph cannot apply the block more than once: a run
+    /// that says "T=4" and trains one pass is worse than an error, because the A/B would compare
+    /// two dense models and call it a result.
+    #[test]
+    fn a_loop_the_graph_cannot_run_is_refused_not_ignored() {
+        let mut config = ModelConfig::new(256, 8, 8, 1, 2, 32);
+        assert!(config.validate().is_ok(), "the default has to keep validating");
+
+        config.loop_count = 4;
+        config.loop_gates = true;
+        config.loop_input_inject = true;
+        config.loop_boundary_norm = true;
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("loop_count = 4"), "{err}");
+        assert!(err.contains("src/nn/loop_depth.rs"), "{err}");
+
+        // Flags without passes are a config error of their own kind.
+        let mut flags_only = ModelConfig::new(256, 8, 8, 1, 2, 32);
+        flags_only.loop_gates = true;
+        assert!(flags_only.validate().is_err());
     }
 }

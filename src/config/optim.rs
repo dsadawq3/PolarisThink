@@ -20,6 +20,10 @@ pub struct OptimSpec {
     /// A positive rank is clamped to half of the narrowest hidden dimension when the model is
     /// built, so nothing here has to be checked against the model shape.
     pub subspace_rank: usize,
+    /// Multiplier on the scheduled LR when looped depth is on. Recurrent nets want a smaller rate
+    /// than a parameter-matched dense one (the papers peak at 3e-4 for 1.4B); the schedule itself
+    /// is unchanged. Exact 1.0 — the default — is the identity, so a non-looped run is bit-identical.
+    pub loop_lr_scale: f32,
 }
 
 impl Default for OptimSpec {
@@ -35,11 +39,23 @@ impl Default for OptimSpec {
             muon_lr: 0.0,
             muon_momentum: 0.95,
             subspace_rank: 0,
+            loop_lr_scale: 1.0,
         }
     }
 }
 
 impl OptimSpec {
+    /// The rate the optimizer actually steps with. `loop_enabled` gates the multiplier rather than
+    /// the value, so a looped arm never inherits a scale it did not ask for and a dense arm is
+    /// untouched even if the key is present.
+    pub fn lr_for(&self, scheduled: f32, loop_enabled: bool) -> f32 {
+        if loop_enabled {
+            scheduled * self.loop_lr_scale
+        } else {
+            scheduled
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         // A zero or negative peak rate makes the whole schedule zero or NaN; the Muon rate is
         // scaled by `lr / lr_max`, so this also divides the run.
@@ -90,6 +106,11 @@ impl OptimSpec {
             self.muon_momentum.is_finite() && self.muon_momentum >= 0.0 && self.muon_momentum < 1.0,
             "--muon-momentum must be in [0, 1): got {}",
             self.muon_momentum
+        );
+        anyhow::ensure!(
+            self.loop_lr_scale.is_finite() && self.loop_lr_scale > 0.0,
+            "loop_lr_scale must be finite and greater than 0: got {}",
+            self.loop_lr_scale
         );
         // --warmup-steps is deliberately not compared with --steps: a warmup longer than the
         // run is a single ramp from 0 to lr, which `schedule.rs` produces without a special

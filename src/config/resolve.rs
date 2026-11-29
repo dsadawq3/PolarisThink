@@ -74,6 +74,18 @@ pub fn resolve(raw: &TrainArgs, file: &FileConfig) -> Result<ResolvedTrain> {
             || model_file
                 .and_then(|s| s.attention_mscale)
                 .unwrap_or(model_default.attention_mscale),
+        // Looped depth has no CLI flag: it is an experiment, so it lives in the config file where
+        // the arm of the A/B is written down next to the shape it was measured on.
+        loop_count: model_file
+            .and_then(|s| s.loop_count)
+            .unwrap_or(model_default.loop_count),
+        loop_gates: model_file.and_then(|s| s.loop_gates).unwrap_or(model_default.loop_gates),
+        loop_input_inject: model_file
+            .and_then(|s| s.loop_input_inject)
+            .unwrap_or(model_default.loop_input_inject),
+        loop_boundary_norm: model_file
+            .and_then(|s| s.loop_boundary_norm)
+            .unwrap_or(model_default.loop_boundary_norm),
     };
 
     let optim_file = file.optim.as_ref();
@@ -112,6 +124,11 @@ pub fn resolve(raw: &TrainArgs, file: &FileConfig) -> Result<ResolvedTrain> {
             raw.subspace_rank,
             optim_file.and_then(|s| s.subspace_rank),
             optim_default.subspace_rank,
+        ),
+        loop_lr_scale: pick(
+            None,
+            optim_file.and_then(|s| s.loop_lr_scale),
+            optim_default.loop_lr_scale,
         ),
     };
 

@@ -1,0 +1,17 @@
+[package]
+name = "polaris-run"
+version = "0.1.0"
+edition = "2021"
+description = "GGUF inference runner for legacy AMD cards (RX 580 / Polaris) on Vulkan compute"
+
+[dependencies]
+anyhow = "1"
+bytemuck = { version = "1", features = ["derive"] }
+memmap2 = "0.9"
+pollster = "0.4"
+wgpu = "22"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

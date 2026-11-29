@@ -1,0 +1,17 @@
+{
+  "kind": "frog.modadd",
+  "modulus": 97,
+  "digits": 3,
+  "seq_len": 12,
+  "answer_span": [
+    8,
+    11
+  ],
+  "bias_fraction": 0.9,
+  "bias_max_b": 4,
+  "train_sequences": 4704,
+  "val_sequences": 4705,
+  "val_anti_sequences": 2255,
+  "train_fraction": 0.5,
+  "seed": 1
+}

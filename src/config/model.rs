@@ -5,7 +5,7 @@
 //! sidecar and the generation path are checked against. `ModelSpec::validate` builds a
 //! throwaway `ModelConfig` and delegates, so a new kernel constraint is written once.
 
-use crate::nn::ModelConfig;
+use crate::nn::{LoopSpec, ModelConfig};
 use anyhow::Result;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +19,11 @@ pub struct ModelSpec {
     pub depth_mix: bool,
     pub tie_embeddings: bool,
     pub attention_mscale: bool,
+    /// Looped depth: `T` applications of the shared block, 1 = off. See `nn::LoopSpec`.
+    pub loop_count: usize,
+    pub loop_gates: bool,
+    pub loop_input_inject: bool,
+    pub loop_boundary_norm: bool,
 }
 
 impl Default for ModelSpec {
@@ -35,11 +40,26 @@ impl Default for ModelSpec {
             depth_mix: false,
             tie_embeddings: false,
             attention_mscale: false,
+            loop_count: 1,
+            loop_gates: false,
+            loop_input_inject: false,
+            loop_boundary_norm: false,
         }
     }
 }
 
 impl ModelSpec {
+    /// The loop block as the recipe's own type, so one `validate` covers the CLI, the file and a
+    /// checkpoint sidecar.
+    pub fn loop_spec(&self) -> LoopSpec {
+        LoopSpec {
+            count: self.loop_count,
+            gates: self.loop_gates,
+            input_inject: self.loop_input_inject,
+            boundary_norm: self.loop_boundary_norm,
+        }
+    }
+
     /// Fail with the flag to change, before a device is opened or a buffer allocated.
     pub fn validate(&self) -> Result<()> {
         // Needed before the head_dim division below. `ModelConfig::validate` repeats it for
@@ -65,6 +85,10 @@ impl ModelSpec {
             train_depth_mix: self.depth_mix,
             tie_embeddings: self.tie_embeddings,
             attention_mscale: self.attention_mscale,
+            loop_count: self.loop_count,
+            loop_gates: self.loop_gates,
+            loop_input_inject: self.loop_input_inject,
+            loop_boundary_norm: self.loop_boundary_norm,
         };
         probe.validate()
     }
@@ -83,6 +107,10 @@ impl ModelSpec {
         config.train_depth_mix = self.depth_mix;
         config.tie_embeddings = self.tie_embeddings;
         config.attention_mscale = self.attention_mscale;
+        config.loop_count = self.loop_count;
+        config.loop_gates = self.loop_gates;
+        config.loop_input_inject = self.loop_input_inject;
+        config.loop_boundary_norm = self.loop_boundary_norm;
         config
     }
 }

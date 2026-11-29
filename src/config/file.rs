@@ -64,6 +64,15 @@ pub struct ModelSection {
     pub tie_embeddings: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attention_mscale: Option<bool>,
+    /// Looped (weight-shared) depth: applications of the shared block, 1 = off
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loop_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loop_gates: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loop_input_inject: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loop_boundary_norm: Option<bool>,
 }
 
 #[derive(Debug, Default, Clone, serde::Deserialize, serde::Serialize)]
@@ -90,6 +99,9 @@ pub struct OptimSection {
     /// 0 = off
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subspace_rank: Option<usize>,
+    /// Multiplier on the schedule when looped depth is on
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loop_lr_scale: Option<f32>,
 }
 
 #[derive(Debug, Default, Clone, serde::Deserialize, serde::Serialize)]
@@ -237,6 +249,10 @@ pub fn to_toml_string(resolved: &ResolvedTrain) -> Result<String> {
             depth_mix: Some(resolved.model.depth_mix),
             tie_embeddings: Some(resolved.model.tie_embeddings),
             attention_mscale: Some(resolved.model.attention_mscale),
+            loop_count: Some(resolved.model.loop_count),
+            loop_gates: Some(resolved.model.loop_gates),
+            loop_input_inject: Some(resolved.model.loop_input_inject),
+            loop_boundary_norm: Some(resolved.model.loop_boundary_norm),
         }),
         optim: Some(OptimSection {
             lr: Some(resolved.optim.lr),
@@ -249,6 +265,7 @@ pub fn to_toml_string(resolved: &ResolvedTrain) -> Result<String> {
             muon_lr: Some(resolved.optim.muon_lr),
             muon_momentum: Some(resolved.optim.muon_momentum),
             subspace_rank: Some(resolved.optim.subspace_rank),
+            loop_lr_scale: Some(resolved.optim.loop_lr_scale),
         }),
         data: Some(DataSection {
             train_file: resolved.data.train_file.clone(),
@@ -301,8 +318,7 @@ pub fn to_toml_string(resolved: &ResolvedTrain) -> Result<String> {
     Ok(format!("{HEADER}{}", shorten_floats(&body)))
 }
 
-/// Every float in the config is an f32, but the toml crate serialises f64 and prints the exact
-/// widening (`0.0020000000949949026`). Rendering the shortest f32 that round-trips keeps an
+/// Every float in the config is an f32, but the toml crate serialises f64 and prints the exact/// widening (`0.0020000000949949026`). Rendering the shortest f32 that round-trips keeps an
 /// emitted config readable and identical to what the trainer actually uses.
 fn shorten_floats(body: &str) -> String {
     body.lines()
@@ -327,4 +343,42 @@ fn shorten_floats(body: &str) -> String {
         .collect::<Vec<_>>()
         .join("
 ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The looped-depth block is part of the schema, its keys are spelled the way the report and
+    /// the A/B scripts spell them, and a typo in one of them is still an error rather than a
+    /// silently dense run.
+    #[test]
+    fn the_loop_keys_parse_and_a_typo_still_fails() {
+        let file: FileConfig = toml::from_str(
+            r#"
+[model]
+loop_count = 4
+loop_gates = true
+loop_input_inject = true
+loop_boundary_norm = true
+
+[optim]
+loop_lr_scale = 0.5
+"#,
+        )
+        .expect("the loop keys are part of the schema");
+        let model = file.model.expect("a [model] section");
+        assert_eq!(model.loop_count, Some(4));
+        assert_eq!(model.loop_gates, Some(true));
+        assert_eq!(model.loop_input_inject, Some(true));
+        assert_eq!(model.loop_boundary_norm, Some(true));
+        assert_eq!(file.optim.and_then(|o| o.loop_lr_scale), Some(0.5));
+
+        // Absent keys mean "keep the default", which is off — not an error and not a guess.
+        let empty: FileConfig = toml::from_str("[model]\nnum_layers = 2\n").unwrap();
+        assert_eq!(empty.model.unwrap().loop_count, None);
+
+        let typo = toml::from_str::<FileConfig>("[model]\nloop_counts = 4\n");
+        assert!(typo.is_err(), "a misspelled loop key must not pass silently");
+    }
 }

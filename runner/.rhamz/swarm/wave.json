@@ -1,0 +1,24 @@
+{
+  "wave": 1,
+  "goal": "Stand up polaris-run: a from-scratch GGUF inference runner for the RX 580 on Rust + WGSL, verified against an independent numpy reference before any speed work.",
+  "mergeOrder": ["gguf", "reference", "llama-graph"],
+  "contract": "The GPU is serial: at most one agent runs device work. Wave 1 is CPU-only (file format and reference). Crate lives in runner/, the model is ../models/stories15M-q4_0.gguf (gguf v3, llama arch, d=288, 6 blocks, 6 heads, ffn 768, rope 48, ctx 128, eps 1e-5, vocab 32000, tensors F32/Q4_0/Q8_0). No shared code with the trainer crate: this binary is written from scratch and must be able to disagree with it.",
+  "agents": [
+    {
+      "id": "gguf",
+      "role": "format",
+      "task": "GGUF v2/v3 reader with metadata, tensor table, F32/F16/Q4_0/Q4_1/Q5_0/Q5_1/Q8_0 dequantisation, plus a `gguf` CLI subcommand that dumps both, all covered by tests built on a synthetic file written inside the test.",
+      "write": ["runner/src/gguf", "runner/src/main.rs"],
+      "read": ["models/stories15M-q4_0.gguf"],
+      "dependsOn": []
+    },
+    {
+      "id": "reference",
+      "role": "verify",
+      "task": "Independent numpy forward pass for the same GGUF file: its own Python parser, llama graph per spec, exported logits for a fixed token sequence, plus a written spec of the exact semantics (partial rope, eps, no GQA) our GPU graph must match.",
+      "write": ["runner/reference"],
+      "read": ["models/stories15M-q4_0.gguf"],
+      "dependsOn": []
+    }
+  ]
+}
