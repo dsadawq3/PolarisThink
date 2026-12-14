@@ -24,6 +24,17 @@ pub const MODEL_SHAPES: [(usize, usize, usize); 5] = [
 /// Human labels for `MODEL_SHAPES`, in the same order.
 const MODEL_SHAPE_NAMES: [&str; 5] = ["QKV", "out", "gate+up", "down", "lm head"];
 
+/// The same five products of the 30.94M-parameter model (`d = 512`, 8 layers, `inter = 1664`,
+/// `seq 256 x batch 16` = 4096 rows), which is the training configuration the kernel work is
+/// measured against. `dB`'s output is the weight: 512x1536, 512x512, 512x3328, 1664x512, 512x2048.
+pub const MODEL_SHAPES_30M: [(usize, usize, usize); 5] = [
+    (4096, 512, 1536),
+    (4096, 512, 512),
+    (4096, 512, 3328),
+    (4096, 1664, 512),
+    (4096, 512, 2048),
+];
+
 fn parse_gemm_shape(spec: &str) -> Result<(usize, usize, usize)> {
     let parts: Vec<&str> = spec.split(['x', 'X', '*']).collect();
     if parts.len() != 3 {
@@ -46,11 +57,16 @@ fn parse_gemm_shape(spec: &str) -> Result<(usize, usize, usize)> {
 }
 
 /// `--shape model` / `--shape model-shapes` expands to the reference-model workload,
-/// anything else is parsed as one MxKxN triple.
+/// `--shape 30m` / `--shape model-30m` to the 30.94M-parameter one, anything else is parsed as one
+/// MxKxN triple.
 fn expand_shape_spec(spec: &str, out: &mut Vec<(usize, usize, usize)>) -> Result<()> {
     let lowered = spec.trim().to_ascii_lowercase();
     if lowered == "model" || lowered == "model-shapes" {
         out.extend_from_slice(&MODEL_SHAPES);
+        return Ok(());
+    }
+    if lowered == "30m" || lowered == "model-30m" {
+        out.extend_from_slice(&MODEL_SHAPES_30M);
         return Ok(());
     }
     out.push(parse_gemm_shape(spec)?);
@@ -94,8 +110,9 @@ struct VariantSet {
 }
 
 impl VariantSet {
-    /// `both` keeps the reference pair (v1 against v3); otherwise a `+`/`,` separated list
-    /// of kernel names, e.g. `v3+v4`, prints one row per kernel over the same shapes.
+    /// `both` keeps the reference pair (v1 against v3); `all` adds the three generated tiles;
+    /// otherwise a `+`/`,` separated list of kernel names, e.g. `v5+v6`, prints one row per
+    /// kernel over the same shapes.
     ///
     /// `auto` times the same pair and leaves the decision to `is_auto_pick`, which tags the
     /// row the training run would actually dispatch for each shape: the answer to "what does
@@ -104,6 +121,17 @@ impl VariantSet {
         let lowered = text.trim().to_ascii_lowercase();
         if lowered == "both" || lowered == "compare" || lowered == "v1v3" || lowered == "auto" {
             return Some(Self { list: vec![GemmVariant::V1, GemmVariant::V3] });
+        }
+        if lowered == "all" {
+            return Some(Self {
+                list: vec![
+                    GemmVariant::V1,
+                    GemmVariant::V3,
+                    GemmVariant::V5,
+                    GemmVariant::V6,
+                    GemmVariant::V7,
+                ],
+            });
         }
         let mut list = Vec::new();
         for part in lowered.split(['+', ',']) {
@@ -528,26 +556,33 @@ fn is_auto_pick(direction: Direction, variant: GemmVariant, (_, k, n): (usize, u
     picked == variant
 }
 
-fn print_model_legend(shapes: &[(usize, usize, usize)], reference_workload: bool) {
-    if !reference_workload {
-        return;
-    }
-    let matches = shapes
-        .iter()
-        .zip(MODEL_SHAPES.iter())
-        .all(|(a, b)| a == b);
-    if !matches {
-        return;
-    }
-    println!("  {}", "reference model: d=192, 6 layers, 6 heads, intermediate=512, batch×ctx=4096".dimmed());
-    for (shape, name) in MODEL_SHAPES.iter().zip(MODEL_SHAPE_NAMES.iter()) {
-        println!(
-            "  {} {}×{}×{}",
-            format!("{:<8}", name).dimmed(),
-            shape.0,
-            shape.1,
-            shape.2
-        );
+fn print_model_legend(shapes: &[(usize, usize, usize)]) {
+    let sets: [(&str, &[(usize, usize, usize)], [&str; 5]); 2] = [
+        (
+            "reference model: d=192, 6 layers, 6 heads, intermediate=512, batch×ctx=4096",
+            &MODEL_SHAPES,
+            MODEL_SHAPE_NAMES,
+        ),
+        (
+            "training model: d=512, 8 layers, 8 heads, intermediate=1664, batch×ctx=4096",
+            &MODEL_SHAPES_30M,
+            MODEL_SHAPE_NAMES,
+        ),
+    ];
+    for (title, set, names) in sets {
+        if shapes.len() != set.len() || !shapes.iter().zip(set.iter()).all(|(a, b)| a == b) {
+            continue;
+        }
+        println!("  {}", title.dimmed());
+        for (shape, name) in set.iter().zip(names.iter()) {
+            println!(
+                "  {} {}×{}×{}",
+                format!("{:<8}", name).dimmed(),
+                shape.0,
+                shape.1,
+                shape.2
+            );
+        }
     }
 }
 
@@ -578,7 +613,8 @@ pub async fn run_benchmark(
         }
     } else {
         for spec in &args.shapes {
-            if spec.trim().eq_ignore_ascii_case("model") {
+            let lowered = spec.trim().to_ascii_lowercase();
+            if matches!(lowered.as_str(), "model" | "model-shapes" | "30m" | "model-30m") {
                 reference_workload = true;
             }
             expand_shape_spec(spec, &mut shapes)?;
@@ -642,7 +678,7 @@ pub async fn run_benchmark(
     }
 
     println!("  {}", "─".repeat(82).dimmed());
-    print_model_legend(&shapes, reference_workload);
+    print_model_legend(&shapes);
     println!("  % Peak is measured against {:.2} TFLOPS (RX 580 FP32).", peak);
     println!(
         "  {} --model-shapes (or --shape model) runs the five reference GEMMs forward, dA and dB; --variant both pairs kernels.",

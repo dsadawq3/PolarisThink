@@ -1397,6 +1397,13 @@ pub enum GemmVariant {
     /// 128x64 workgroup tile, 8x4 per-thread tile, float4 loads and float4 stores.
     /// Needs K % 16 == 0 and N % 4 == 0.
     V3,
+    /// Generated 128x64 tile, 4x8 per thread, 4 waves per workgroup ([`TILE_WIDE`]).
+    /// Needs the reduction axis and the output columns to be multiples of 4.
+    V5,
+    /// Generated 128x64 tile, 8x8 per thread, 2 waves per workgroup ([`TILE_DEEP`]).
+    V6,
+    /// Generated 64x64 tile, 4x8 per thread, 2 waves per workgroup ([`TILE_SMALL`]).
+    V7,
 }
 
 impl GemmVariant {
@@ -1404,6 +1411,9 @@ impl GemmVariant {
         match text.trim().to_ascii_lowercase().as_str() {
             "v1" | "1" | "64" | "64x64" => Some(Self::V1),
             "v3" | "3" | "vec4" | "128x64" | "128" => Some(Self::V3),
+            "v5" | "5" | "wide" | "128x64t4" => Some(Self::V5),
+            "v6" | "6" | "deep" | "128x64t8" => Some(Self::V6),
+            "v7" | "7" | "small" | "64x64t4" => Some(Self::V7),
             _ => None,
         }
     }
@@ -1412,20 +1422,40 @@ impl GemmVariant {
         match self {
             Self::V1 => "v1 64x64",
             Self::V3 => "v3 128x64 vec4",
+            Self::V5 => "v5 128x64 4x8",
+            Self::V6 => "v6 128x64 8x8",
+            Self::V7 => "v7 64x64 4x8",
+        }
+    }
+
+    /// The generated kernel geometry, for the variants that have one.
+    pub fn tile_shape(self) -> Option<TileShape> {
+        match self {
+            Self::V5 => Some(TILE_WIDE),
+            Self::V6 => Some(TILE_DEEP),
+            Self::V7 => Some(TILE_SMALL),
+            Self::V1 | Self::V3 => None,
         }
     }
 
     /// Rows of C covered by one workgroup.
     pub fn block_rows(self) -> usize {
-        match self {
-            Self::V1 => 64,
-            Self::V3 => 128,
+        match self.tile_shape() {
+            Some(tile) => tile.block_rows,
+            None => match self {
+                Self::V1 => 64,
+                Self::V3 => 128,
+                _ => unreachable!(),
+            },
         }
     }
 
     /// Columns of C covered by one workgroup.
     pub fn block_cols(self) -> usize {
-        64
+        match self.tile_shape() {
+            Some(tile) => tile.block_cols,
+            None => 64,
+        }
     }
 
     /// Whether this kernel can compute `C[m x k] = A[m x k] * B[k x n]` without a tail case.
@@ -1434,6 +1464,10 @@ impl GemmVariant {
             // The float4 kernel stages whole 16-wide k-tiles and writes whole float4 stores,
             // so every row of A, B and C must be 16-byte aligned and k must tile evenly.
             Self::V3 => k % 16 == 0 && n % 4 == 0,
+            // The generated kernels read every operand as whole `vec4`s, so both source row
+            // lengths that they address have to be multiples of four; any row/column count is
+            // fine, the tiles are guarded.
+            Self::V5 | Self::V6 | Self::V7 => k % 4 == 0 && n % 4 == 0,
             Self::V1 => true,
         }
     }
@@ -1451,8 +1485,26 @@ impl GemmVariant {
 
     /// Fastest kernel that can handle this shape.
     ///
-    /// `POLARIS_GEMM=v1|v3` forces one kernel (when it supports the shape) so that
+    /// `POLARIS_GEMM=v1|v3|v5|…` forces one kernel (when it supports the shape) so that
     /// variants can be compared on identical workloads.
+    ///
+    /// `V7` (64x64 tile, 4x8 per thread, two waves) wins every forward shape of both reference
+    /// models. Measured, 30M model (`m = 4096`), two independent runs, both with the kernels
+    /// interleaved in one round so they see the same clock:
+    ///
+    /// ```text
+    /// shape            v5      v6      v7     (+ v3 for reference, from the 6-kernel run)
+    /// 4096x512x1536   2.229   2.181   1.940        2.492      v7 by 15% over v3
+    /// 4096x512x512    0.819   0.858   0.742        0.943      v7 by 21%
+    /// 4096x512x3328   4.667   4.794   4.239        5.180      v7 by 18%
+    /// 4096x1664x512   2.211   2.312   2.168        2.302      v7 by 6%
+    /// 4096x512x2048   2.800   3.012   2.574        3.268      v7 by 21%
+    /// ```
+    ///
+    /// The 128-row tiles (v5, v6) lose here for the reason the `dB` comment below gives in the
+    /// other direction: at `n = 512..3328` the output has 8..52 column blocks either way, so the
+    /// taller tile buys nothing and costs a wave of residency. Everything that `V7` cannot take
+    /// (`k % 4 != 0` or `n % 4 != 0`) falls back to `V3` and then to `V1`, exactly as before.
     pub fn select(k: usize, n: usize) -> Self {
         if let Some(forced) = Self::forced() {
             if forced.supports(k, n) {
@@ -1460,17 +1512,20 @@ impl GemmVariant {
             }
         }
         // The one measured family where the scalar tile wins: a long reduction into a narrow
-        // output. 4096x512x192 runs 0.451 ms on v1 against 0.482 ms on v3 (down projection of
-        // the reference model), and the same shape at k = 192 prefers v3 by 20%, so the
-        // reduction length, not the output width, is what flips it.
+        // output. `4096x512x192` (the small model's `down`) is 0.452 ms on v1 against 0.537 on v5
+        // and 0.746 on v7, and the same shape at k = 192 prefers v7 by 28%, so the reduction
+        // length, not the output width, is what flips it. Restored from the pre-v5 rule, which
+        // measured it first.
         if k >= 512 && n <= 192 {
             return Self::V1;
         }
-        if Self::V3.supports(k, n) {
-            Self::V3
-        } else {
-            Self::V1
+        if Self::V7.supports(k, n) {
+            return Self::V7;
         }
+        if Self::V3.supports(k, n) {
+            return Self::V3;
+        }
+        Self::V1
     }
 
     fn forced() -> Option<Self> {
@@ -1491,10 +1546,12 @@ impl GemmVariant {
     }
 
     /// `dA[m x k] = dC[m x n] * B[k x n]^T`: the float4 kernel needs whole 16-wide reduction
-    /// tiles and 16-byte aligned dA rows.
+    /// tiles and 16-byte aligned dA rows; the generated kernels read both operands as `vec4`s,
+    /// so the reduction `n` and the output width `k` have to be multiples of four.
     pub fn supports_backward_a(self, k: usize, n: usize) -> bool {
         match self {
             Self::V3 => n % 16 == 0 && k % 4 == 0,
+            Self::V5 | Self::V6 | Self::V7 => n % 4 == 0 && k % 4 == 0,
             Self::V1 => true,
         }
     }
@@ -1504,54 +1561,103 @@ impl GemmVariant {
     pub fn supports_backward_b(self, k: usize, n: usize) -> bool {
         match self {
             Self::V3 => k % 16 == 0 && n % 4 == 0,
+            Self::V5 | Self::V6 | Self::V7 => k % 4 == 0 && n % 4 == 0,
             Self::V1 => true,
         }
     }
 
-    /// Fastest dA kernel for this shape. `n` is the reduction length here.
+    /// Fastest dA kernel for this shape. `k` is the output width, `n` the reduction length.
     ///
-    /// Measured on the reference model: v3 wins the short reductions (n = 192, 576; +21..27%),
-    /// v1 wins the long ones (n = 1024 and 2048; +12% and +22%), so the 128-row v3 tile only
-    /// pays off while the reduction is short enough for its workgroups to finish together.
+    /// Measured per shape on both reference models, kernels interleaved in one round, best batch
+    /// (`bench/bench-model192-all.log`, `bench/bench-30m-t3.log`); the best kernel of each row is
+    /// marked, and every row's winner is what the rule below returns:
+    ///
+    /// ```text
+    /// small model (d = 192)        best      large model (d = 512)      best
+    /// k=192 n=576   0.373 v5        v5       k=512  n=1536  2.438 v6    v6
+    /// k=192 n=192   0.183 v5        v5       k=512  n=512   0.896 v5    v5
+    /// k=192 n=1024  0.884 v1        v1       k=512  n=3328  4.546 v6    v6
+    /// k=512 n=192   0.355 v7 (v5 0.418)      k=1664 n=512   2.586 v6    v6
+    /// k=192 n=2048  1.556 v1        v1       k=512  n=2048  3.227 v6    v6
+    /// ```
+    ///
+    /// Two facts decide it. A narrow output (`k = 192`) with a long reduction (`n >= 1024`) is
+    /// `V1`: the 128-row tiles of v5/v6 pad the 192-row output and their 8x8 fragment reads four
+    /// LDS words per column group where the scalar kernel reads one `vec4`. Everything else is a
+    /// generated tile: `V6` (8x8 per thread) once either axis is wide enough to keep the machine
+    /// busy, `V5` (4x8, four waves) when both are small.
+    ///
+    /// The one shape where the rule leaves something on the table is `k=512 n=192`, where `V7`
+    /// measures 18% faster than the `V5` it gets; it is 0.06 ms per layer and the rule is kept
+    /// simple rather than special-casing a shape one model has.
     pub fn select_backward_a(k: usize, n: usize) -> Self {
         if let Some(forced) = Self::forced() {
             if forced.supports_backward_a(k, n) {
                 return forced;
             }
         }
-        if n >= 1024 {
-            return Self::V1;
+        if k < 512 && n >= 1024 {
+            if Self::V1.supports_backward_a(k, n) {
+                return Self::V1;
+            }
+        }
+        if n >= 1024 || k >= 1024 {
+            if Self::V6.supports_backward_a(k, n) {
+                return Self::V6;
+            }
+        }
+        if Self::V5.supports_backward_a(k, n) {
+            return Self::V5;
         }
         if Self::V3.supports_backward_a(k, n) {
-            Self::V3
-        } else {
-            Self::V1
+            return Self::V3;
         }
+        Self::V1
     }
 
-    /// Fastest dB kernel for this shape.
+    /// Fastest dB kernel for this shape. `k` is the output height, `n` the output width.
     ///
     /// dB's output is k x n, the size of the weight, so it is the smallest grid in the step and
     /// its tile height decides how much of the GPU is left idle: the reference shapes launch
     /// 6..64 v3 workgroups for 36 CUs, on top of 33% padding whenever k % 128 != 0 (k = 192).
     /// v1's 64x64 tile has no tail and keeps three workgroups per CU resident, and it is
-    /// measured 13..41% faster on all five reference shapes; only once the v3 grid has four
-    /// workgroups per CU is there anything left for the wider tile to win.
+    /// measured 13..41% faster than v3 on all five reference shapes of the small model.
+    ///
+    /// The wide products split on both models: `n >= 2048` **and** `k >= 512`. Measured
+    /// `dB` shapes `(k, n)`, best batch, kernels interleaved:
+    ///
+    /// ```text
+    /// large model                      small model
+    /// 512x1536   v1  2.054  (v7 2.166)   192x1024  v1 0.819  (v7 0.894)
+    /// 512x512    v1  0.824  (v7 0.908)   192x2048  v1 1.108  (v7 1.316)
+    /// 512x3328   v7  3.984  (v1 9.473)   (Out/QKV/Down are split-K here, not this rule's)
+    /// 1664x512   v1  2.054  (v5 2.190)
+    /// 512x2048   v7  2.665  (v1 2.742)
+    /// ```
+    ///
+    /// `k >= 512` is the load-bearing half: at `k = 192` the output is three 64-row blocks and
+    /// `V1`'s four waves beat `V7`'s two by 11..19% even at `n = 2048`, while at `k = 512` the
+    /// same width has eight blocks and `V7`'s leaner single LDS stage wins. `512x3328` is where
+    /// `V1`'s ping-pong pair falls off a cliff (2.4x), which is the one place the choice is worth
+    /// more than 3%.
     pub fn select_backward_b(k: usize, n: usize) -> Self {
         if let Some(forced) = Self::forced() {
             if forced.supports_backward_b(k, n) {
                 return forced;
             }
         }
-        const V3_RESIDENT_WORKGROUPS: usize = 36 * 4;
-        if Self::V3.grid_size(k, n) < V3_RESIDENT_WORKGROUPS || Self::V3.row_padding(k) > 0 {
-            return Self::V1;
+        const WIDE: usize = 2048;
+        const TALL: usize = 512;
+        if n >= WIDE && k >= TALL && Self::V7.supports_backward_b(k, n) {
+            return Self::V7;
         }
         if Self::V3.supports_backward_b(k, n) {
-            Self::V3
-        } else {
-            Self::V1
+            const V3_RESIDENT_WORKGROUPS: usize = 36 * 4;
+            if Self::V3.grid_size(k, n) >= V3_RESIDENT_WORKGROUPS && Self::V3.row_padding(k) == 0 {
+                return Self::V3;
+            }
         }
+        Self::V1
     }
 
     /// Splits of the `m` reduction the split-K `dB` kernel runs with, or `None` when the plain
@@ -1596,5 +1702,715 @@ impl GemmVariant {
             return None;
         }
         Some(SPLITS)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Generated register-tiled GEMM (`V5`/`V6`)
+// ---------------------------------------------------------------------------------------------
+//
+// Everything below generates one WGSL module per (geometry, direction) pair instead of writing
+// six hand-typed shaders: the tile sizes are Rust constants, and `gemm_tile_wgsl` substitutes them
+// into the module it returns, the same trick `registry::specialise_attn` plays on `HD4` and for the
+// same reason (naga 22 cannot size an LDS array from a pipeline override).
+//
+// The three directions share one kernel body because they are the same product with the operand
+// roles permuted: every one of them is `C[row x col] = A_op[row x red] . B_op[red x col]` with
+//
+//   forward  C[m x n]   rows = m, red = k, cols = n    A_op = A[m][k]      B_op = B[k][n]
+//   dA       dA[m x k]  rows = m, red = n, cols = k    A_op = dC[m][n]     B_op = B[k][n]^T
+//   dB       dB[k x n]  rows = k, red = m, cols = n    A_op = A[m][k]^T    B_op = dC[m][n]
+//
+// so the generator needs two facts per direction: whether the A source is stored row-major over
+// the reduction axis (`a_along_red`) and whether the B source is stored row-major over the output
+// column axis (`b_along_cols`). Both "no" cases are a transposed operand: the source then runs
+// contiguously along the *output* axis, is read as whole `vec4`s, and is scattered into the LDS
+// tile one element at a time.
+//
+// Thread geometry follows the GCN wave: 64 lanes are 16 row-lanes x 4 column-lanes, so one wave
+// owns `16 * TM` rows and `4 * TN` columns and a thread's `TM` rows are `TM / 4` groups of four
+// consecutive rows, `16 * 4` rows apart. Grouping rows in fours is what lets the inner loop read a
+// whole four-row A fragment with one `LDS.128` (`a_lds` is stored `[k][row]`, so the four rows of a
+// group are four consecutive floats), and 16 row-lanes covering groups 0..15 means one 16-lane
+// phase touches 64 consecutive LDS words: two per bank, which is the minimum a wave64 LDS.128 can
+// cost. `b_lds` is `[k][col]`, four columns per `vec4`.
+//
+// The pipeline is a single LDS buffer, prefetch into registers, two barriers per k-tile:
+//
+//   for each k-tile t:  issue the global loads of tile t+1 -> compute tile t from LDS
+//                       -> barrier -> store the prefetched tile -> barrier
+//
+// Single buffering halves the LDS a workgroup holds against the old ping-pong pair, which is what
+// buys the extra resident workgroups (see the measured comment on `TILE_WIDE`).
+
+/// Geometry of one generated GEMM kernel: workgroup tile, per-thread tile and k-tile depth.
+///
+/// `thread_rows` and `thread_cols` are multiples of 4 (the `vec4` fragment granularity);
+/// `block_rows = waves / waves_per_col * 16 * thread_rows` and
+/// `block_cols = waves_per_col * 4 * thread_cols` must hold exactly, which `validate` checks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TileShape {
+    /// Output rows one workgroup covers.
+    pub block_rows: usize,
+    /// Output columns one workgroup covers.
+    pub block_cols: usize,
+    /// Output rows one thread accumulates.
+    pub thread_rows: usize,
+    /// Output columns one thread accumulates.
+    pub thread_cols: usize,
+    /// Waves (64 lanes) per workgroup.
+    pub waves: usize,
+    /// Reduction depth of one LDS stage, a multiple of 4.
+    pub depth: usize,
+}
+
+impl TileShape {
+    pub const fn rows_per_wave(self) -> usize {
+        16 * self.thread_rows
+    }
+    pub const fn cols_per_wave(self) -> usize {
+        4 * self.thread_cols
+    }
+    pub const fn waves_per_col(self) -> usize {
+        self.block_cols / self.cols_per_wave()
+    }
+    pub const fn waves_per_row(self) -> usize {
+        self.block_rows / self.rows_per_wave()
+    }
+    pub const fn threads(self) -> usize {
+        64 * self.waves
+    }
+    /// `vec4` groups of output rows one thread owns.
+    pub const fn row_groups(self) -> usize {
+        self.thread_rows / 4
+    }
+    /// `vec4` groups of output columns one thread owns.
+    pub const fn col_groups(self) -> usize {
+        self.thread_cols / 4
+    }
+    /// `vec4`s of A one thread stages per k-tile.
+    pub const fn stage_units_a(self) -> usize {
+        self.block_rows * self.depth / 4
+    }
+    /// `vec4`s of B one thread stages per k-tile.
+    pub const fn stage_units_b(self) -> usize {
+        self.depth * self.block_cols / 4
+    }
+    /// Bytes of LDS one stage holds: A tile plus B tile, each padded by one `vec4` per row.
+    pub const fn lds_bytes(self) -> usize {
+        (self.depth * (self.block_rows + 4) + self.depth * (self.block_cols + 4)) * 4
+    }
+    pub const fn valid(self) -> bool {
+        self.thread_rows % 4 == 0
+            && self.thread_cols % 4 == 0
+            && self.depth % 4 == 0
+            && self.waves_per_col() * self.waves_per_row() == self.waves
+            && self.block_cols % self.cols_per_wave() == 0
+            && self.block_rows % self.rows_per_wave() == 0
+            && self.stage_units_a() % self.threads() == 0
+            && self.stage_units_b() % self.threads() == 0
+    }
+}
+
+/// The `V5` geometry: 128x64 output tile, 4x8 per thread, 256 threads, 16-deep k-tile.
+///
+/// 32 accumulators per thread (8 `vec4`) keeps the whole kernel under ~64 VGPRs, so four waves fit
+/// one SIMD, and one stage of LDS is 8.4 KiB (A) + 4.4 KiB (B) = 12.8 KiB, so four of these
+/// workgroups fit one 64 KiB LDS: 16 waves per compute unit against the 8 the ping-pong pair of
+/// `V3` allows. Both numbers are what the choice of a 4-row, 8-column thread tile buys.
+pub const TILE_WIDE: TileShape = TileShape {
+    block_rows: 128,
+    block_cols: 64,
+    thread_rows: 4,
+    thread_cols: 8,
+    waves: 4,
+    depth: 16,
+};
+
+/// The `V6` geometry: 128x64 output tile, 8x8 per thread, 128 threads, 16-deep k-tile.
+///
+/// The same output tile with twice the arithmetic per thread. 64 accumulators are ~96 VGPRs, i.e.
+/// two waves per SIMD, so this trades half the occupancy of [`TILE_WIDE`] for twice the FLOPs per
+/// LDS word. It exists because "which of the two wins" is a property of this card's LDS/ALU
+/// balance and cannot be argued, only measured.
+pub const TILE_DEEP: TileShape = TileShape {
+    block_rows: 128,
+    block_cols: 64,
+    thread_rows: 8,
+    thread_cols: 8,
+    waves: 2,
+    depth: 16,
+};
+
+/// The `V7` geometry: 64x64 output tile, 4x8 per thread, 128 threads, 16-deep k-tile.
+///
+/// `dB` writes the weight, so its output is the smallest in the step (192x192 at `d = 192`,
+/// 512x1536 at `d = 512`) and a 128-row tile pads the 192 and the 512 badly. 64 rows has no tail
+/// on either and still fits four workgroups per compute unit.
+pub const TILE_SMALL: TileShape = TileShape {
+    block_rows: 64,
+    block_cols: 64,
+    thread_rows: 4,
+    thread_cols: 8,
+    waves: 2,
+    depth: 16,
+};
+
+/// The 128x128 geometry, measured and not shipped: 128x128 output tile, 8x8 per thread, 256
+/// threads, 16-deep k-tile.
+///
+/// The A operand is re-read once per *column* block, so a 128-wide column tile halves that
+/// traffic against every 64-wide tile here — the hypothesis that made it worth building. It lost
+/// on all fifteen products of the 30M model anyway (`bench/bench-30m-v8.log`): forward 2.507 ms
+/// against 1.981 for the 64x64 tile at `4096x512x1536`, `dB` 3.017 against 2.054, `dA` +6% at
+/// best. 16.9 KiB of LDS per workgroup keeps three of them per compute unit and 64 accumulators
+/// put two waves in a SIMD, so the wider tile pays in occupancy what it saves in traffic. Kept as
+/// a constant so the measurement can be repeated by adding it back to the compiled set.
+pub const TILE_BIG: TileShape = TileShape {
+    block_rows: 128,
+    block_cols: 128,
+    thread_rows: 8,
+    thread_cols: 8,
+    waves: 4,
+    depth: 16,
+};
+
+/// Which of the three products a generated kernel computes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GemmDir {
+    Forward,
+    BackwardA,
+    BackwardB,
+}
+
+impl GemmDir {
+    /// Output rows, as a uniform expression. (`m` forward and `dA`, `k` for the weight `dB`.)
+    fn rows_expr(self) -> &'static str {
+        match self {
+            Self::Forward | Self::BackwardA => "u.M",
+            Self::BackwardB => "u.K",
+        }
+    }
+
+    /// Reduction length, as a uniform expression.
+    fn red_expr(self) -> &'static str {
+        match self {
+            Self::Forward => "u.K",
+            Self::BackwardA => "u.N",
+            Self::BackwardB => "u.M",
+        }
+    }
+
+    /// Output columns, as a uniform expression.
+    fn cols_expr(self) -> &'static str {
+        match self {
+            Self::Forward | Self::BackwardB => "u.N",
+            Self::BackwardA => "u.K",
+        }
+    }
+
+    /// Row stride of the output buffer, as a uniform expression.
+    fn stride_expr(self) -> &'static str {
+        match self {
+            Self::Forward | Self::BackwardB => "u.N",
+            Self::BackwardA => "u.K",
+        }
+    }
+
+    /// Is the A-role source stored `[row][red]` (row-major over the reduction axis)?
+    fn a_along_red(self) -> bool {
+        !matches!(self, Self::BackwardB)
+    }
+
+    /// Is the B-role source stored `[red][col]` (row-major over the output columns)?
+    fn b_along_cols(self) -> bool {
+        !matches!(self, Self::BackwardA)
+    }
+}
+
+/// Generates the WGSL of one register-tiled GEMM kernel.
+///
+/// `rows`, `red` and `cols` are the uniform expressions of the three extents; the caller passes
+/// them because the same geometry serves all three products.
+pub fn gemm_tile_wgsl(shape: TileShape, dir: GemmDir) -> String {
+    use std::fmt::Write as _;
+    debug_assert!(shape.valid(), "tile geometry {shape:?} does not tile evenly");
+
+    let (bm, bn, tm, tn) = (shape.block_rows, shape.block_cols, shape.thread_rows, shape.thread_cols);
+    let (kw, threads) = (shape.depth, shape.threads());
+    let rg = shape.row_groups();
+    let cg = shape.col_groups();
+    let (gh, gw, nw) = (shape.rows_per_wave(), shape.cols_per_wave(), shape.waves_per_col());
+    let a_along_red = dir.a_along_red();
+    let b_along_cols = dir.b_along_cols();
+
+    // LDS paddings: one vec4 per row keeps every row 16B aligned and walks the banks.
+    let apa = bm + 4;
+    let bpf = if b_along_cols { bn / 4 + 1 } else { bn + 4 };
+    let btype = if b_along_cols { "vec4<f32>" } else { "f32" };
+
+    let mut s = String::with_capacity(24 * 1024);
+    let _ = write!(
+        s,
+        r#"// Generated by gemm::gemm_tile_wgsl: {bm}x{bn} tile, {tm}x{tn} per thread, {waves} waves,
+// {kw}-deep k-tile, direction {dir:?}. Do not edit by hand; edit the generator.
+struct Uniforms {{
+    M: u32,
+    K: u32,
+    N: u32,
+    _pad: u32,
+}};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> A: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> B: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> C: array<f32>;
+
+var<workgroup> a_lds: array<array<f32, {apa}>, {kw}>;
+var<workgroup> b_lds: array<array<{btype}, {bpf}>, {kw}>;
+
+@compute @workgroup_size({threads}, 1, 1)
+fn main(
+    @builtin(workgroup_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32
+) {{
+    let lane = lid % 64u;
+    let wave = lid / 64u;
+    let lr = lane % 16u;
+    let lc = lane / 16u;
+
+    let rows_out = {rows};
+    let red_len = {red};
+    let cols_out = {cols};
+    let out_stride = {stride};
+
+    // Source row lengths in vec4 units: the axis a source runs contiguously along divided by 4.
+    let a_rows4 = {arows4};
+    let b_rows4 = {brows4};
+
+    // Local (in-block) fragment base of this thread, and the global one it writes.
+    let lrow0 = (wave / {nw}u) * {gh}u + lr * 4u;
+    let lcol0 = (wave % {nw}u) * {gw}u + lc * 4u;
+    let grow0 = gid.y * {bm}u;
+    let gcol0 = gid.x * {bn}u;
+
+    let num_tiles = (red_len + {kwm1}u) / {kw}u;
+
+"#,
+        rows = dir.rows_expr(),
+        red = dir.red_expr(),
+        cols = dir.cols_expr(),
+        stride = dir.stride_expr(),
+        waves = shape.waves,
+        // A source row length: `red` when it runs along the reduction, `rows` when along rows.
+        arows4 = if a_along_red { format!("{}/ 4u", dir.red_expr()) } else { format!("{}/ 4u", dir.rows_expr()) },
+        brows4 = if b_along_cols { format!("{}/ 4u", dir.cols_expr()) } else { format!("{}/ 4u", dir.red_expr()) },
+        kwm1 = kw - 1,
+    );
+
+    // --- accumulators: one vec4<f32> per (row group, row, column group) ---
+    for g in 0..rg {
+        for i in 0..4 {
+            for j in 0..cg {
+                let _ = writeln!(s, "    var acc_{g}_{i}_{j}: vec4<f32> = vec4<f32>(0.0);");
+            }
+        }
+    }
+
+    // --- staging: registers per k-tile and the thread's own staging indices ---
+    let na = shape.stage_units_a() / threads;
+    let nb = shape.stage_units_b() / threads;
+    for i in 0..na {
+        let _ = writeln!(s, "    var va_{i}: vec4<f32> = vec4<f32>(0.0);");
+    }
+    for i in 0..nb {
+        let _ = writeln!(s, "    var vb_{i}: vec4<f32> = vec4<f32>(0.0);");
+    }
+    s.push_str("\n    // ---- staging indices (tile-independent, so the stores can reuse them) ----\n");
+    s.push_str(&gemm_stage_indices(shape, dir));
+
+    // --- prologue: stage k-tile 0, then one barrier ---
+    let _ = writeln!(s, "\n    // ---- k-tile 0 ----");
+    s.push_str(&gemm_stage_loads(shape, dir, "0u", true));
+    s.push_str(&gemm_stage_store(shape, dir, false));
+    s.push_str("\n    workgroupBarrier();\n\n");
+
+    // --- main loop ---
+    let _ = writeln!(
+        s,
+        "    for (var t = 0u; t < num_tiles; t = t + 1u) {{
+        // Issue the next tile's global loads first; the FMA block below covers their latency.
+        let nt = t + 1u;
+        if (nt < num_tiles) {{"
+    );
+    s.push_str(&gemm_stage_loads(shape, dir, "nt", false));
+    s.push_str("        }\n\n        // ---- compute on the tile already in LDS ----\n");
+    s.push_str(&gemm_compute(shape, dir));
+    s.push_str(
+        "\n        // Every lane is done reading the buffer: the prefetched tile may land.\n        workgroupBarrier();\n",
+    );
+    s.push_str(&gemm_stage_store(shape, dir, true));
+    s.push_str("        workgroupBarrier();\n    }\n\n");
+
+    // --- epilogue ---
+    s.push_str("    // ---- epilogue: guarded stores, one row at a time ----\n");
+    for g in 0..rg {
+        for i in 0..4 {
+            let _ = writeln!(s, "    let or_{g}_{i} = grow0 + lrow0 + {}u;", 64 * g + i);
+            let _ = writeln!(s, "    if (or_{g}_{i} < rows_out) {{");
+            for j in 0..cg {
+                let _ = writeln!(s, "        let oc_{g}_{i}_{j} = gcol0 + lcol0 + {}u;", 16 * j);
+                let _ = writeln!(s, "        if (oc_{g}_{i}_{j} + 4u <= cols_out) {{");
+                for x in 0..4 {
+                    let comp = ["x", "y", "z", "w"][x];
+                    let _ = writeln!(
+                        s,
+                        "            C[or_{g}_{i} * out_stride + oc_{g}_{i}_{j} + {x}u] = acc_{g}_{i}_{j}.{comp};"
+                    );
+                }
+                let _ = writeln!(s, "        }} else {{");
+                for x in 0..4 {
+                    let comp = ["x", "y", "z", "w"][x];
+                    let _ = writeln!(
+                        s,
+                        "            if (oc_{g}_{i}_{j} + {x}u < cols_out) {{ C[or_{g}_{i} * out_stride + oc_{g}_{i}_{j} + {x}u] = acc_{g}_{i}_{j}.{comp}; }}"
+                    );
+                }
+                let _ = writeln!(s, "        }}");
+            }
+            let _ = writeln!(s, "    }}");
+        }
+    }
+    s.push_str("}\n");
+    s
+}
+
+/// The thread's own staging indices: which output row / reduction step / output column every one of
+/// its staging `vec4`s carries. They do not depend on the k-tile, so they are computed once at
+/// function scope and both the load block and the store block read them.
+fn gemm_stage_indices(shape: TileShape, dir: GemmDir) -> String {
+    use std::fmt::Write as _;
+    let (bm, bn, kw, threads) = (shape.block_rows, shape.block_cols, shape.depth, shape.threads());
+    let kw4 = kw / 4;
+    let na = shape.stage_units_a() / threads;
+    let nb = shape.stage_units_b() / threads;
+    let mut s = String::new();
+
+    // A: `na` vec4 per thread, taken across the whole block tile.
+    for i in 0..na {
+        let u = if i == 0 { "lid".to_string() } else { format!("lid + {}u", i * threads) };
+        let _ = writeln!(s, "    let ua_{i} = {u};");
+        if dir.a_along_red() {
+            // Source [row][red]: one vec4 is four reduction steps of one output row.
+            let _ = writeln!(s, "    let ar_{i} = ua_{i} / {kw4}u;");
+            let _ = writeln!(s, "    let ak_{i} = ua_{i} % {kw4}u;");
+            let _ = writeln!(s, "    let gr_{i} = gid.y * {bm}u + ar_{i};");
+            let _ = writeln!(s, "    let ga_{i} = gr_{i} * a_rows4;");
+        } else {
+            // Source [red][row]: one vec4 is four consecutive output rows of one reduction step.
+            let _ = writeln!(s, "    let ak_{i} = ua_{i} / ({bm}u / 4u);");
+            let _ = writeln!(s, "    let ar_{i} = ua_{i} % ({bm}u / 4u);");
+            let _ = writeln!(s, "    let gr_{i} = gid.y * {bm}u + ar_{i} * 4u;");
+            let _ = writeln!(s, "    let ga_{i} = gr_{i} / 4u;");
+        }
+    }
+
+    // B: `nb` vec4 per thread.
+    for i in 0..nb {
+        let u = if i == 0 { "lid".to_string() } else { format!("lid + {}u", i * threads) };
+        let _ = writeln!(s, "    let ub_{i} = {u};");
+        if dir.b_along_cols() {
+            // Source [red][col]: one vec4 is four output columns of one reduction step.
+            let _ = writeln!(s, "    let bk_{i} = ub_{i} / ({bn}u / 4u);");
+            let _ = writeln!(s, "    let bc_{i} = ub_{i} % ({bn}u / 4u);");
+            let _ = writeln!(s, "    let gc_{i} = gid.x * {bn}u + bc_{i} * 4u;");
+            let _ = writeln!(s, "    let gb_{i} = gc_{i} / 4u;");
+        } else {
+            // Source [col][red]: one vec4 is four reduction steps of one output column.
+            let _ = writeln!(s, "    let bc_{i} = ub_{i} / {kw4}u;");
+            let _ = writeln!(s, "    let bk_{i} = ub_{i} % {kw4}u;");
+            let _ = writeln!(s, "    let gc_{i} = gid.x * {bn}u + bc_{i};");
+            let _ = writeln!(s, "    let gb_{i} = gc_{i} * b_rows4;");
+        }
+    }
+    s
+}
+
+/// The global loads of one k-tile into the staging registers. `tile` is the tile index expression;
+/// `guarded` is set when the caller has not already excluded out-of-range tiles.
+fn gemm_stage_loads(shape: TileShape, dir: GemmDir, tile: &str, guarded: bool) -> String {
+    use std::fmt::Write as _;
+    let (kw, threads) = (shape.depth, shape.threads());
+    let na = shape.stage_units_a() / threads;
+    let nb = shape.stage_units_b() / threads;
+    let pad = if guarded { "    " } else { "        " };
+    let mut s = String::new();
+
+    if guarded {
+        let _ = writeln!(s, "{pad}if (num_tiles > 0u) {{");
+    }
+
+    for i in 0..na {
+        if dir.a_along_red() {
+            let _ = writeln!(s, "{pad}    let gk_{i} = {tile} * {kw}u + ak_{i} * 4u;");
+            let _ = writeln!(s, "{pad}    if (gr_{i} < rows_out && gk_{i} < red_len) {{");
+            let _ = writeln!(s, "{pad}        va_{i} = A[ga_{i} + gk_{i} / 4u];");
+        } else {
+            let _ = writeln!(s, "{pad}    let gk_{i} = {tile} * {kw}u + ak_{i};");
+            let _ = writeln!(s, "{pad}    if (gk_{i} < red_len && gr_{i} + 4u <= rows_out) {{");
+            let _ = writeln!(s, "{pad}        va_{i} = A[gk_{i} * a_rows4 + ga_{i}];");
+        }
+        let _ = writeln!(s, "{pad}    }} else {{ va_{i} = vec4<f32>(0.0); }}");
+    }
+
+    for i in 0..nb {
+        if dir.b_along_cols() {
+            let _ = writeln!(s, "{pad}    let gk_b{i} = {tile} * {kw}u + bk_{i};");
+            let _ = writeln!(s, "{pad}    if (gk_b{i} < red_len && gc_{i} + 4u <= cols_out) {{");
+            let _ = writeln!(s, "{pad}        vb_{i} = B[gk_b{i} * b_rows4 + gb_{i}];");
+        } else {
+            let _ = writeln!(s, "{pad}    let gk_b{i} = {tile} * {kw}u + bk_{i} * 4u;");
+            let _ = writeln!(s, "{pad}    if (gc_{i} < cols_out && gk_b{i} < red_len) {{");
+            let _ = writeln!(s, "{pad}        vb_{i} = B[gb_{i} + gk_b{i} / 4u];");
+        }
+        let _ = writeln!(s, "{pad}    }} else {{ vb_{i} = vec4<f32>(0.0); }}");
+    }
+
+    if guarded {
+        let _ = writeln!(s, "{pad}}}");
+    }
+    s
+}
+
+/// Commits the staging registers into the LDS tile.
+fn gemm_stage_store(shape: TileShape, dir: GemmDir, indented: bool) -> String {
+    use std::fmt::Write as _;
+    let threads = shape.threads();
+    let na = shape.stage_units_a() / threads;
+    let nb = shape.stage_units_b() / threads;
+    let pad = if indented { "        " } else { "    " };
+    let mut s = String::new();
+
+    for i in 0..na {
+        if dir.a_along_red() {
+            // Four reduction steps of one row: four LDS rows, the same column.
+            for c in 0..4 {
+                let comp = ["x", "y", "z", "w"][c];
+                let _ = writeln!(s, "{pad}a_lds[ak_{i} * 4u + {c}u][ar_{i}] = va_{i}.{comp};");
+            }
+        } else {
+            // Four output rows of one reduction step: four consecutive LDS words.
+            for c in 0..4 {
+                let comp = ["x", "y", "z", "w"][c];
+                let _ = writeln!(s, "{pad}a_lds[ak_{i}][ar_{i} * 4u + {c}u] = va_{i}.{comp};");
+            }
+        }
+    }
+    for i in 0..nb {
+        if dir.b_along_cols() {
+            // Four output columns of one reduction step: four consecutive LDS words.
+            let _ = writeln!(s, "{pad}b_lds[bk_{i}][bc_{i}] = vb_{i};");
+        } else {
+            // Four reduction steps of one output column: four LDS rows, the same column.
+            for c in 0..4 {
+                let comp = ["x", "y", "z", "w"][c];
+                let _ = writeln!(s, "{pad}b_lds[bk_{i} * 4u + {c}u][bc_{i}] = vb_{i}.{comp};");
+            }
+        }
+    }
+    s
+}
+
+/// The unrolled FMA block over one k-stage: one `LDS.128` per four-row A group and per four-column
+/// B group, then `TM * TN / 4 * 4` broadcast FMAs.
+fn gemm_compute(shape: TileShape, dir: GemmDir) -> String {
+    use std::fmt::Write as _;
+    let (rg, cg, kw) = (shape.row_groups(), shape.col_groups(), shape.depth);
+    let mut s = String::new();
+    let _ = writeln!(s, "        for (var kk = 0u; kk < {kw}u; kk = kk + 1u) {{");
+    for g in 0..rg {
+        let r = if g == 0 { "lrow0".to_string() } else { format!("lrow0 + {}u", 64 * g) };
+        let _ = writeln!(
+            s,
+            "            let av_{g} = vec4<f32>(a_lds[kk][{r}], a_lds[kk][{r} + 1u], a_lds[kk][{r} + 2u], a_lds[kk][{r} + 3u]);"
+        );
+    }
+    for j in 0..cg {
+        // Column of the first of this group's four output columns, in floats.
+        let c = if j == 0 { "lcol0".to_string() } else { format!("(lcol0 + {}u)", 16 * j) };
+        if dir.b_along_cols() {
+            let _ = writeln!(s, "            let bv_{j} = b_lds[kk][{c} / 4u];");
+        } else {
+            let _ = writeln!(
+                s,
+                "            let bv_{j} = vec4<f32>(b_lds[kk][{c}], b_lds[kk][{c} + 1u], b_lds[kk][{c} + 2u], b_lds[kk][{c} + 3u]);"
+            );
+        }
+    }
+    for g in 0..rg {
+        for j in 0..cg {
+            for i in 0..4 {
+                let comp = ["x", "y", "z", "w"][i];
+                let _ = writeln!(
+                    s,
+                    "            acc_{g}_{i}_{j} = fma(vec4<f32>(av_{g}.{comp}), bv_{j}, acc_{g}_{i}_{j});"
+                );
+            }
+        }
+    }
+    let _ = writeln!(s, "        }}");
+    s
+}
+
+#[cfg(test)]
+mod tile_tests {
+    use super::*;
+
+    const TILES: [TileShape; 3] = [TILE_WIDE, TILE_DEEP, TILE_SMALL];
+    const DIRS: [GemmDir; 3] = [GemmDir::Forward, GemmDir::BackwardA, GemmDir::BackwardB];
+
+    /// Every generated module is well-formed text: balanced braces, no leftover generator token,
+    /// and a `@compute` entry point. The device run is the real check (naga parses it at
+    /// `create_shader_module`); this one catches a generator mistake without the GPU slot.
+    #[test]
+    fn generated_tiles_are_well_formed() {
+        for shape in TILES {
+            assert!(shape.valid(), "tile geometry {shape:?} does not tile evenly");
+            for dir in DIRS {
+                let source = gemm_tile_wgsl(shape, dir);
+                let mut depth = 0i32;
+                for ch in source.chars() {
+                    match ch {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            assert!(depth >= 0, "{shape:?} {dir:?}: unbalanced closing brace");
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(depth, 0, "{shape:?} {dir:?}: {depth} unclosed brace(s)");
+                assert!(source.contains("@compute @workgroup_size"), "{shape:?} {dir:?}");
+                assert!(!source.contains("{dir"), "{shape:?} {dir:?}: unsubstituted token");
+                assert!(!source.contains("{bm"), "{shape:?} {dir:?}: unsubstituted token");
+                // Every staged vec4 the geometry claims is declared and stored.
+                let units_a = shape.stage_units_a() / shape.threads();
+                let units_b = shape.stage_units_b() / shape.threads();
+                for i in 0..units_a {
+                    assert!(source.contains(&format!("var va_{i}: vec4<f32>")), "{shape:?} {dir:?}: va_{i}");
+                }
+                for i in 0..units_b {
+                    assert!(source.contains(&format!("var vb_{i}: vec4<f32>")), "{shape:?} {dir:?}: vb_{i}");
+                }
+                // One accumulator per (row group, row, column group).
+                for g in 0..shape.row_groups() {
+                    for i in 0..4 {
+                        for j in 0..shape.col_groups() {
+                            assert!(
+                                source.contains(&format!("var acc_{g}_{i}_{j}: vec4<f32>")),
+                                "{shape:?} {dir:?}: acc_{g}_{i}_{j}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The LDS a workgroup holds decides how many of them a 64 KiB compute unit can keep resident,
+    /// and that residency is the whole reason the generated kernels exist.
+    #[test]
+    fn generated_tiles_fit_the_intended_workgroups_per_cu() {
+        // (tiles, workgroups per 64 KiB unit) the code comment on each TILE_* claims.
+        let expected = [(TILE_WIDE, 4usize), (TILE_DEEP, 2), (TILE_SMALL, 4)];
+        for (shape, want) in expected {
+            let per_wg = shape.lds_bytes();
+            let fit = 65536 / per_wg;
+            assert!(
+                fit >= want,
+                "{shape:?}: {per_wg} B of LDS fits only {fit} workgroups, the comment claims {want}"
+            );
+        }
+    }
+
+    /// Writes the generated modules somewhere a human can read them when asked.
+    #[test]
+    fn generated_tiles_can_be_dumped() {
+        let Ok(dir) = std::env::var("POLARIS_DUMP_GEMM") else {
+            return;
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        for shape in TILES {
+            for dir_kind in DIRS {
+                let name = format!(
+                    "{:?}_{}_{}x{}_t{}x{}_w{}.wgsl",
+                    dir_kind,
+                    "",
+                    shape.block_rows,
+                    shape.block_cols,
+                    shape.thread_rows,
+                    shape.thread_cols,
+                    shape.waves
+                )
+                .replace("__", "_");
+                std::fs::write(std::path::Path::new(&dir).join(name), gemm_tile_wgsl(shape, dir_kind)).unwrap();
+            }
+        }
+    }
+
+    /// The per-shape rules, pinned to what both reference models measured.
+    ///
+    /// One row per product of each model — the five shapes of the small model (`d = 192`, 6 layers)
+    /// and of the 30M one (`d = 512`, 8 layers) — with the kernel the corresponding `select*`
+    /// returns. A change to a threshold that moves a shipped shape off its measured winner fails
+    /// here instead of quietly costing milliseconds per layer, which is what happened once while
+    /// this table was being built: the first version of the rules regressed the small model's
+    /// `down` forward by 65% and its `gate+up` dA by 94%.
+    #[test]
+    fn selection_rules_match_the_measured_table() {
+        // (k, n, forward, dA, dB) as measured; `None` where the shape is not in a model.
+        let small: [(usize, usize, GemmVariant, GemmVariant, GemmVariant); 5] = [
+            // QKV, out, gate+up, down, lm head at d = 192.
+            (192, 576, GemmVariant::V7, GemmVariant::V5, GemmVariant::V1),
+            (192, 192, GemmVariant::V7, GemmVariant::V5, GemmVariant::V1),
+            (192, 1024, GemmVariant::V7, GemmVariant::V1, GemmVariant::V1),
+            (512, 192, GemmVariant::V1, GemmVariant::V5, GemmVariant::V1),
+            (192, 2048, GemmVariant::V7, GemmVariant::V1, GemmVariant::V1),
+        ];
+        let large: [(usize, usize, GemmVariant, GemmVariant, GemmVariant); 5] = [
+            (512, 1536, GemmVariant::V7, GemmVariant::V6, GemmVariant::V1),
+            (512, 512, GemmVariant::V7, GemmVariant::V5, GemmVariant::V1),
+            (512, 3328, GemmVariant::V7, GemmVariant::V6, GemmVariant::V7),
+            (1664, 512, GemmVariant::V7, GemmVariant::V6, GemmVariant::V1),
+            (512, 2048, GemmVariant::V7, GemmVariant::V6, GemmVariant::V7),
+        ];
+        for (model, table) in [("small", small), ("large", large)] {
+            for (k, n, forward, backward_a, backward_b) in table {
+                assert_eq!(
+                    GemmVariant::select(k, n),
+                    forward,
+                    "{model} forward {k}x{n}"
+                );
+                assert_eq!(
+                    GemmVariant::select_backward_a(k, n),
+                    backward_a,
+                    "{model} dA {k}x{n}"
+                );
+                assert_eq!(
+                    GemmVariant::select_backward_b(k, n),
+                    backward_b,
+                    "{model} dB {k}x{n}"
+                );
+            }
+        }
+        // Shapes the generated kernels cannot take must still land on a kernel that can.
+        for (k, n) in [(192usize, 190usize), (17, 12), (100, 4)] {
+            let picked = GemmVariant::select(k, n);
+            assert!(picked.supports(k, n), "forward {k}x{n} -> {}", picked.label());
+            let picked = GemmVariant::select_backward_a(k, n);
+            assert!(picked.supports_backward_a(k, n), "dA {k}x{n} -> {}", picked.label());
+            let picked = GemmVariant::select_backward_b(k, n);
+            assert!(picked.supports_backward_b(k, n), "dB {k}x{n} -> {}", picked.label());
+        }
     }
 }
