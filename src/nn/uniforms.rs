@@ -18,11 +18,16 @@
 //! | `CrossEntropyUniforms` | `CROSS_ENTROPY_WGSL` |
 //! | `AddTensorsUniforms` | `ADD_TENSORS_WGSL`, also the plain buffer adds in `param.rs` and `muon.rs` |
 //! | `MixUniforms` | `MIX_AXPBY_WGSL` / `MIX_DOT_WGSL` |
+//! | `MixNormUniforms` | the fused mix+norm of `MIX_NORM_WGSL` (`mix.rs`) |
 //! | `TransposeUniforms` | `TRANSPOSE_WGSL` / `TRANSPOSE_ADD_WGSL` |
 //! | `AdamWUniforms` | `ADAMW_WGSL` |
 //! | `QkNormUniforms` | `QK_NORM_FORWARD_WGSL` / `QK_NORM_BACKWARD_WGSL` |
 //! | `LoopUniforms` | every `LOOP_*_WGSL` that walks the residual stream (`loopops.rs`) |
 //! | `LoopCountUniforms` | `LOOP_GATE_FINALIZE_WGSL` |
+//! | `X0Uniforms` | `X0_BLEND_WGSL` |
+//! | `RecipeUniforms` | `RECIPE_DOT_WGSL` / `RECIPE_SCALE_WGSL` |
+//! | `VrUniforms` | the `VR_*_WGSL` that address a QKV buffer's V slice |
+//! | `SoftcapUniforms` | `SOFTCAP_FORWARD_WGSL` / `SOFTCAP_BACKWARD_WGSL` |
 //!
 //! Most uniforms are uploaded once: bind groups are baked when the model is built, so anything
 //! that varies per node (the depth-mixing index, the sign of a rotation) is part of the uniform
@@ -162,6 +167,18 @@ pub struct MixUniforms {
     pub _pad1: u32,
 }
 
+/// The fused forward depth mix and RMSNorm 1 (`mix::mix_norm_wgsl`). One dispatch per layer;
+/// the layer's `nsrc` source buffers are baked as the bindings after `rsqrt`, and `alpha_base`
+/// addresses the layer's first tap in the flat mixing table (`l * num_layers`).
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct MixNormUniforms {
+    pub rows: u32,
+    pub dim: u32,
+    pub eps: f32,
+    pub alpha_base: u32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct AdamWUniforms {
@@ -204,6 +221,59 @@ pub struct LoopCountUniforms {
     pub _pad0: u32,
     pub _pad1: u32,
     pub _pad2: u32,
+}
+
+/// `X0_BLEND_WGSL` / `RECIPE_SCALE_WGSL` (`kernels/loopops.rs`): the x0 shortcut's forward
+/// blend (`dst = scalars[idx0] * dst + scalars[idx1] * x0`) and the in-place scalar
+/// multiply the x0 backward needs. Both walk the residual stream as `vec4`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct X0Uniforms {
+    pub count_vec4: u32,
+    pub idx0: u32,
+    pub idx1: u32,
+    pub _pad: u32,
+}
+
+/// One plain scalar address in the recipe-scalar buffer, for the kernels that accumulate a
+/// gradient (`RECIPE_DOT_WGSL`) or multiply by one scalar (`RECIPE_SCALE_WGSL`).
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct RecipeUniforms {
+    pub count_vec4: u32,
+    pub idx: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+}
+
+/// The value-residual kernels' addressing of a fused QKV buffer's V slice. A V-slice element
+/// `e` of `rows` rows lives at buffer index `e / dim * row_stride + col_base + e % dim`; for
+/// the real QKV layout that is `row_stride = 3 * hidden_dim`, `col_base = 2 * hidden_dim`,
+/// and `dim = hidden_dim`, while the raw-V copy and the first-application scatter are plain
+/// `rows x dim` streams addressed by the same element index. All four fields are baked once
+/// per node; `dim`, `row_stride` and `col_base` are multiples of 4, so the kernels walk the
+/// slice as `vec4`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct VrUniforms {
+    pub count_vec4: u32,
+    pub idx: u32,
+    pub rows: u32,
+    pub dim: u32,
+    pub row_stride: u32,
+    pub col_base: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+}
+
+/// `SOFTCAP_*_WGSL`: how many `vec4`s of the logits row block to cap, and the cap.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct SoftcapUniforms {
+    pub count_vec4: u32,
+    pub cap: f32,
+    pub _pad0: u32,
+    pub _pad1: u32,
 }
 
 pub(crate) fn make_uniform_buf<T: bytemuck::Pod>(

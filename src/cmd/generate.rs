@@ -1,5 +1,5 @@
 use crate::cli::GenerateArgs;
-use crate::data::{BpeTokenizer, ByteTokenizer, Tokenizer};
+use crate::data::{ByteTokenizer, Tokenizer};
 use crate::kernels::KernelRegistry;
 use crate::nn::{Decoder, ModelConfig, PolarisTransformer};
 use crate::rng;

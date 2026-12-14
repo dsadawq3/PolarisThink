@@ -28,6 +28,12 @@ impl PolarisTransformer {
         if let Some(gates) = &self.loop_gates {
             out.push((gates, 0.0, false));
         }
+        // The recipe upgrades' scalars, same rule: `l0`, `l1` and `lv` are learned directly at
+        // identity start values, and decaying them would drag `l1` and `(1 - lv)` toward the
+        // zero contribution they start at — the opposite of what the A/B is measuring.
+        if let Some(recipe) = &self.recipe {
+            out.push((recipe, 0.0, false));
+        }
         out.push((&self.final_norm, 0.0, false));
         // A tied head is `transpose(embed)`, refreshed after every update: giving it its own AdamW
         // state would train a copy that is thrown away before the next forward, and clip its

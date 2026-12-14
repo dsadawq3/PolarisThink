@@ -7,9 +7,10 @@ use anyhow::Result;
 impl PolarisTransformer {
     /// Every weight tensor in the frozen checkpoint order: `embed`, then per layer
     /// `attn_norm, w_qkv, w_o, mlp_norm, w_gate_up, w_down`, then `final_norm`, `lm_head`, the
-    /// depth-mixing `alpha` and — for a looped model — the loop's scalars. The second element is
-    /// the tensor's slot in `self.muon`, where its momentum lives, for the four hidden matrices
-    /// of a layer and `None` for everything else.
+    /// depth-mixing `alpha`, — for a looped model — the loop's scalars and, for a model with
+    /// the recipe upgrades on, the recipe's scalars. The second element is the tensor's slot in
+    /// `self.muon`, where its momentum lives, for the four hidden matrices of a layer and `None`
+    /// for everything else.
     ///
     /// One list, not two: the weights file and the optimizer-state file are both sliced along
     /// this walk, so the moment arrays can never land on the wrong tensor.
@@ -33,6 +34,12 @@ impl PolarisTransformer {
         // depth existed still loads as the dense model it is: the file simply ends at `alpha`.
         if let Some(gates) = &self.loop_gates {
             out.push((gates, None));
+        }
+        // The recipe upgrades' scalars close the walk for the same reason: a checkpoint written
+        // before they existed ends at `alpha` or at `loop`, and the model reads its own
+        // initialisation for whatever the file does not carry.
+        if let Some(recipe) = &self.recipe {
+            out.push((recipe, None));
         }
         out
     }
@@ -89,15 +96,20 @@ impl PolarisTransformer {
         };
 
         let params = self.weights_in_save_order();
-        // Two optional tails have existed: the depth-mixing scalars (added with that mechanism)
-        // and the loop's scalars (added with this one). A file that ends exactly on either
-        // boundary is an older checkpoint of the same architecture and keeps its initialisation
-        // for whatever is missing; anything shorter is a different model, which `read_param`
-        // names.
+        // Three optional tails have existed: the depth-mixing scalars (added with that
+        // mechanism), the loop's scalars (added with the loop) and the recipe upgrades' scalars
+        // (added with those flags). A file that ends exactly on one of the boundaries is an older
+        // checkpoint of the same architecture and keeps its initialisation for whatever is
+        // missing; anything shorter is a different model, which `read_param` names.
         let total: usize = params.iter().map(|(p, _)| p.elements).sum();
         let loop_len = self.loop_gates.as_ref().map_or(0, |g| g.elements);
+        let recipe_len = self.recipe.as_ref().map_or(0, |r| r.elements);
         let alpha_len = self.alpha.elements;
-        let ends = [total - loop_len - alpha_len, total - loop_len];
+        let ends = [
+            total - loop_len - recipe_len - alpha_len,
+            total - loop_len - recipe_len,
+            total - recipe_len,
+        ];
         for (param, _) in params.iter() {
             if let Err(err) = read_param(&param.val) {
                 if ends.contains(&floats.len()) {
@@ -120,6 +132,14 @@ impl PolarisTransformer {
         if self.loop_gates.is_some() && floats.len() < total {
             println!(
                 "  ⚠️  {} has no loop scalars: the loop's gates and the injection weight start at                  their recipe values (w = 0.99, gates = 0.5) and were never trained",
+                path.display()
+            );
+        }
+        // Same silent case for the recipe upgrades: an old file loaded into a flag-on model
+        // starts the shortcut, the residual and the trained softcap at their identity values.
+        if self.recipe.is_some() && floats.len() < total {
+            println!(
+                "  ⚠️  {} has no recipe scalars: the x0 shortcut and the value residual start at                  their identity values (l0 = 1, l1 = 0, lv = 1) and were never trained",
                 path.display()
             );
         }

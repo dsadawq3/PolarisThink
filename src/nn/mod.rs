@@ -22,7 +22,7 @@ mod uniforms;
 pub use config::ModelConfig;
 pub use decode::Decoder;
 pub use kv::KvCache;
-pub use loop_depth::{sigmoid as loop_sigmoid, LoopGates, LoopSpec};
+pub use loop_depth::{sigmoid as loop_sigmoid, LoopSpec};
 pub use model::{OptimConfig, PolarisTransformer};
 pub use param::Parameter;
 pub(crate) use uniforms::{make_bind_group, make_uniform_buf};

@@ -36,6 +36,38 @@
 //! budget (`head_dim <= 48`); `head_dim = 64` keeps the two dispatches. dQ stays separate: it
 //! maps a thread to a query row, not a key row, so its tile loop walks the other side.
 //!
+//! # The dQ workgroup at 128 rows
+//!
+//! dQ is the pass the profile names the largest single pool left: one 64-lane wave per
+//! workgroup, each lane holding one query row in registers and walking the keys serially,
+//! ~519 GFLOPS (8.4% of peak) at the reference model, latency-bound the same way the fused
+//! dK+dV pass above was. `CAUSAL_ATTN_BACKWARD_DQ128_WGSL` is the same pass with the workgroup
+//! covering a 128-row query block: 128 threads, each lane still owning one row with the same
+//! three `HD4`-deep rows in registers, so the per-wave register cost and the arithmetic are
+//! unchanged and the result is the classic pass bit for bit — the key order per lane comes
+//! from the per-lane `n` and `jj0` clamps, not from the block bounds, and every tile the wider
+//! block adds beyond a lane's own 64-row block is cut by those clamps before it can contribute.
+//! What the wider block buys is placement: a workgroup's waves always land on one SIMD, so a
+//! 128-thread workgroup is two of these latency-bound waves co-resident by construction, and
+//! one wave's stalls hide behind the other wave's FMAs.
+//!
+//! The budget says where that is possible: the rows are `12 * HD4` VGPRs per lane and both
+//! waves must fit the 256-VGPR file of one SIMD, so `24 * HD4` plus the kernel's other live
+//! values has to stay under 128 — that is `HD4 = 8` and nothing wider
+//! ([`ATTN_DQ128_HD4_VARIANTS`], the same cliff the fused dK+dV pass sits behind). Above it
+//! `attn_backward_dq128_pipeline_for` answers `None` and the trainer keeps the classic pass.
+//!
+//! Measured, the placement guarantee buys nothing at the reference model: the classic grid is
+//! 384 workgroups over 144 SIMDs and its 96 VGPRs per wave already let two co-reside, so the
+//! scheduler had the second wave on every active SIMD without it. Paired interleaved bench
+//! rounds put the two structures at 1.267 against 1.262 ms per dispatch (b=16, s=256, h=6,
+//! hd=32), and the profiled step at 6.89 against 7.04 ms — the wide 2.2% behind, paying for
+//! its guarantee with a shared barrier (its two waves can only drift within a tile, where two
+//! co-resident classic workgroups barrier independently) and an idle half during staging. The
+//! classic pass stays the default (`ATTN_DQ128_DEFAULT`); the variant stays compiled, tested
+//! and reachable behind `POLARIS_ATTN_DQ128=1`, because the verdict is a measurement at one
+//! shape, not a law.
+//!
 //! # HD4
 //!
 //! `HD4` is the head width in vec4 units, `head_dim / 4`, and it sizes every register row and
@@ -87,7 +119,7 @@ struct AttnUniforms {
 // Filled in by `registry::specialise_attn`: the head width in vec4 units (see the module docs).
 const HD4: u32 = HD4_LANES;
 
-const TILE: u32 = 32u;
+const TILE: u32 = 8u;
 var<workgroup> k_tile: array<array<vec4<f32>, HD4>, TILE>;
 var<workgroup> v_tile: array<array<vec4<f32>, HD4>, TILE>;
 
@@ -142,7 +174,7 @@ fn main(
     }
     for (var t0 = tile_start; t0 < block_end; t0 = t0 + TILE) {
         workgroupBarrier();
-        // 32 staged rows x HD4 lanes, covered by 64 lanes in HD4 / 2 rounds.
+        // TILE staged rows x HD4 lanes, covered by 64 lanes in (TILE * HD4) / 64 rounds.
         for (var r = 0u; r < (TILE * HD4) / 64u; r = r + 1u) {
             let idx = lane + r * 64u;
             let kk = idx / HD4;
@@ -207,6 +239,9 @@ fn main(
 
 /// Backward dQ (one thread per query row):
 /// P = exp(S - LSE), dP = dO V^T, D = rowsum(dO * O), dS = P * (dP - D), dQ = scale * dS K
+///
+/// The 128-row workgroup variant of this pass is `CAUSAL_ATTN_BACKWARD_DQ128_WGSL` below; it
+/// computes the same bytes and exists for the occupancy its two waves buy, not new arithmetic.
 pub const CAUSAL_ATTN_BACKWARD_DQ_WGSL: &str = r#"
 struct AttnUniforms {
     batch_size: u32,
@@ -231,7 +266,7 @@ struct AttnUniforms {
 // Filled in by `registry::specialise_attn`: the head width in vec4 units (see the module docs).
 const HD4: u32 = HD4_LANES;
 
-const TILE: u32 = 32u;
+const TILE: u32 = 8u;
 var<workgroup> k_tile: array<array<vec4<f32>, HD4>, TILE>;
 var<workgroup> v_tile: array<array<vec4<f32>, HD4>, TILE>;
 
@@ -288,7 +323,7 @@ fn main(
     }
     for (var t0 = tile_start; t0 < block_end; t0 = t0 + TILE) {
         workgroupBarrier();
-        // 32 staged rows x HD4 lanes, covered by 64 lanes in HD4 / 2 rounds.
+        // TILE staged rows x HD4 lanes, covered by 64 lanes in (TILE * HD4) / 64 rounds.
         for (var r = 0u; r < (TILE * HD4) / 64u; r = r + 1u) {
             let idx = lane + r * 64u;
             let kk = idx / HD4;
@@ -303,6 +338,171 @@ fn main(
             }
             k_tile[kk][c] = kv;
             v_tile[kk][c] = vv;
+        }
+        workgroupBarrier();
+
+        var n = 0u;
+        if (q_valid && q_pos >= t0) {
+            n = min(TILE, q_pos - t0 + 1u);
+        }
+        var jj0 = 0u;
+        if (window_start > t0) {
+            jj0 = window_start - t0;
+        }
+        for (var jj = jj0; jj < n; jj = jj + 1u) {
+            var sv = vec4<f32>(0.0);
+            var dpv = vec4<f32>(0.0);
+            for (var i = 0u; i < HD4; i = i + 1u) {
+                sv = fma(q[i], k_tile[jj][i], sv);
+                dpv = fma(dout[i], v_tile[jj][i], dpv);
+            }
+            let p = exp(sv.x + sv.y + sv.z + sv.w - lse);
+            let ds = p * (dpv.x + dpv.y + dpv.z + dpv.w - d_row);
+            for (var i = 0u; i < HD4; i = i + 1u) {
+                dq[i] = fma(vec4<f32>(ds), k_tile[jj][i], dq[i]);
+            }
+        }
+    }
+
+    if (q_valid) {
+        let q_base = (row_base + q_pos) * stride4 + head_idx * hd4;
+        for (var i = 0u; i < HD4; i = i + 1u) {
+            if (i < hd4) {
+                dQKV[q_base + i] = dq[i] * u.scale;
+            }
+        }
+    }
+}
+"#;
+
+/// Backward dQ at 128 threads per workgroup: the classic pass with the workgroup covering a
+/// 128-row query block instead of 64. A lane's work is untouched — it still owns one query row,
+/// still holds the same three `HD4`-deep rows (`q`, `dout`, `dq`) in registers, still walks the
+/// same keys in the same order between the same two barriers per tile — so its result is the
+/// classic pass bit for bit. What changes is the placement: a workgroup's waves always land on
+/// one SIMD, so 128 threads are two of these latency-bound waves co-resident by construction,
+/// where the 64-thread workgroup left a second wave on the same SIMD to the scheduler. The
+/// rows cost `12 * HD4` VGPRs per lane and both waves must fit the 256-VGPR file, which holds
+/// only at `HD4 = 8` (`ATTN_DQ128_HD4_VARIANTS` in `kernels::registry`); wider heads keep the
+/// classic pass, the same cliff that keeps `head_dim = 64` on the dK/dV pair.
+///
+/// The staging loop is the one place the wider workgroup shows: `TILE * HD4` vec4s over 128
+/// lanes is one guarded round where the 64-lane kernel made exact unguarded ones, and at
+/// `HD4 = 8` half the workgroup idles through it. Both waves reach both barriers together,
+/// which is the price of the pairing: the two waves run the same tile loop and can only fall
+/// behind each other within a tile, never across one.
+///
+/// Measured at the reference shape (b=16, s=256, h=6, hd=32), the guarantee is free in neither
+/// direction: paired interleaved bench rounds (`dq128_bench`) put the classic pass at 1.267 ms
+/// and this one at 1.262, and the profiled step at 6.89 against 7.04 ms over six dispatches —
+/// the pairing costs what the forced co-residency gives, because the classic grid already
+/// keeps two of its 96-VGPR waves per SIMD. The classic pass stays the default; see
+/// `ATTN_DQ128_DEFAULT` in `kernels::registry` for the numbers and the log paths.
+pub const CAUSAL_ATTN_BACKWARD_DQ128_WGSL: &str = r#"
+struct AttnUniforms {
+    batch_size: u32,
+    seq_len: u32,
+    num_heads: u32,
+    head_dim: u32,
+    scale: f32,
+    // Keys a local head may still reach back over; read only when `mscale` is 1.
+    window: u32,
+    // 0: every head sees the whole causal range. 1: the fast half of the heads is local.
+    mscale: u32,
+    _pad0: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: AttnUniforms;
+@group(0) @binding(1) var<storage, read> dOut: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> QKV: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> Out: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> LSE: array<f32>;
+@group(0) @binding(5) var<storage, read_write> dQKV: array<vec4<f32>>;
+
+// Filled in by `registry::specialise_attn`: the head width in vec4 units (see the module docs).
+const HD4: u32 = HD4_LANES;
+
+const TILE: u32 = 8u;
+var<workgroup> k_tile: array<array<vec4<f32>, HD4>, TILE>;
+var<workgroup> v_tile: array<array<vec4<f32>, HD4>, TILE>;
+
+@compute @workgroup_size(128, 1, 1)
+fn main(
+    @builtin(local_invocation_id) local_id: vec3<u32>,
+    @builtin(workgroup_id) group_id: vec3<u32>
+) {
+    let lane = local_id.x;
+    let head_batch = group_id.y;
+    let head_idx = head_batch % u.num_heads;
+    let b_idx = head_batch / u.num_heads;
+    let hd4 = u.head_dim / 4u;
+    let hidden4 = u.num_heads * hd4;
+    let stride4 = 3u * hidden4;
+    let row_base = b_idx * u.seq_len;
+
+    let block_start = group_id.x * 128u;
+    let q_pos = block_start + lane;
+    let q_valid = q_pos < u.seq_len;
+
+    var q: array<vec4<f32>, HD4>;
+    var dout: array<vec4<f32>, HD4>;
+    var dq: array<vec4<f32>, HD4>;
+    var d_acc = vec4<f32>(0.0);
+    for (var i = 0u; i < HD4; i = i + 1u) {
+        q[i] = vec4<f32>(0.0);
+        dout[i] = vec4<f32>(0.0);
+        dq[i] = vec4<f32>(0.0);
+        if (q_valid && i < hd4) {
+            let o_idx = (row_base + q_pos) * hidden4 + head_idx * hd4 + i;
+            q[i] = QKV[(row_base + q_pos) * stride4 + head_idx * hd4 + i] * u.scale;
+            dout[i] = dOut[o_idx];
+            d_acc = fma(dout[i], Out[o_idx], d_acc);
+        }
+    }
+    let d_row = d_acc.x + d_acc.y + d_acc.z + d_acc.w;
+    var lse: f32 = 0.0;
+    if (q_valid) {
+        lse = LSE[head_batch * u.seq_len + q_pos];
+    }
+
+    // The same window as the forward pass: a head that was evaluated local has a local gradient,
+    // otherwise dQ would be the gradient of a function the forward never computed.
+    var window_start = 0u;
+    if (u.mscale != 0u && head_idx * 2u < u.num_heads && q_pos + 1u > u.window) {
+        window_start = q_pos + 1u - u.window;
+    }
+
+    // The tile loop is workgroup-wide — every lane stages the same tile through LDS between two
+    // barriers — so its bounds may only depend on the block, never on the lane. The block's own
+    // first query bounds the tiles from below, as in the 64-row kernel: the extra tiles the
+    // doubled block adds past a lane's own 64-row block are cut by the per-lane `n` and `jj0`
+    // clamps below (keys beyond `q_pos` by `n`, keys the window left behind by `jj0`), so every
+    // lane accumulates exactly the keys it accumulated there, in the same order.
+    let block_end = min(block_start + 128u, u.seq_len);
+    var tile_start = 0u;
+    if (u.mscale != 0u && head_idx * 2u < u.num_heads && block_start + 1u > u.window) {
+        tile_start = ((block_start + 1u - u.window) / TILE) * TILE;
+    }
+    for (var t0 = tile_start; t0 < block_end; t0 = t0 + TILE) {
+        workgroupBarrier();
+        // TILE staged rows x HD4 lanes: at most TILE * HD4 vec4s, one guarded round over 128
+        // lanes (exact at HD4 = 16, half the workgroup idle at HD4 = 8).
+        for (var r = 0u; r < (TILE * HD4 + 127u) / 128u; r = r + 1u) {
+            let idx = lane + r * 128u;
+            if (idx < TILE * HD4) {
+                let kk = idx / HD4;
+                let c = idx % HD4;
+                let key = t0 + kk;
+                var kv = vec4<f32>(0.0);
+                var vv = vec4<f32>(0.0);
+                if (key < u.seq_len && c < hd4) {
+                    let base = (row_base + key) * stride4 + head_idx * hd4 + c;
+                    kv = QKV[base + hidden4];
+                    vv = QKV[base + 2u * hidden4];
+                }
+                k_tile[kk][c] = kv;
+                v_tile[kk][c] = vv;
+            }
         }
         workgroupBarrier();
 
@@ -365,7 +565,7 @@ struct AttnUniforms {
 // Filled in by `registry::specialise_attn`: the head width in vec4 units (see the module docs).
 const HD4: u32 = HD4_LANES;
 
-const TILE: u32 = 32u;
+const TILE: u32 = 16u;
 var<workgroup> q_tile: array<array<vec4<f32>, HD4>, TILE>;
 var<workgroup> do_tile: array<array<vec4<f32>, HD4>, TILE>;
 var<workgroup> lse_tile: array<f32, 32>;
@@ -418,7 +618,7 @@ fn main(
     }
     for (var t0 = block_start; t0 < tile_end; t0 = t0 + TILE) {
         workgroupBarrier();
-        // 32 staged rows x HD4 lanes, covered by 64 lanes in HD4 / 2 rounds.
+        // TILE staged rows x HD4 lanes, covered by 64 lanes in (TILE * HD4) / 64 rounds.
         for (var r = 0u; r < (TILE * HD4) / 64u; r = r + 1u) {
             let idx = lane + r * 64u;
             let qq = idx / HD4;
@@ -514,7 +714,7 @@ struct AttnUniforms {
 // Filled in by `registry::specialise_attn`: the head width in vec4 units (see the module docs).
 const HD4: u32 = HD4_LANES;
 
-const TILE: u32 = 32u;
+const TILE: u32 = 8u;
 var<workgroup> q_tile: array<array<vec4<f32>, HD4>, TILE>;
 var<workgroup> do_tile: array<array<vec4<f32>, HD4>, TILE>;
 var<workgroup> lse_tile: array<f32, 32>;
@@ -557,7 +757,7 @@ fn main(
     }
     for (var t0 = block_start; t0 < tile_end; t0 = t0 + TILE) {
         workgroupBarrier();
-        // 32 staged rows x HD4 lanes, covered by 64 lanes in HD4 / 2 rounds.
+        // TILE staged rows x HD4 lanes, covered by 64 lanes in (TILE * HD4) / 64 rounds.
         for (var r = 0u; r < (TILE * HD4) / 64u; r = r + 1u) {
             let idx = lane + r * 64u;
             let qq = idx / HD4;
@@ -667,7 +867,7 @@ struct AttnUniforms {
 // Filled in by `registry::specialise_attn`: the head width in vec4 units (see the module docs).
 const HD4: u32 = HD4_LANES;
 
-const TILE: u32 = 32u;
+const TILE: u32 = 16u;
 var<workgroup> q_tile: array<array<vec4<f32>, HD4>, TILE>;
 var<workgroup> do_tile: array<array<vec4<f32>, HD4>, TILE>;
 var<workgroup> lse_tile: array<f32, 32>;
@@ -720,7 +920,7 @@ fn main(
     }
     for (var t0 = block_start; t0 < tile_end; t0 = t0 + TILE) {
         workgroupBarrier();
-        // 32 staged rows x HD4 lanes, covered by 64 lanes in HD4 / 2 rounds.
+        // TILE staged rows x HD4 lanes, covered by 64 lanes in (TILE * HD4) / 64 rounds.
         for (var r = 0u; r < (TILE * HD4) / 64u; r = r + 1u) {
             let idx = lane + r * 64u;
             let qq = idx / HD4;
@@ -1408,6 +1608,124 @@ mod tests {
         );
     }
 
+    /// The 128-row dQ workgroup against the classic pass it replaces, byte for byte. Both see
+    /// the same forward (`Out`, `LSE`, `QKV`, `dOut` are read-only to dQ), then dQ alone runs
+    /// into its own NaN-filled gradient buffer: whatever the classic pass leaves at NaN the new
+    /// one must leave at NaN too, and every element either wrote must be the same bits. The
+    /// per-lane walk is the same keys in the same order through the same FMA chain, so only a
+    /// reordering could break this — and the window test runs here for the same reason it runs
+    /// in the CPU comparison: the wider block must not let a local head see a key its 64-row
+    /// block never staged for it.
+    #[test]
+    fn dq128_matches_the_classic_pass_byte_for_byte() {
+        let engine = pollster::block_on(VulkanEngine::new()).unwrap();
+        let kernels = KernelRegistry::new(&engine).unwrap();
+
+        // Two waves of three HD4-deep rows are `24 * HD4` VGPRs against the 256 of one SIMD,
+        // which ends at `HD4 = 8`: head_dim 32 has the variant, 64 cannot place the workgroup.
+        assert!(
+            kernels.attn_backward_dq128_pipeline_for(32).is_some(),
+            "head_dim 32 lost its 128-row dQ pass"
+        );
+        assert!(
+            kernels.attn_backward_dq128_pipeline_for(64).is_none(),
+            "head_dim 64 would run a dQ workgroup its registers cannot place"
+        );
+
+        let mut rng = rand::thread_rng();
+        // 150 spans three of the 128-row blocks with a partial last one, 37 is partial at both
+        // ends, and head_dim 20 runs the padded HD4 = 8 variant with its tail lanes at zero.
+        for sh in [
+            Shape { b: 2, h: 4, s: 150, hd: 32 },
+            Shape { b: 2, h: 3, s: 37, hd: 16 },
+            Shape { b: 1, h: 3, s: 37, hd: 20 },
+        ] {
+            let qkv_plain: Vec<f32> = (0..sh.b * sh.s * 3 * sh.d()).map(|_| rng.gen_range(-1.0..1.0)).collect();
+            let dout: Vec<f32> = (0..sh.b * sh.s * sh.d()).map(|_| rng.gen_range(-1.0..1.0)).collect();
+            let window = (sh.s / 4).max(16) as u32;
+
+            // The flag combinations that move the tile bounds: the plain causal pass, the
+            // window over standard frequencies, and window and per-head rotation together.
+            for (rope_mscale, attn_mscale) in [(0u32, 0u32), (0, 1), (1, 1)] {
+                let label = format!("S={} hd={} rope_mscale={rope_mscale} attn_mscale={attn_mscale}", sh.s, sh.hd);
+                let qkv = if rope_mscale == 1 {
+                    rotate(&engine, &kernels, sh, &qkv_plain, 1, 1.0)
+                } else {
+                    qkv_plain.clone()
+                };
+
+                // One uniform buffer and one set of inputs; each dQ bind group writes its own
+                // gradient buffer, so neither run can see the other's bytes.
+                let u = AttnUniforms {
+                    batch_size: sh.b as u32,
+                    seq_len: sh.s as u32,
+                    num_heads: sh.h as u32,
+                    head_dim: sh.hd as u32,
+                    scale: 1.0 / (sh.hd as f32).sqrt(),
+                    window,
+                    mscale: attn_mscale,
+                    _pad0: 0,
+                };
+                let u_buf = engine.device.create_buffer_init(&util::BufferInitDescriptor {
+                    label: None,
+                    contents: bytemuck::bytes_of(&u),
+                    usage: BufferUsages::UNIFORM,
+                });
+                let qkv_b = engine.create_buffer_init("qkv", &qkv);
+                let dout_b = engine.create_buffer_init("dout", &dout);
+                let ctx = engine.create_buffer_init("ctx", &vec![f32::NAN; sh.b * sh.s * sh.d()]);
+                let lse = engine.create_buffer("lse", sh.b * sh.h * sh.s);
+                let dqkv_a = engine.create_buffer_init("dqkv classic", &vec![f32::NAN; sh.b * sh.s * 3 * sh.d()]);
+                let dqkv_b = engine.create_buffer_init("dqkv wide", &vec![f32::NAN; sh.b * sh.s * 3 * sh.d()]);
+
+                let classic = kernels.attn_backward_dq_pipeline_for(sh.hd);
+                let wide = kernels
+                    .attn_backward_dq128_pipeline_for(sh.hd)
+                    .expect("the head widths above are inside the register budget");
+                let fwd_bg = bind(&engine, kernels.attn_forward_pipeline_for(sh.hd), &u_buf, &[&qkv_b, &ctx, &lse]);
+                let classic_bg = bind(&engine, classic, &u_buf, &[&dout_b, &qkv_b, &ctx, &lse, &dqkv_a]);
+                let wide_bg = bind(&engine, wide, &u_buf, &[&dout_b, &qkv_b, &ctx, &lse, &dqkv_b]);
+
+                let dispatch = |label: &str, pipeline: &ComputePipeline, bg: &BindGroup, grid: (u32, u32, u32)| {
+                    let mut e = engine.device.create_command_encoder(&CommandEncoderDescriptor { label: None });
+                    kernels.dispatch_prebaked(&mut e, label, pipeline, bg, grid);
+                    engine.queue.submit(std::iter::once(e.finish()));
+                };
+                let head_batches = (sh.b * sh.h) as u32;
+                let fwd_grid = ((sh.s as u32).div_ceil(64), head_batches, 1);
+                let classic_grid = ((sh.s as u32).div_ceil(64), head_batches, 1);
+                let wide_grid = ((sh.s as u32).div_ceil(128), head_batches, 1);
+
+                dispatch("fwd", kernels.attn_forward_pipeline_for(sh.hd), &fwd_bg, fwd_grid);
+                dispatch("dq classic", classic, &classic_bg, classic_grid);
+                let a: Vec<f32> = pollster::block_on(engine.read_buffer(&dqkv_a)).unwrap();
+                dispatch("dq wide", wide, &wide_bg, wide_grid);
+                let b: Vec<f32> = pollster::block_on(engine.read_buffer(&dqkv_b)).unwrap();
+
+                // The query slice is what dQ owns; the K/V thirds stay NaN in both buffers, so
+                // the whole-buffer comparison covers the slice and the untouched parts at once.
+                let q_slice = sh.b * sh.s * sh.d();
+                assert!(
+                    a[..q_slice].iter().zip(b[..q_slice].iter()).all(|(x, y)| x.to_bits() == y.to_bits()),
+                    "{label}: the 128-row dQ query slice is not the classic pass"
+                );
+                assert!(
+                    a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()),
+                    "{label}: the 128-row dQ pass wrote outside its query slice or re-rounded it"
+                );
+
+                for i in 0..3 {
+                    dispatch("dq wide", wide, &wide_bg, wide_grid);
+                    let again: Vec<f32> = pollster::block_on(engine.read_buffer(&dqkv_b)).unwrap();
+                    assert!(
+                        again.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()),
+                        "{label}: 128-row dQ run {i} is not deterministic"
+                    );
+                }
+            }
+        }
+    }
+
     /// FNV-1a over the bits of a buffer, for the fingerprinted comparison below.
     fn fnv(words: impl Iterator<Item = u32>) -> u64 {
         let mut h = 0xcbf29ce484222325u64;
@@ -1598,6 +1916,91 @@ mod tests {
         match dkv_ms {
             Some(ms) => println!("ATTN BENCH fused dK+dV: {ms:.2} ms against dK+dV {:.2} ms", dk_ms + dv_ms),
             None => println!("ATTN BENCH fused dK+dV: none at head_dim 64 (register budget)"),
+        }
+    }
+
+    /// cargo test --release dq128_bench -- --ignored --nocapture
+    ///
+    /// The dQ A/B at the reference shape of the profile (`PERF.md` setup: b=16, s=256, h=6,
+    /// hd=32): the classic 64-row workgroup against the 128-row one, then the widest head
+    /// width, where the wide workgroup cannot be placed and the classic pass is all there is.
+    #[test]
+    #[ignore]
+    fn dq128_bench() {
+        let engine = pollster::block_on(VulkanEngine::new()).unwrap();
+        let kernels = KernelRegistry::new(&engine).unwrap();
+        let mut rng = rand::thread_rng();
+
+        for sh in [Shape { b: 16, h: 6, s: 256, hd: 32 }, Shape { b: 8, h: 4, s: 128, hd: 64 }] {
+            let qkv: Vec<f32> = (0..sh.b * sh.s * 3 * sh.d()).map(|_| rng.gen_range(-1.0..1.0)).collect();
+            let dout: Vec<f32> = (0..sh.b * sh.s * sh.d()).map(|_| rng.gen_range(-1.0..1.0)).collect();
+            let a = setup(&engine, &kernels, sh, &qkv, &dout, sh.hd, 0, 0);
+
+            let time = |f: &dyn Fn(&mut CommandEncoder)| {
+                let go = |n: usize| {
+                    let mut e = engine.device.create_command_encoder(&CommandEncoderDescriptor { label: None });
+                    for _ in 0..n {
+                        f(&mut e);
+                    }
+                    engine.queue.submit(std::iter::once(e.finish()));
+                    engine.device.poll(Maintain::Wait);
+                };
+                go(3);
+                let t = std::time::Instant::now();
+                go(20);
+                t.elapsed().as_secs_f64() * 1000.0 / 20.0
+            };
+            let head_batches = (sh.b * sh.h) as u32;
+            let grid64 = ((sh.s as u32).div_ceil(64), head_batches, 1);
+            let grid128 = ((sh.s as u32).div_ceil(128), head_batches, 1);
+            let wide = kernels.attn_backward_dq128_pipeline_for(sh.hd);
+
+            // Three interleaved rounds of (classic, wide, dK): the card shares its 3D queue with
+            // the desktop, so single-shot readings drift by whole percent points between runs
+            // and only measurements taken next to each other are a pair.
+            let mut dq64s: Vec<f64> = Vec::new();
+            let mut dq128s: Vec<f64> = Vec::new();
+            let mut dk64s: Vec<f64> = Vec::new();
+            for _ in 0..3 {
+                dq64s.push(time(&|e| {
+                    kernels.dispatch_prebaked(e, "dq 64-row", kernels.attn_backward_dq_pipeline_for(sh.hd), &a.bwd_q, grid64)
+                }));
+                if let Some(p) = wide {
+                    dq128s.push(time(&|e| kernels.dispatch_prebaked(e, "dq 128-row", p, &a.bwd_q, grid128)));
+                }
+                // dK is the occupancy comparator: the same three HD4-deep rows in registers and
+                // the same per-pair FMA structure at the same 64-row workgroup, so its rate says
+                // what the register budget alone allows this shape.
+                dk64s.push(time(&|e| {
+                    kernels.dispatch_prebaked(e, "dk 64-row", kernels.attn_backward_dk_pipeline_for(sh.hd), &a.bwd_k, grid64)
+                }));
+            }
+            let median = |mut v: Vec<f64>| {
+                v.sort_by(|x, y| x.partial_cmp(y).unwrap());
+                v[v.len() / 2]
+            };
+            println!(
+                "DQ128 ROUNDS b={} s={} h={} hd={}: dq64 {:?}, dq128 {:?}, dk64 {:?}",
+                sh.b, sh.s, sh.h, sh.hd, dq64s, dq128s, dk64s
+            );
+            let dq64 = median(dq64s);
+            let dq128 = (!dq128s.is_empty()).then(|| median(dq128s));
+            let dk64 = median(dk64s);
+            // FLOP per (query, key) pair: the sv and dpv chains and the dq fold, three HD4-deep
+            // vec4 FMA chains of 8 flops, over the causal pair count of the head.
+            let pairs = (sh.b * sh.h) as u64 * ((sh.s * (sh.s + 1) / 2) as u64);
+            let flops = pairs as f64 * 24.0 * (sh.hd / 4) as f64;
+            let gflops = |ms: f64| flops / (ms * 1e-3) / 1e9;
+            match dq128 {
+                Some(dq128) => println!(
+                    "DQ128 BENCH b={} s={} h={} hd={}: classic {:.3} ms ({:.0} GFLOPS), 128-row {:.3} ms ({:.0} GFLOPS), {:.1}%, dK comparator {:.3} ms ({:.0} GFLOPS)",
+                    sh.b, sh.s, sh.h, sh.hd, dq64, gflops(dq64), dq128, gflops(dq128), (dq64 - dq128) / dq64 * 100.0, dk64, gflops(dk64)
+                ),
+                None => println!(
+                    "DQ128 BENCH b={} s={} h={} hd={}: classic {:.3} ms ({:.0} GFLOPS), 128-row none (register budget), dK comparator {:.3} ms ({:.0} GFLOPS)",
+                    sh.b, sh.s, sh.h, sh.hd, dq64, gflops(dq64), dk64, gflops(dk64)
+                ),
+            }
         }
     }
 }

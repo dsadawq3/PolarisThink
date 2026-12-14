@@ -134,6 +134,10 @@ impl VulkanEngine {
         required_limits.max_compute_invocations_per_workgroup = 1024;
         // Flash-attention backward tiles need a bit more than the 16 KB WebGPU default
         required_limits.max_compute_workgroup_storage_size = adapter_limits.max_compute_workgroup_storage_size;
+        // The fused depth-mix kernel binds one storage buffer per mixed source on top of its
+        // five fixed ones, so the WebGPU default of 8 per stage caps it at three sources; the
+        // adapter's own limit is what the kernels are written against.
+        required_limits.max_storage_buffers_per_shader_stage = adapter_limits.max_storage_buffers_per_shader_stage;
 
         let (device, queue) = adapter
             .request_device(

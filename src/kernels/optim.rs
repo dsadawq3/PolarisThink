@@ -22,6 +22,10 @@
 
 /// GPU-Resident 128-bit vec4 AdamW Optimizer with 2D Grid Mapping.
 /// Gradients are scaled by min(1, max_grad_norm / global_norm) first (off when max_grad_norm <= 0).
+///
+/// Two vectors per lane: the four read-modify-write streams (param, m, v, grad) are independent
+/// between the two, so a lane keeps twice the memory in flight, and the two bias corrections —
+/// the only two `pow` calls in the kernel — are computed once for both.
 pub(crate) const ADAMW_WGSL: &str = r#"
 struct Uniforms {
     count_vec4: u32,
@@ -46,35 +50,45 @@ fn main(
     @builtin(workgroup_id) group_id: vec3<u32>,
     @builtin(local_invocation_id) local_id: vec3<u32>
 ) {
-    let tid = (group_id.y * 32768u + group_id.x) * 64u + local_id.x;
-    if (tid >= u.count_vec4) {
+    let lane_tid = (group_id.y * 32768u + group_id.x) * 64u + local_id.x;
+    // The two vectors a lane owns are half a tensor apart, not adjacent: consecutive lanes must
+    // keep reading consecutive `vec4`, or every wave-load walks 32 bytes per lane and fetches
+    // twice the bytes it uses.
+    let half = (u.count_vec4 + 1u) / 2u;
+    let i0 = lane_tid;
+    if (i0 >= half) {
         return;
     }
+    let i1 = i0 + half;
 
     var clip: f32 = 1.0;
     if (u.max_grad_norm > 0.0) {
         clip = min(1.0, u.max_grad_norm / (sqrt(grad_sq_sum[0]) + 1e-6));
     }
 
-    var w = param[tid];
-    let g = grad[tid] * clip;
-
-    w = w * (1.0 - u.lr * u.weight_decay);
-
-    let m_new = u.beta1 * m[tid] + (1.0 - u.beta1) * g;
-    let v_new = u.beta2 * v[tid] + (1.0 - u.beta2) * g * g;
-
-    m[tid] = m_new;
-    v[tid] = v_new;
-
     let bc1 = 1.0 - pow(u.beta1, u.step);
     let bc2 = 1.0 - pow(u.beta2, u.step);
+    let decay = 1.0 - u.lr * u.weight_decay;
 
-    let m_hat = m_new / bc1;
-    let v_hat = v_new / bc2;
+    var w0 = param[i0];
+    let g0 = grad[i0] * clip;
+    let m0 = u.beta1 * m[i0] + (1.0 - u.beta1) * g0;
+    let v0 = u.beta2 * v[i0] + (1.0 - u.beta2) * g0 * g0;
+    m[i0] = m0;
+    v[i0] = v0;
+    w0 = w0 * decay - u.lr * ((m0 / bc1) / (sqrt(v0 / bc2) + vec4<f32>(u.eps)));
+    param[i0] = w0;
 
-    w = w - u.lr * (m_hat / (sqrt(v_hat) + vec4<f32>(u.eps)));
-    param[tid] = w;
+    if (i1 < u.count_vec4) {
+        var w1 = param[i1];
+        let g1 = grad[i1] * clip;
+        let m1 = u.beta1 * m[i1] + (1.0 - u.beta1) * g1;
+        let v1 = u.beta2 * v[i1] + (1.0 - u.beta2) * g1 * g1;
+        m[i1] = m1;
+        v[i1] = v1;
+        w1 = w1 * decay - u.lr * ((m1 / bc1) / (sqrt(v1 / bc2) + vec4<f32>(u.eps)));
+        param[i1] = w1;
+    }
 }
 "#;
 

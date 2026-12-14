@@ -255,6 +255,13 @@ fn main(
 
 /// Sum of squares of a gradient tensor, accumulated into a single global scalar
 /// (all parameters add into the same scalar, giving the global grad norm squared).
+///
+/// Grid-stride over `count_vec4` vectors with a fixed `SQNORM_GROUPS` grid, two vectors per lane
+/// per iteration: the two loads are independent, so a lane keeps 32 bytes in flight instead of
+/// 16, and the 2x2 KiB a wave holds is what puts the pass within reach of the card's DRAM
+/// bandwidth — at one vector per lane it measured 48 GB/s of the 208 GB/s a residual add
+/// reaches. The reduction is the same two-stage 8-lane fold the RMSNorm forward uses instead of
+/// a six-step tree, so a workgroup spends two barriers on it instead of seven.
 pub(crate) const GRAD_SQNORM_WGSL: &str = r#"
 struct Uniforms {
     count_vec4: u32,
@@ -288,25 +295,42 @@ fn main(
     @builtin(num_workgroups) num_groups: vec3<u32>
 ) {
     // Grid-stride over the tensor with a fixed, small number of workgroups, so only
-    // SQNORM_GROUPS CAS updates per tensor contend on the shared scalar
+    // SQNORM_GROUPS CAS updates per tensor contend on the shared scalar. The block test is
+    // uniform across the workgroup on purpose (it must be, to return before the barrier): a
+    // 512-float gain covers one block, so 71 of the 72 workgroups retire without a CAS.
     let lane = local_id.x;
+    let count = u.count_vec4;
+    let block = group_id.x * 128u;
+    if (block >= count) {
+        return;
+    }
+    let step = num_groups.x * 128u;
     var s: f32 = 0.0;
-    for (var tid = group_id.x * 64u + lane; tid < u.count_vec4; tid = tid + num_groups.x * 64u) {
-        let g = grad[tid];
-        s = s + dot(g, g);
+    for (var b = block + lane; b < count; b = b + step) {
+        let g0 = grad[b];
+        var t = dot(g0, g0);
+        let b1 = b + 64u;
+        if (b1 < count) {
+            let g1 = grad[b1];
+            t = t + dot(g1, g1);
+        }
+        s = s + t;
     }
     lds[lane] = s;
     workgroupBarrier();
 
-    for (var stride = 32u; stride > 0u; stride = stride / 2u) {
-        if (lane < stride) {
-            lds[lane] = lds[lane] + lds[lane + stride];
+    if (lane < 8u) {
+        let at = lane * 8u;
+        var t: f32 = 0.0;
+        for (var j = 0u; j < 8u; j = j + 1u) {
+            t = t + lds[at + j];
         }
-        workgroupBarrier();
+        lds[lane] = t;
     }
+    workgroupBarrier();
 
     if (lane == 0u) {
-        atomic_add_float(lds[0]);
+        atomic_add_float(lds[0] + lds[1] + lds[2] + lds[3] + lds[4] + lds[5] + lds[6] + lds[7]);
     }
 }
 "#;

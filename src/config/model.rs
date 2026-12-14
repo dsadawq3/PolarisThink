@@ -24,6 +24,10 @@ pub struct ModelSpec {
     pub loop_gates: bool,
     pub loop_input_inject: bool,
     pub loop_boundary_norm: bool,
+    /// The modded-nanogpt recipe upgrades, all off by default.
+    pub x0_shortcut: bool,
+    pub value_residual: bool,
+    pub logit_softcap: bool,
 }
 
 impl Default for ModelSpec {
@@ -44,6 +48,9 @@ impl Default for ModelSpec {
             loop_gates: false,
             loop_input_inject: false,
             loop_boundary_norm: false,
+            x0_shortcut: false,
+            value_residual: false,
+            logit_softcap: false,
         }
     }
 }
@@ -89,6 +96,9 @@ impl ModelSpec {
             loop_gates: self.loop_gates,
             loop_input_inject: self.loop_input_inject,
             loop_boundary_norm: self.loop_boundary_norm,
+            x0_shortcut: self.x0_shortcut,
+            value_residual: self.value_residual,
+            logit_softcap: self.logit_softcap,
         };
         probe.validate()
     }
@@ -111,6 +121,9 @@ impl ModelSpec {
         config.loop_gates = self.loop_gates;
         config.loop_input_inject = self.loop_input_inject;
         config.loop_boundary_norm = self.loop_boundary_norm;
+        config.x0_shortcut = self.x0_shortcut;
+        config.value_residual = self.value_residual;
+        config.logit_softcap = self.logit_softcap;
         config
     }
 }

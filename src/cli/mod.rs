@@ -237,6 +237,23 @@ pub struct TrainArgs {
     #[arg(long)]
     pub attention_mscale: bool,
 
+    /// x0 embedding shortcut: every block input becomes `l0 * x + l1 * x0` with one learned
+    /// scalar pair per block, started at the identity `(1, 0)` so the run begins exactly where
+    /// its baseline begins (`[model] x0_shortcut`, default false)
+    #[arg(long)]
+    pub x0_shortcut: bool,
+
+    /// Value residual: every block application after the first blends its V branch with the
+    /// first application's, `lv` learned per application from the identity `1`
+    /// (`[model] value_residual`, default false)
+    #[arg(long)]
+    pub value_residual: bool,
+
+    /// Cap the logits at 15 nats through `15 * tanh(logits / 15)` before the cross-entropy
+    /// (`[model] logit_softcap`, default false)
+    #[arg(long)]
+    pub logit_softcap: bool,
+
     /// Evaluate held-out loss every N steps, 0 disables (`[data] eval_every`, default 0)
     #[arg(long)]
     pub eval_every: Option<usize>,

@@ -1,4 +1,4 @@
-use super::model::{LayerActivations, PassBindGroups, PolarisTransformer};
+use super::model::{PassBindGroups, PolarisTransformer};
 use crate::kernels::{KernelRegistry, RMSNORM_BWD_ROWS, SQNORM_GROUPS};
 use wgpu::CommandEncoder;
 
@@ -13,6 +13,13 @@ use wgpu::CommandEncoder;
 /// `z = w*e + (1-w)*h`, then the next application with `x += alpha * f(x)` in both residual
 /// adds. At `loop_count = 1` not one loop node is dispatched and the stream is the dense chain.
 /// Then `final_norm`, `lm_head`, `logits`.
+///
+/// On a model that trains the mixing scalars (`train_depth_mix`) and with the fused kernel
+/// enabled (`POLARIS_MIX_NORM`, see `MIX_NORM_FUSED_DEFAULT`), the mix and the block's first
+/// RMSNorm become one dispatch (`dispatch_mix_norm_forward`): it accumulates the weighted
+/// sources, writes `mix[l]` once and produces the norm's output and rsqrt directly, so the
+/// unfused pair's 21 dispatches become 6. The dense graph never runs it — at identity alpha its
+/// command stream is pinned byte for byte to the plain residual chain, mix passes included.
 ///
 /// A block's residual add writes into the projection output itself (`attn_proj`, `mlp_down`),
 /// so `X_l` is `mlp_down` of layer `l` and the residual stream the next block sees is the
@@ -49,6 +56,8 @@ use wgpu::CommandEncoder;
 ///   input is built by `+=` from every earlier stream, so it has to start at zero for every
 ///   forward. Clearing it with the gradients would let the second micro-batch of a group read
 ///   the first one's activations, and would leak held-out evaluation into the next step.
+///   The fused mix+norm path is the exception: its kernel stores every element of `mix[l]`
+///   instead of accumulating, so that path clears nothing.
 /// - **Per optimizer step, gradient accumulators**, cleared by `clear_gradients` when
 ///   `clear_grads` is set: every parameter gradient, `alpha.grad`, `d_x` (the embedding
 ///   gradient, accumulated by the depth-mix scatter), `d_mix[l]`,
@@ -59,16 +68,42 @@ use wgpu::CommandEncoder;
 /// `loss_scalar` belongs to the second class; `loss_only` zeroes it itself because evaluation
 /// never runs the training prologue.
 impl PolarisTransformer {
+    /// Profiler label of the fused forward depth mix + RMSNorm 1. New label: `src/cmd/explain.rs`
+    /// lists the step's pass labels and needs this name added when the fusion is landed.
+    const MIX_NORM_FWD_LABEL: &'static str = "Depth Mix + Norm1 Forward";
+
     /// Forward depth mixing: mix[l] += alpha[l][j] * X_j for every earlier output
     /// (j == 0 is the embedding, j == l is the previous block). One pass per source.
+    ///
+    /// The row may carry one more bind group after the per-source prefix, the fused mix+norm
+    /// one (`prebake_mix`); the prefix is what this dispatches.
     fn dispatch_mix_forward(&self, kernels: &KernelRegistry, encoder: &mut CommandEncoder, l: usize) {
         let vec4 = ((self.batch_size * self.config.seq_len * self.config.hidden_dim) / 4) as usize;
         let mut pass = kernels.begin_pass(encoder, "Depth Mix Forward");
         pass.set_pipeline(&kernels.mix_axpby_pipeline);
-        for bg in &self.mix_fwd_bg[l] {
+        for bg in self.mix_fwd_bg[l].iter().take(l + 1) {
             pass.set_bind_group(0, bg, &[]);
             crate::kernels::dispatch_1d_safe(&mut pass, vec4);
         }
+    }
+
+    /// Forward depth mixing fused with the block's first RMSNorm: one dispatch accumulates the
+    /// weighted sources, writes `mix[l]` once and produces `norm1_out` and its rsqrt directly.
+    /// The bind group is the fused one `prebake_mix` appended to the layer's row, and the grid
+    /// is one 64-lane workgroup per row like the norm it replaces. The backward is untouched by
+    /// this fusion: `MIX_DOT_WGSL` reads `d_mix[l]` and the sources, not `mix[l]`.
+    fn dispatch_mix_norm_forward(&self, kernels: &KernelRegistry, encoder: &mut CommandEncoder, l: usize) {
+        let b_s = (self.batch_size * self.config.seq_len) as u32;
+        let pipeline = kernels
+            .mix_norm_pipeline_for(l + 1)
+            .expect("the fused bind group is only baked where this answers a pipeline");
+        let bg = self.mix_fwd_bg[l]
+            .last()
+            .expect("the fused row always ends with the fused bind group");
+        let mut pass = kernels.begin_pass(encoder, Self::MIX_NORM_FWD_LABEL);
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bg, &[]);
+        pass.dispatch_workgroups(b_s, 1, 1);
     }
 
     /// Backward depth mixing: dX_j += alpha[l][j] * d_mix[l] and, in the same pass,
@@ -80,6 +115,24 @@ impl PolarisTransformer {
             pass.set_bind_group(0, bg, &[]);
             pass.dispatch_workgroups(SQNORM_GROUPS, 1, 1);
         }
+    }
+
+    /// The x0 shortcut's backward: the two gradient dots against the untouched source and the
+    /// embedding, the `l1` scatter into the embedding gradient, then the in-place `l0` factor
+    /// that turns the block-input gradient into the source gradient. Everything downstream of
+    /// it (the pass boundary on a later pass, the depth-mix scatter on the first) reads the
+    /// scaled gradient, which is the chain rule through the blend.
+    fn dispatch_x0_backward(
+        &self,
+        kernels: &KernelRegistry,
+        encoder: &mut CommandEncoder,
+        x0: &super::model::X0Nodes,
+    ) {
+        let vec4 = ((self.batch_size * self.config.seq_len * self.config.hidden_dim) / 4) as usize;
+        kernels.dispatch_prebaked(encoder, "X0 dL/dl0", &kernels.recipe_dot_pipeline, &x0.dot0, (SQNORM_GROUPS, 1, 1));
+        kernels.dispatch_prebaked(encoder, "X0 dL/dl1", &kernels.recipe_dot_pipeline, &x0.dot1, (SQNORM_GROUPS, 1, 1));
+        kernels.dispatch_prebaked_1d(encoder, "X0 dEmbedding", &kernels.mix_axpby_pipeline, &x0.dx_add, vec4);
+        kernels.dispatch_prebaked_1d(encoder, "X0 l0 Factor", &kernels.recipe_scale_pipeline, &x0.scale, vec4);
     }
 
     /// Full GPU Forward and Backward Pass:
@@ -113,6 +166,18 @@ impl PolarisTransformer {
 
         self.dispatch_cross_entropy(kernels, encoder);
 
+        // The softcap's chain rule, before the LM head reads the gradient: the cross-entropy
+        // produced `dL/d(capped logits)` and the head was applied before the cap.
+        if let Some(bg) = &self.global_bind_groups.softcap_backward {
+            kernels.dispatch_prebaked_1d(
+                encoder,
+                "Logit Softcap Backward",
+                &kernels.softcap_backward_pipeline,
+                bg,
+                ((b_s * vocab) / 4) as usize,
+            );
+        }
+
         // LM Head backward:
         // d_lm_head = x_final_norm^T x d_logits
         kernels.dispatch_gemm_backward_b(
@@ -139,7 +204,7 @@ impl PolarisTransformer {
         kernels.dispatch_prebaked(
             encoder,
             "Final RMSNorm Backward",
-            &kernels.rmsnorm_backward_pipeline,
+            kernels.rmsnorm_backward_pipeline_for(d as usize),
             &self.global_bind_groups.final_norm_bwd,
             (norm_groups, 1, 1),
         );
@@ -152,6 +217,13 @@ impl PolarisTransformer {
             for p in (1..=self.loop_passes()).rev() {
                 let nodes = &self.layer_bind_groups[l][p - 1];
                 self.dispatch_block_backward(kernels, encoder, nodes);
+
+                // The x0 backward reads the block-input gradient the block's backward just
+                // wrote and scales it in place; the pass boundary below (and, on the first
+                // pass, the depth-mix scatter) must see the scaled gradient.
+                if let Some(x0) = &nodes.x0 {
+                    self.dispatch_x0_backward(kernels, encoder, x0);
+                }
 
                 if p > 1 {
                     self.dispatch_pass_boundary_backward(kernels, encoder, nodes);
@@ -218,6 +290,9 @@ impl PolarisTransformer {
         if let Some(raw) = &self.loop_gate_raw {
             encoder.clear_buffer(&raw.buffer, 0, None);
         }
+        if let Some(recipe) = &self.recipe {
+            encoder.clear_buffer(&recipe.grad.buffer, 0, None);
+        }
         for scalar in &self.pass_loss_scalar {
             encoder.clear_buffer(&scalar.buffer, 0, None);
         }
@@ -251,6 +326,15 @@ impl PolarisTransformer {
                 (b_s, 1, 1),
             );
             kernels.dispatch_gemm_forward(encoder, &format!("Pass {} LM Head", p + 1), &nodes.lm_head, b_s, d, vocab);
+            if let Some(bg) = &nodes.softcap {
+                kernels.dispatch_prebaked_1d(
+                    encoder,
+                    &format!("Pass {} Logit Softcap", p + 1),
+                    &kernels.softcap_forward_pipeline,
+                    bg,
+                    ((b_s * vocab) / 4) as usize,
+                );
+            }
             kernels.dispatch_prebaked(
                 encoder,
                 &format!("Pass {} CrossEntropy", p + 1),
@@ -289,12 +373,37 @@ impl PolarisTransformer {
         let d = self.config.hidden_dim as u32;
         let vocab = self.config.vocab_size as u32;
 
+        // The fused mix+norm replaces the per-source passes and the block's first norm, but only
+        // on a model that trains the mixing scalars: at identity alpha the dense graph's command
+        // stream is pinned byte for byte, mix passes included. Every layer has to be covered by
+        // a compiled source count or the whole forward stays on the unfused path. The x0
+        // shortcut sits between the mix and the block's first norm, which the fused kernel has
+        // no slot for, so a shortcut run keeps the unfused pair the blend can live in.
+        let fused_mix = self.config.train_depth_mix
+            && !self.config.x0_shortcut
+            && kernels.mix_norm_fused
+            && self
+                .mix_fwd_bg
+                .iter()
+                .enumerate()
+                .all(|(l, row)| row.len() == l + 2);
+
         // The mixed input of a block is built by accumulating one term per source, so it has
         // to start at zero for every forward pass. Clearing it with the gradients would leave
         // the second micro-batch of an accumulation group reading the first one's activations
         // on top of its own, and would leak held-out evaluation into the next training step.
-        for l in 0..self.config.num_layers {
-            encoder.clear_buffer(&self.mix[l].buffer, 0, None);
+        // The fused kernel stores `mix[l]` whole instead of accumulating into it, so its rows
+        // need no clear at all.
+        if !fused_mix {
+            for l in 0..self.config.num_layers {
+                encoder.clear_buffer(&self.mix[l].buffer, 0, None);
+            }
+        }
+        // Same class of accumulator, same timing: the value residual's scatter target collects
+        // `(1 - lv) * d_v` over the applications of one backward and is read once at the end
+        // of it, so the next micro-batch has to start from zero.
+        if let Some(d_v_first) = &self.d_v_first {
+            encoder.clear_buffer(&d_v_first.buffer, 0, None);
         }
 
         // Token Embedding lookup: input_buf -> x_embed (128-bit vec4 memory bursts)
@@ -309,15 +418,19 @@ impl PolarisTransformer {
         // Transformer Layer Blocks, each applied `T` times over the same weights
         for l in 0..self.config.num_layers {
             // Build the mixed input of this block from every earlier output
-            self.dispatch_mix_forward(kernels, encoder, l);
+            if fused_mix {
+                self.dispatch_mix_norm_forward(kernels, encoder, l);
+            } else {
+                self.dispatch_mix_forward(kernels, encoder, l);
+            }
 
             // First application: the dense graph's own bind groups, untouched
-            self.dispatch_block_forward(kernels, encoder, &self.layer_bind_groups[l][0]);
+            self.dispatch_block_forward(kernels, encoder, &self.layer_bind_groups[l][0], fused_mix);
 
             for p in 2..=self.loop_passes() {
                 let nodes = &self.layer_bind_groups[l][p - 1];
                 self.dispatch_pass_boundary_forward(kernels, encoder, nodes);
-                self.dispatch_block_forward(kernels, encoder, nodes);
+                self.dispatch_block_forward(kernels, encoder, nodes, false);
             }
         }
 
@@ -339,15 +452,30 @@ impl PolarisTransformer {
             d,
             vocab,
         );
+
+        // The logit softcap, in place before the cross-entropy reads the head's output. On
+        // the flag-off model nothing is dispatched here and the logits are the head's own.
+        if let Some(bg) = &self.global_bind_groups.softcap_forward {
+            kernels.dispatch_prebaked_1d(
+                encoder,
+                "Logit Softcap Forward",
+                &kernels.softcap_forward_pipeline,
+                bg,
+                ((b_s * vocab) / 4) as usize,
+            );
+        }
     }
 
     /// One application of one block: the twelve nodes a dense model runs, with the gated
-    /// residual substitutions when this pass has gates.
+    /// residual substitutions when this pass has gates. `norm1_precomputed` skips the block's
+    /// first norm: the fused depth-mix pass already wrote `norm1_out` and its rsqrt when it
+    /// built this pass's input, which only happens on a layer's first pass.
     fn dispatch_block_forward(
         &self,
         kernels: &KernelRegistry,
         encoder: &mut CommandEncoder,
         nodes: &PassBindGroups,
+        norm1_precomputed: bool,
     ) {
         let b_s = (self.batch_size * self.config.seq_len) as u32;
         let d = self.config.hidden_dim as u32;
@@ -357,11 +485,39 @@ impl PolarisTransformer {
         let head_d = self.config.head_dim as u32;
         let bg = &nodes.block;
 
+        // The x0 shortcut blends this application's input before the block's norm reads it;
+        // the pre-blend stream stays where it was for the weight's gradient dot.
+        if let Some(x0) = &nodes.x0 {
+            kernels.dispatch_prebaked_1d(
+                encoder,
+                "X0 Shortcut Forward",
+                &kernels.x0_blend_pipeline,
+                &x0.fwd,
+                ((b_s * d) / 4) as usize,
+            );
+        }
+
         // Attention Pre-Norm
-        kernels.dispatch_prebaked(encoder, "RMSNorm 1 Forward", &kernels.rmsnorm_forward_pipeline, &bg.norm1_fwd, (b_s, 1, 1));
+        if !norm1_precomputed {
+            kernels.dispatch_prebaked(encoder, "RMSNorm 1 Forward", &kernels.rmsnorm_forward_pipeline, &bg.norm1_fwd, (b_s, 1, 1));
+        }
 
         // Fused QKV Projection: [b_s, d] x [d, 3*d] -> [b_s, 3*d]
         kernels.dispatch_gemm_forward(encoder, "QKV Projection Forward", &bg.qkv_fwd, b_s, d, 3 * d);
+
+        // The value residual pulls this application's V slice towards the first application's,
+        // in place, with the pre-blend values copied out for the weight's gradient. RoPE and
+        // the QK-Norm never touch V, so the blend can sit anywhere between the projection and
+        // the attention; it sits here, right after the write.
+        if let Some(vr) = &nodes.vr {
+            kernels.dispatch_prebaked_1d(
+                encoder,
+                "Value Residual Blend",
+                &kernels.vr_blend_pipeline,
+                &vr.fwd,
+                ((b_s * d) / 4) as usize,
+            );
+        }
 
         // In-place RoPE on Q and K slices inside QKV
         kernels.dispatch_prebaked_1d(
@@ -369,7 +525,7 @@ impl PolarisTransformer {
             "RoPE Forward",
             &kernels.rope_pipeline,
             &bg.rope_fwd,
-            (((head_d / 2) * heads * b_s) as usize),
+            ((head_d / 2) * heads * b_s) as usize,
         );
 
         if self.config.qk_norm {
@@ -520,7 +676,7 @@ impl PolarisTransformer {
         }
         if let Some(bg) = &entry.boundary_bwd {
             let norm_groups = b_s.div_ceil(RMSNORM_BWD_ROWS as u32);
-            kernels.dispatch_prebaked(encoder, "Loop Boundary RMSNorm Backward", &kernels.rmsnorm_backward_pipeline, bg, (norm_groups, 1, 1));
+            kernels.dispatch_prebaked(encoder, "Loop Boundary RMSNorm Backward", kernels.rmsnorm_backward_pipeline_for(d as usize), bg, (norm_groups, 1, 1));
         }
     }
 
@@ -588,7 +744,7 @@ impl PolarisTransformer {
         kernels.dispatch_prebaked(
             encoder,
             "RMSNorm 2 Backward",
-            &kernels.rmsnorm_backward_pipeline,
+            kernels.rmsnorm_backward_pipeline_for(d as usize),
             &bg.norm2_bwd,
             (norm_groups, 1, 1),
         );
@@ -641,8 +797,21 @@ impl PolarisTransformer {
         // SIMD instead of dK's two — and the fusion measured 11.56 ms against the pair's
         // 10.22 (step 11, S=256, b=16, h=6; see `CAUSAL_ATTN_BACKWARD_DKV_WGSL`), so the pair
         // stays. `attn_backward_dkv_pipeline_for` answers availability; this is profitability.
-        let attn_grid = (seq.div_ceil(64), (self.batch_size * self.config.num_heads) as u32, 1);
-        kernels.dispatch_prebaked(encoder, "Attention Backward dQ", kernels.attn_backward_dq_pipeline_for(head_dim), &bg.attn_bwd_q, attn_grid);
+        //
+        // dQ is the same register-cliff arithmetic in the other direction: its three rows are
+        // 96 VGPRs at `head_dim = 32`, and `attn_backward_dq_dispatch` picks between the
+        // classic 64-row workgroup and the 128-row one, which fits where two waves of those
+        // rows still fit the 256-VGPR file — two latency-bound waves co-resident on one SIMD
+        // by construction, each lane still one query row and the result bit-identical to the
+        // classic pass (`POLARIS_ATTN_DQ128=0|1` forces either for the A/B). Measured at this
+        // shape the classic grid already keeps the second wave co-resident on its own, so the
+        // 128-row workgroup is a wash in paired bench rounds (1.267 against 1.262 ms) and
+        // 2.2% behind in the profiled step (6.89 against 7.04 ms); it stays behind the flag,
+        // and the classic pass is what runs here.
+        let batch_heads = (self.batch_size * self.config.num_heads) as u32;
+        let (dq_pipeline, dq_grid) = kernels.attn_backward_dq_dispatch(head_dim, seq, batch_heads);
+        kernels.dispatch_prebaked(encoder, "Attention Backward dQ", dq_pipeline, &bg.attn_bwd_q, dq_grid);
+        let attn_grid = (seq.div_ceil(64), batch_heads, 1);
         match kernels.attn_backward_dkv_pipeline_for(head_dim) {
             Some(dkv) if head_dim <= KernelRegistry::ATTN_DKV_FUSED_MAX_HEAD_DIM => {
                 kernels.dispatch_prebaked(encoder, "Attention Backward dK+dV", dkv, &bg.attn_bwd_k, attn_grid)
@@ -651,6 +820,15 @@ impl PolarisTransformer {
                 kernels.dispatch_prebaked(encoder, "Attention Backward dK", kernels.attn_backward_dk_pipeline_for(head_dim), &bg.attn_bwd_k, attn_grid);
                 kernels.dispatch_prebaked(encoder, "Attention Backward dV", kernels.attn_backward_dv_pipeline_for(head_dim), &bg.attn_bwd_v, attn_grid);
             }
+        }
+
+        // The value residual's backward, against the gradient the attention just wrote: the
+        // weight's dot against the raw V it blended away from, then the split that leaves the
+        // block's own QKV gradient scaled by `lv` and hands `(1 - lv)` to the first
+        // application's scatter. RoPE and the QK-Norm below touch only the Q and K slices.
+        if let Some(vr) = &nodes.vr {
+            kernels.dispatch_prebaked(encoder, "Value Residual dL/dlv", &kernels.vr_dot_pipeline, &vr.dot, (SQNORM_GROUPS, 1, 1));
+            kernels.dispatch_prebaked_1d(encoder, "Value Residual Backward", &kernels.vr_backward_pipeline, &vr.backward, ((b_s * d) / 4) as usize);
         }
 
         // QK-Norm backward in-place on d_qkv (undo the norm before undoing RoPE)
@@ -673,6 +851,19 @@ impl PolarisTransformer {
             (((self.config.head_dim as u32) / 2) * heads * b_s) as usize,
         );
 
+        // The value residual's scatter closes on the first application only, after its own
+        // attention backward has stored the slice and before the QKV backward reads it: the
+        // first application's V is what every later one blended towards.
+        if let Some(bg_add) = &bg.vr_first_add {
+            kernels.dispatch_prebaked_1d(
+                encoder,
+                "Value Residual First Add",
+                &kernels.vr_first_add_pipeline,
+                bg_add,
+                ((b_s * d) / 4) as usize,
+            );
+        }
+
         // Fused QKV proj backward:
         // d_w_qkv = norm1_out^T x d_qkv
         kernels.dispatch_gemm_backward_b(encoder, "QKV Backward dB", &bg.qkv_bwd_b, b_s, d, 3 * d);
@@ -687,7 +878,7 @@ impl PolarisTransformer {
         kernels.dispatch_prebaked(
             encoder,
             "RMSNorm 1 Backward",
-            &kernels.rmsnorm_backward_pipeline,
+            kernels.rmsnorm_backward_pipeline_for(d as usize),
             &bg.norm1_bwd,
             (norm_groups, 1, 1),
         );
@@ -704,5 +895,75 @@ impl PolarisTransformer {
             &bg.residual_bwd1,
             ((b_s * d) / 4) as usize,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nn::ModelConfig;
+    use crate::vulkan::VulkanEngine;
+    use wgpu::CommandEncoderDescriptor;
+
+    /// The fused depth-mix forward is the unfused passes, through the whole graph: a model with
+    /// `train_depth_mix` on produces the same logits bit for bit with the fusion pinned off and
+    /// on, same seeded weights and same inputs. The flag is pinned per registry rather than
+    /// through `POLARIS_MIX_NORM`, so the A/B races no other test that builds a registry. The
+    /// dense graph (`train_depth_mix` off) is held to its own stream by
+    /// `nn/tests.rs::the_flag_off_step_is_the_step_from_before_the_flag` and never runs the
+    /// fused dispatch.
+    #[test]
+    fn the_fused_mix_norm_forward_is_the_unfused_passes() {
+        let engine = pollster::block_on(VulkanEngine::new()).unwrap();
+        let mut kernels_fused = KernelRegistry::new(&engine).unwrap();
+        kernels_fused.mix_norm_fused = true;
+        let kernels_plain = KernelRegistry::new(&engine).unwrap();
+
+        for (loop_count, tag) in [(1usize, "dense"), (2, "looped")] {
+            // Three layers, so the fused path runs source counts 1, 2 and 3; looped exercises
+            // the second application of every block, whose norm is never the fused one.
+            let mut config = ModelConfig::new(64, 64, 64, 3, 2, 20);
+            config.train_depth_mix = true;
+            config.loop_count = loop_count;
+
+            let mut logits: Vec<Vec<f32>> = Vec::new();
+            for kernels in [&kernels_plain, &kernels_fused] {
+                crate::rng::seed(0x0d1ce + loop_count as u64);
+                let mut model = PolarisTransformer::new(&engine, kernels, config.clone(), 1).unwrap();
+                // Identical draws for both models: the seed is reset per model, so any
+                // difference in the logits is the dispatch's, not the data's.
+                macro_rules! same {
+                    ($buf:expr) => {{
+                        let vals: Vec<f32> = (0..$buf.elements).map(|_| (crate::rng::next_f32() - 0.5) * 2.0).collect();
+                        engine.write_buffer(&$buf, &vals);
+                    }};
+                }
+                same!(model.embed.val);
+                same!(model.alpha.val);
+                for layer in &model.layers {
+                    same!(layer.attn_norm.val);
+                    same!(layer.w_qkv.val);
+                    same!(layer.w_o.val);
+                    same!(layer.mlp_norm.val);
+                    same!(layer.w_gate_up.val);
+                    same!(layer.w_down.val);
+                }
+                same!(model.final_norm.val);
+                same!(model.lm_head.val);
+                let inputs: Vec<u32> = (0..config.seq_len)
+                    .map(|_| (crate::rng::next_f32() * config.vocab_size as f32) as u32)
+                    .collect();
+                engine.write_u32_buffer(&model.input_buf, &inputs);
+
+                let mut encoder = engine.device.create_command_encoder(&CommandEncoderDescriptor { label: None });
+                model.forward_only(kernels, &mut encoder);
+                engine.queue.submit(std::iter::once(encoder.finish()));
+                logits.push(pollster::block_on(engine.read_buffer(&model.logits)).unwrap());
+            }
+
+            for (idx, (x, y)) in logits[0].iter().zip(&logits[1]).enumerate() {
+                assert_eq!(x.to_bits(), y.to_bits(), "{tag}: logits[{idx}] is {x} against {y}");
+            }
+        }
     }
 }

@@ -6,7 +6,7 @@
 //! runs before it starts, so a corpus that passes here passes there.
 
 use crate::cli::DatasetArgs;
-use crate::data::{BpeTokenizer, ByteTokenizer, DataLoader, Tokenizer};
+use crate::data::{ByteTokenizer, DataLoader, Tokenizer};
 use anyhow::{bail, Context, Result};
 use colored::*;
 use std::collections::HashMap;

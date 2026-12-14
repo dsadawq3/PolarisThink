@@ -7,7 +7,7 @@
 
 use crate::cli::TrainArgs;
 use crate::config::{self, FileConfig, ResolvedTrain};
-use crate::data::{BpeTokenizer, ByteTokenizer, DataLoader, Tokenizer};
+use crate::data::{ByteTokenizer, DataLoader, Tokenizer};
 use crate::kernels::KernelRegistry;
 use crate::nn::PolarisTransformer;
 use crate::rng;

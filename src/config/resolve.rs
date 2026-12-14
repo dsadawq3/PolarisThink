@@ -86,6 +86,18 @@ pub fn resolve(raw: &TrainArgs, file: &FileConfig) -> Result<ResolvedTrain> {
         loop_boundary_norm: model_file
             .and_then(|s| s.loop_boundary_norm)
             .unwrap_or(model_default.loop_boundary_norm),
+        x0_shortcut: raw.x0_shortcut
+            || model_file
+                .and_then(|s| s.x0_shortcut)
+                .unwrap_or(model_default.x0_shortcut),
+        value_residual: raw.value_residual
+            || model_file
+                .and_then(|s| s.value_residual)
+                .unwrap_or(model_default.value_residual),
+        logit_softcap: raw.logit_softcap
+            || model_file
+                .and_then(|s| s.logit_softcap)
+                .unwrap_or(model_default.logit_softcap),
     };
 
     let optim_file = file.optim.as_ref();

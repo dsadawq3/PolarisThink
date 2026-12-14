@@ -38,6 +38,14 @@ pub struct LayerActivations {
     pub d_attn_context: GpuBuffer,
     pub d_qkv: GpuBuffer,
     pub d_norm1_out: GpuBuffer,
+
+    // The x0 shortcut's blend output: the block's norm reads this instead of the raw input,
+    // which stays intact for the two gradient dots. Present only where the flag is on.
+    pub x0_out: Option<GpuBuffer>,
+    // The pre-blend copy of this application's V slice, kept because the value residual's
+    // gradient is the dot with it and the blend overwrites the slice in place. Present only
+    // where the flag is on and the application carries a weight.
+    pub v_raw: Option<GpuBuffer>,
 }
 
 /// One application of a block beyond the first: its own activations plus the state the loop
@@ -72,6 +80,34 @@ pub struct LoopPass {
     /// GEMMs read once a gate has scaled them.
     pub d_down: Option<GpuBuffer>,
     pub d_proj: Option<GpuBuffer>,
+}
+
+/// The nodes the x0 shortcut adds to one block application: the forward blend, the two
+/// gradient dots, the `l1` scatter into the embedding gradient and the `l0` factor that turns
+/// the block-input gradient into the source gradient.
+pub struct X0Nodes {
+    /// `x0_out = l0 * src + l1 * x0`, the buffer the block's norm then reads.
+    pub fwd: BindGroup,
+    /// `grad[l0] += <d_in_x, src>`.
+    pub dot0: BindGroup,
+    /// `grad[l1] += <d_in_x, x0>`.
+    pub dot1: BindGroup,
+    /// `d_x += l1 * d_in_x`, the mix AXPBY bound to the recipe scalars.
+    pub dx_add: BindGroup,
+    /// `d_in_x = l0 * d_in_x`, in place.
+    pub scale: BindGroup,
+}
+
+/// The nodes the value residual adds to one block application after the first: the in-place
+/// blend on the V slice, the weight's gradient dot and the backward that hands the gradient
+/// to both the block's own QKV and the first application's scatter.
+pub struct VrNodes {
+    /// `qkv.v = lv * qkv.v + (1 - lv) * v_first`, with the pre-blend V copied to `v_raw`.
+    pub fwd: BindGroup,
+    /// `grad[lv] += <d_v_blend, v_raw - v_first>`.
+    pub dot: BindGroup,
+    /// `d_qkv.v = lv * d_v_blend` and `d_v_first += (1 - lv) * d_v_blend`.
+    pub backward: BindGroup,
 }
 
 /// The nodes a gated pass adds. Every one of them is absent on pass 1 and on a loop without
@@ -163,6 +199,10 @@ pub struct LayerBindGroups {
     /// sums into a scratch and adds.
     pub norm1_gamma_add: Option<BindGroup>,
     pub norm2_gamma_add: Option<BindGroup>,
+    /// The first application's V gradient collects the value residual's scatter: present only
+    /// for `(layer, pass) = (0, 1)` of a model with `value_residual` on, where it is dispatched
+    /// after this block's RoPE backward and before the QKV backward reads the gradient.
+    pub vr_first_add: Option<BindGroup>,
 }
 
 /// Everything one application of block `l` dispatches: the block's nodes, plus whatever the
@@ -173,6 +213,10 @@ pub struct PassBindGroups {
     pub gate: Option<GatedNodes>,
     /// `None` on the first pass and on a dense model.
     pub entry: Option<LoopEntryNodes>,
+    /// The x0 shortcut's nodes, `None` when the flag is off.
+    pub x0: Option<X0Nodes>,
+    /// The value residual's nodes, `None` when the flag is off or this is the first application.
+    pub vr: Option<VrNodes>,
 }
 
 pub struct GlobalBindGroups {
@@ -200,6 +244,12 @@ pub struct GlobalBindGroups {
     pub pass_loss: Vec<PassLossNodes>,
     /// `raw[i] * a * (1 - a)`: the loop scalars' gradient, written after the last pass.
     pub loop_gate_finalize: Option<BindGroup>,
+    /// `logits = 15 * tanh(logits / 15)`, after the LM head. Absent when `logit_softcap` is
+    /// off, in which case the loss path is the one it always was.
+    pub softcap_forward: Option<BindGroup>,
+    /// `d_logits *= 1 - tanh^2(logits / 15)`, between the cross-entropy and the LM head's
+    /// backward. Absent with the same flag.
+    pub softcap_backward: Option<BindGroup>,
 }
 
 /// One `(final norm, LM head, cross-entropy)` triple of the per-pass loss probe, writing into its
@@ -208,6 +258,9 @@ pub struct PassLossNodes {
     pub final_norm: BindGroup,
     pub lm_head: BindGroup,
     pub cross_entropy: BindGroup,
+    /// The softcap on this pass's logits, present on a capped model so the probe reports the
+    /// same loss the training path computes.
+    pub softcap: Option<BindGroup>,
 }
 
 /// Optimizer hyperparameters, settable from the CLI after the model is built.
@@ -239,6 +292,16 @@ pub struct PolarisTransformer {
     /// gated pass per block (see `ModelConfig::loop_*_index` for the layout). `None` when the
     /// model is dense, in which case not one byte of the loop exists.
     pub loop_gates: Option<Parameter>,
+    /// The recipe upgrades' scalars in one buffer: `(l0, l1)` per block when the x0 shortcut is
+    /// on, then one value-residual weight per application after the first (see
+    /// `ModelConfig::recipe_scalar_count` for the layout). `None` when neither is on, in which
+    /// case not one byte of them exists. The scalars are learned directly from identity values
+    /// and ride AdamW decay-free like the loop gates.
+    pub recipe: Option<Parameter>,
+    /// The value residual's scatter target: `(1 - lv) * d_v_blend` accumulated by every
+    /// application after the first, added into the first application's QKV gradient once at the
+    /// end. Cleared per micro-batch like the forward mix.
+    pub d_v_first: Option<GpuBuffer>,
     /// The raw `dL/dalpha` accumulations the gate dots write: same layout as `loop_gates`, read
     /// by `loop_gate_finalize` to produce the parameter's real gradient.
     pub loop_gate_raw: Option<GpuBuffer>,

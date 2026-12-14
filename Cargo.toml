@@ -3,6 +3,21 @@ name = "PolarisThink"
 version = "0.1.0"
 edition = "2021"
 
+# Release profile. The step is GPU-bound (PERF.md §7): measured 442-465 ms wall against 6-7.5 ms
+# of host encode, so this profile changes the binary size and the build, not the step.
+# `panic = "abort"` is safe here because nothing in this crate unwinds across a boundary it must
+# survive: no `extern "C"` entry point, no `catch_unwind`, no `#[should_panic]` test (the test
+# profile unwinds regardless of this setting). Measured on this machine, cold / one-file
+# incremental build: fat LTO + 1 CGU 339 s / 205 s (binary 8.09 MB), thin LTO + 16 CGUs
+# 149 s / 50 s (12.65 MB), defaults 107 s / 40 s (16.93 MB) — identical step time in all three,
+# so the cheaper of the codegen settings wins while kernels are being iterated on.
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+panic = "abort"
+debug = false
+
 [dependencies]
 wgpu = "22.0.0"
 bytemuck = { version = "1.16", features = ["derive"] }

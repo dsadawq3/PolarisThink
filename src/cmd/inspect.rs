@@ -471,6 +471,9 @@ fn shape_from_manifest(meta: &serde_json::Value) -> Option<ShapeInfo> {
         loop_gates: flag("loop_gates"),
         loop_input_inject: flag("loop_input_inject"),
         loop_boundary_norm: flag("loop_boundary_norm"),
+        x0_shortcut: flag("x0_shortcut"),
+        value_residual: flag("value_residual"),
+        logit_softcap: flag("logit_softcap"),
     };
     let num_heads = positive("num_heads");
     let head_dim = positive("head_dim").or_else(|| {
@@ -560,6 +563,9 @@ fn shape_from_config(path: &Path, f32_count: u64) -> Result<ShapeInfo> {
             loop_gates: false,
             loop_input_inject: false,
             loop_boundary_norm: false,
+            x0_shortcut: false,
+            value_residual: false,
+            logit_softcap: false,
         },
         num_heads,
         head_dim,

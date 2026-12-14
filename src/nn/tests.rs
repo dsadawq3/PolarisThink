@@ -46,7 +46,11 @@ fn loss_at(
 /// so 13 positions would leave every head global and check nothing). This is the model-level
 /// counterpart of the kernel comparison in `kernels::attention`: it can only pass if the mask is
 /// in the forward and in dQ, dK and dV alike.
-fn check_gradients(tie_embeddings: bool, attention_mscale: bool) {
+///
+/// `recipe` carries the three upgrade flags (x0 shortcut, value residual, logit softcap). With
+/// either scalar mechanism on, the recipe's one parameter joins the sweep, and the softcap rides
+/// the loss the finite differences are taken over.
+fn check_gradients(tie_embeddings: bool, attention_mscale: bool, recipe: (bool, bool, bool)) {
     let engine = pollster::block_on(VulkanEngine::new()).unwrap();
     let kernels = KernelRegistry::new(&engine).unwrap();
     // 39 rows is more than one RMSNorm-backward row group at seq 13; the multi-scale case runs 40
@@ -55,6 +59,9 @@ fn check_gradients(tie_embeddings: bool, attention_mscale: bool) {
     let mut config = ModelConfig::new(vocab, 32, 64, 2, 2, seq);
     config.tie_embeddings = tie_embeddings;
     config.attention_mscale = attention_mscale;
+    config.x0_shortcut = recipe.0;
+    config.value_residual = recipe.1;
+    config.logit_softcap = recipe.2;
     let mut model = PolarisTransformer::new(&engine, &kernels, config, batch).unwrap();
 
     // A seeded stream, not `thread_rng`: the finite-difference check is a numerical experiment,
@@ -110,6 +117,9 @@ fn check_gradients(tie_embeddings: bool, attention_mscale: bool) {
         add(names[8], &model.lm_head);
     }
     add("depth_alpha", &model.alpha);
+    if let Some(recipe) = &model.recipe {
+        add("recipe_scalars", recipe);
+    }
 
     let h = 1e-2f32;
     let mut failures = Vec::new();
@@ -151,25 +161,42 @@ fn check_gradients(tie_embeddings: bool, attention_mscale: bool) {
 /// The default model: two token tables, each trained on its own.
 #[test]
 fn gradients_match_finite_differences() {
-    check_gradients(false, false);
+    check_gradients(false, false, (false, false, false));
 }
 
 /// The tied model: one token table read in both directions, checked through the embedding alone.
 #[test]
 fn tied_gradients_match_finite_differences() {
-    check_gradients(true, false);
+    check_gradients(true, false, (false, false, false));
 }
 
 /// Multi-scale attention: per-head bases and a local window on the fast half of the heads.
 #[test]
 fn multi_scale_gradients_match_finite_differences() {
-    check_gradients(false, true);
+    check_gradients(false, true, (false, false, false));
 }
 
 /// The same with the token table tied, because tying changes which parameters exist to check.
 #[test]
 fn tied_multi_scale_gradients_match_finite_differences() {
-    check_gradients(true, true);
+    check_gradients(true, true, (false, false, false));
+}
+
+/// The recipe upgrades, all three on: the x0 pair, the value residual and the softcap ride one
+/// graph, and the recipe's scalars join the sweep. This is the arm that has to agree with the
+/// finite differences if the new nodes are the chain rule they claim to be — the x0 backward's
+/// dots and in-place `l0` factor, the value residual's split between the block's own QKV
+/// gradient and the first application's scatter, and the cap's derivative on `d_logits`.
+#[test]
+fn recipe_mechanism_gradients_match_finite_differences() {
+    check_gradients(false, false, (true, true, true));
+}
+
+/// The recipe's scalar mechanisms with the token table tied, because the x0 scatter and the
+/// depth-mix scatter both land on the embedding's gradient in that graph.
+#[test]
+fn tied_recipe_mechanism_gradients_match_finite_differences() {
+    check_gradients(true, false, (true, true, true));
 }
 
 /// The KV-cache decoder has to answer exactly what the batched forward answers. The window is the

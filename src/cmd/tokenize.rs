@@ -5,7 +5,7 @@
 //! bare stream with no header, which is exactly what `DataLoader::from_binary_file` reads.
 
 use crate::cli::TokenizeArgs;
-use crate::data::{BpeTokenizer, ByteTokenizer, Tokenizer};
+use crate::data::{ByteTokenizer, Tokenizer};
 use anyhow::{bail, Context, Result};
 use colored::*;
 

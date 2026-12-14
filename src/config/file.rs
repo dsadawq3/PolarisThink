@@ -73,6 +73,13 @@ pub struct ModelSection {
     pub loop_input_inject: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loop_boundary_norm: Option<bool>,
+    /// The modded-nanogpt recipe upgrades, all off by default
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x0_shortcut: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value_residual: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logit_softcap: Option<bool>,
 }
 
 #[derive(Debug, Default, Clone, serde::Deserialize, serde::Serialize)]
@@ -253,6 +260,9 @@ pub fn to_toml_string(resolved: &ResolvedTrain) -> Result<String> {
             loop_gates: Some(resolved.model.loop_gates),
             loop_input_inject: Some(resolved.model.loop_input_inject),
             loop_boundary_norm: Some(resolved.model.loop_boundary_norm),
+            x0_shortcut: Some(resolved.model.x0_shortcut),
+            value_residual: Some(resolved.model.value_residual),
+            logit_softcap: Some(resolved.model.logit_softcap),
         }),
         optim: Some(OptimSection {
             lr: Some(resolved.optim.lr),

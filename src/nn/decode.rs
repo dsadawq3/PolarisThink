@@ -794,7 +794,17 @@ impl Decoder {
                     ((self.head_dim / 2) * self.num_heads) as usize,
                 );
                 if self.qk_norm {
-                    kernels.dispatch_prebaked(encoder, "Decode QK-Norm Forward", &kernels.qk_norm_forward_pipeline, &bg.qk_norm, (1, heads, 1));
+                    // The specialised pair the trainer dispatches: at head_dim = 32 one
+                    // workgroup normalises two heads, so generation runs the same instruction
+                    // stream as training. The bind group was baked against the widest variant's
+                    // layout object, which every width shares.
+                    kernels.dispatch_prebaked(
+                        encoder,
+                        "Decode QK-Norm Forward",
+                        kernels.qk_norm_forward_pipeline_for(self.head_dim),
+                        &bg.qk_norm,
+                        KernelRegistry::qk_norm_grid(1, heads, self.head_dim),
+                    );
                 }
                 kernels.dispatch_prebaked_1d(encoder, "Decode KV Append", &kernels.kv_append_pipeline, &bg.append, vec4);
                 kernels.dispatch_prebaked(

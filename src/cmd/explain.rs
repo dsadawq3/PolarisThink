@@ -102,7 +102,17 @@ const STAGES: &[Stage] = &[
             "mix[l] += alpha[l][j] · X_j (accumulated over every j <= l)",
             "Builds the input of block l as a learnable weighted sum of every residual stream produced so far, instead of the plain previous one.",
         ),
-        "identity scalars at init, so without --depth-mix this is the ordinary residual chain",
+        "identity scalars at init, so without --depth-mix this is the ordinary residual chain; with --depth-mix this pass and RMSNorm 1 Forward run fused by default (POLARIS_MIX_NORM=0 restores the pair)",
+    ),
+    conditional(
+        stage(
+            Part::Forward, "Depth Mix + Norm1 Forward", "mix", "per layer L, once",
+            "kernels/mix.rs · mix_norm_wgsl (one generated module per source count)",
+            "the l+1 earlier streams X_j (the embedding, then each block output), alpha[l][j]",
+            "norm1_out, rsqrt_norm1, mix[l] (written for the record; the backward dot reads d_mix and the sources)",
+            "Accumulates the depth-mixed block input in registers, writes it once and forms the row's sum of squares on the way out: the fused replacement of Depth Mix Forward + RMSNorm 1 Forward, bit-identical to the pair.",
+        ),
+        "default with --depth-mix; POLARIS_MIX_NORM=0 restores the two separate passes",
     ),
     stage(
         Part::Forward, "RMSNorm 1 Forward", "norm", "per layer L",

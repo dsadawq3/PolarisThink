@@ -93,7 +93,30 @@ pub struct ModelConfig {
     pub loop_input_inject: bool,
     /// Parameter-free RMSNorm on the state between passes. Not applied at `T = 1`.
     pub loop_boundary_norm: bool,
+    /// x0 embedding shortcut (modded-nanogpt speedrun lineage): every block input becomes
+    /// `in_x = l0 * in_x + l1 * x0` with `x0` the raw embedding output and one `(l0, l1)`
+    /// pair per block, learned directly (no sigmoid) from the identity init `(1, 0)`.
+    ///
+    /// Identity init is the paired-A/B choice: the flag-on forward is the baseline function
+    /// at step 0, so an arm differs from its baseline only by what the scalars learn, not by
+    /// where they start. On a model that trains the depth mix the two overlap by
+    /// construction (`alpha[l][0]` already taps `x0` into the block input), which the A/B
+    /// measures rather than assumes.
+    pub x0_shortcut: bool,
+    /// Value residual: every block application after the first blends its V branch with the
+    /// first application's, `v = lv * v + (1 - lv) * v_first`, one learned `lv` per
+    /// application from the identity init `lv = 1`. The blend overwrites the V slice of the
+    /// block's fused QKV buffer in place, so the attention sees exactly the values the
+    /// recipe describes; the raw V is kept beside it for the gate's gradient.
+    pub value_residual: bool,
+    /// Logit softcap, `logits = 15 * tanh(logits / 15)` between the LM head and the
+    /// cross-entropy (two extra dispatches: one forward, one scale of `d_logits` by
+    /// `1 - tanh^2`). The cap is a constant of the recipe, not a knob.
+    pub logit_softcap: bool,
 }
+
+/// The softcap value of `ModelConfig::logit_softcap`, in nats.
+pub const LOGIT_SOFTCAP: f32 = 15.0;
 
 /// Whether this build's GPU dispatch graph applies the shared block `loop_count` times.
 ///
@@ -139,6 +162,9 @@ impl ModelConfig {
             loop_gates: false,
             loop_input_inject: false,
             loop_boundary_norm: false,
+            x0_shortcut: false,
+            value_residual: false,
+            logit_softcap: false,
         }
     }
 
@@ -227,6 +253,20 @@ impl ModelConfig {
                 loops.summary()
             );
         }
+        // A mechanism with nothing to act on is a config error of the loop's own kind: the
+        // value residual blends every application after the first with the first one, so a
+        // single application has no partner and the flag would only name a node the graph
+        // never reaches.
+        if self.value_residual && self.num_layers * self.loop_spec().passes() < 2 {
+            anyhow::bail!(
+                "value_residual blends every block application after the first with the first \
+                 one, but this model has exactly one application ({} layer(s) x {} pass(es)): \
+                 there is nothing to blend. Raise --num-layers or loop_count, or leave the flag \
+                 off",
+                self.num_layers,
+                self.loop_spec().passes()
+            );
+        }
         Ok(())
     }
 
@@ -288,6 +328,60 @@ impl ModelConfig {
         self.loop_gate_index(layer, pass, 1)
     }
 
+    /// The recipe upgrades' scalars (the x0 pairs and the value-residual weights), in one
+    /// buffer appended after the loop's own. Layout, in order:
+    ///
+    /// - `(l0, l1)` per block, when `x0_shortcut` is on: `2 * num_layers` scalars;
+    /// - one `lv` per block application after the first, application-major
+    ///   `(layer * passes + pass - 1)`, when `value_residual` is on.
+    ///
+    /// All of them are learned directly (no sigmoid) from values that leave the model's
+    /// function unchanged, so a flag-on model starts where its baseline starts.
+    pub fn x0_scalar_count(&self) -> usize {
+        if self.x0_shortcut { 2 * self.num_layers } else { 0 }
+    }
+
+    pub fn vr_scalar_count(&self) -> usize {
+        if self.value_residual {
+            self.num_layers * self.loop_spec().passes() - 1
+        } else {
+            0
+        }
+    }
+
+    pub fn recipe_scalar_count(&self) -> usize {
+        self.x0_scalar_count() + self.vr_scalar_count()
+    }
+
+    /// The recipe-scalar buffer's element count: rounded up to whole `vec4` like every
+    /// parameter buffer, because AdamW and the gradient-norm reduction walk it that way.
+    pub fn recipe_scalar_elements(&self) -> usize {
+        self.recipe_scalar_count().div_ceil(4) * 4
+    }
+
+    /// Index of the `l0` (residual) scalar of block `layer`; `None` when the shortcut is off
+    /// or the block does not exist, the way the loop's own index functions answer.
+    pub fn x0_l0_index(&self, layer: usize) -> Option<usize> {
+        (self.x0_shortcut && layer < self.num_layers).then_some(2 * layer)
+    }
+
+    /// Index of the `l1` (x0) scalar of block `layer`; `None` under the same conditions.
+    pub fn x0_l1_index(&self, layer: usize) -> Option<usize> {
+        (self.x0_shortcut && layer < self.num_layers).then_some(2 * layer + 1)
+    }
+
+    /// Index of the value-residual weight `lv` of the application `(layer, pass)`, 1-based
+    /// `pass`. The first application of the model (layer 0, pass 1) is the one every other
+    /// application blends *towards* and carries no weight of its own; everything else is
+    /// `None` only when the mechanism is off.
+    pub fn vr_index(&self, layer: usize, pass: usize) -> Option<usize> {
+        if !self.value_residual || layer >= self.num_layers || pass == 0 || pass > self.loop_spec().passes() {
+            return None;
+        }
+        let application = layer * self.loop_spec().passes() + pass - 1;
+        (application > 0).then_some(self.x0_scalar_count() + application - 1)
+    }
+
     fn loop_gate_index(&self, layer: usize, pass: usize, which: usize) -> Option<usize> {
         let spec = self.loop_spec();
         if !spec.enabled() || !spec.gates || pass < 2 || pass > spec.passes() || layer >= self.num_layers {
@@ -316,6 +410,7 @@ impl ModelConfig {
             + final_norm_params
             + lm_head_params
             + self.loop_extra_parameters()
+            + self.recipe_scalar_count()
     }
 }
 
@@ -403,5 +498,63 @@ mod tests {
         let mut too_deep = ModelConfig::new(256, 8, 8, 1, 2, 32);
         too_deep.loop_count = 9;
         assert!(too_deep.validate().is_err());
+    }
+
+    /// The recipe upgrades are off by default and cost nothing: no scalars, no parameter
+    /// count, no slots. With both scalar mechanisms on, the layout is the x0 pairs first
+    /// (two per block, layer-major), then one value-residual weight per application after
+    /// the first, application-major.
+    #[test]
+    fn the_recipe_flags_are_off_by_default_and_their_scalars_have_one_layout() {
+        let base = ModelConfig::new(256, 8, 8, 2, 2, 32);
+        let dense_params = base.total_parameters();
+        assert_eq!(base.recipe_scalar_count(), 0);
+        assert!(base.validate().is_ok());
+
+        // x0 alone: one (l0, l1) pair per block.
+        let mut x0 = base.clone();
+        x0.x0_shortcut = true;
+        assert_eq!(x0.recipe_scalar_count(), 4);
+        assert_eq!(x0.x0_l0_index(0), Some(0));
+        assert_eq!(x0.x0_l1_index(0), Some(1));
+        assert_eq!(x0.x0_l0_index(1), Some(2));
+        assert_eq!(x0.x0_l1_index(2), None, "there is no block 2");
+        assert_eq!(x0.vr_index(0, 1), None, "value residual is off");
+        assert_eq!(x0.total_parameters(), dense_params + 4);
+
+        // value residual alone: one weight per application after the first. One layer with
+        // one pass has nothing to blend, and the config says so instead of training a flag
+        // that does nothing.
+        let mut single = ModelConfig::new(256, 8, 8, 1, 2, 32);
+        single.value_residual = true;
+        assert!(single.validate().is_err());
+
+        let mut vr = ModelConfig::new(256, 8, 8, 3, 2, 32);
+        vr.value_residual = true;
+        assert_eq!(vr.recipe_scalar_count(), 2, "three applications, the first carries no weight");
+        assert_eq!(vr.vr_index(0, 1), None, "the first application is the residual's source");
+        assert_eq!(vr.vr_index(1, 1), Some(0));
+        assert_eq!(vr.vr_index(2, 1), Some(1));
+        assert_eq!(vr.vr_index(3, 1), None, "there is no block 3");
+        assert!(vr.validate().is_ok());
+
+        // Both on: the x0 block occupies the front, the value-residual weights follow it,
+        // and the buffer is padded to whole vec4s for the optimizer's walk.
+        let mut both = base.clone();
+        both.x0_shortcut = true;
+        both.value_residual = true;
+        assert_eq!(both.recipe_scalar_count(), 4 + 1);
+        assert_eq!(both.vr_index(0, 1), None);
+        assert_eq!(both.vr_index(1, 1), Some(4));
+        assert_eq!(both.recipe_scalar_elements(), 8);
+        assert_eq!(both.total_parameters(), dense_params + 5);
+
+        // The loop composes: applications, and therefore value-residual weights, grow with T.
+        let mut looped = base.clone();
+        looped.loop_count = 2;
+        looped.value_residual = true;
+        assert_eq!(looped.recipe_scalar_count(), 3, "2 layers x 2 passes = 4 applications");
+        assert_eq!(looped.vr_index(0, 2), Some(0), "pass 2 of block 0 is the second application");
+        assert_eq!(looped.vr_index(1, 2), Some(2));
     }
 }

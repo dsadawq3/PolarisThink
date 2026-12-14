@@ -21,7 +21,7 @@
 
 use crate::cli::TraceArgs;
 use crate::cmd::generate::{apply_loop, read_sidecar, resolve_default_asset};
-use crate::data::{BpeTokenizer, ByteTokenizer, Tokenizer};
+use crate::data::{ByteTokenizer, Tokenizer};
 use crate::kernels::KernelRegistry;
 use crate::nn::{ModelConfig, PolarisTransformer};
 use crate::vulkan::VulkanEngine;

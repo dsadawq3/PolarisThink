@@ -238,6 +238,17 @@ pub struct ModelShape {
     pub loop_input_inject: bool,
     #[serde(default)]
     pub loop_boundary_norm: bool,
+    /// The modded-nanogpt recipe upgrades. `#[serde(default)]` = off, so a sidecar written
+    /// before they existed decodes as the graph those weights were trained on. All three are
+    /// load-bearing the way the loop's flags are: the x0 pair and the value residual change the
+    /// number of scalars in the weights walk, and the softcap changes the function the head's
+    /// output goes through.
+    #[serde(default)]
+    pub x0_shortcut: bool,
+    #[serde(default)]
+    pub value_residual: bool,
+    #[serde(default)]
+    pub logit_softcap: bool,
     /// Informational, like `parameters`: the scalars themselves are in the weights file (the
     /// last slot), and this is what a human or `inspect` reads to see where the gates ended up.
     /// Written as the *weights*, `sigmoid(logit)`, not as the logits the optimizer holds.
@@ -270,6 +281,9 @@ impl ModelShape {
             loop_gates: config.loop_gates,
             loop_input_inject: config.loop_input_inject,
             loop_boundary_norm: config.loop_boundary_norm,
+            x0_shortcut: config.x0_shortcut,
+            value_residual: config.value_residual,
+            logit_softcap: config.logit_softcap,
             loop_inject_weight: None,
             loop_gate_weights: None,
         }
@@ -283,6 +297,11 @@ impl ModelShape {
             input_inject: self.loop_input_inject,
             boundary_norm: self.loop_boundary_norm,
         }
+    }
+
+    /// The recipe upgrades this sidecar describes, as the flags the model validates.
+    pub fn recipe_flags(&self) -> (bool, bool, bool) {
+        (self.x0_shortcut, self.value_residual, self.logit_softcap)
     }
 
     /// Fields where `config` disagrees with the checkpoint. The weights load positionally, so a
@@ -332,14 +351,34 @@ impl ModelShape {
         if self.loop_boundary_norm != config.loop_boundary_norm {
             out.push("loop_boundary_norm");
         }
+        if self.x0_shortcut != config.x0_shortcut {
+            out.push("x0_shortcut");
+        }
+        if self.value_residual != config.value_residual {
+            out.push("value_residual");
+        }
+        if self.logit_softcap != config.logit_softcap {
+            out.push("logit_softcap");
+        }
         out
     }
 
     /// Fields whose disagreement makes a resume *wrong* rather than merely surprising. The loop
     /// is here because the number of block applications changes the function: resuming a
     /// `T = 4` checkpoint as dense trains and generates a different model from the same weights.
+    /// The recipe upgrades are here for the same reason, and the two scalar ones also change the
+    /// weights walk itself.
     pub fn is_fatal_drift(field: &str) -> bool {
-        matches!(field, "loop_count" | "loop_gates" | "loop_input_inject" | "loop_boundary_norm")
+        matches!(
+            field,
+            "loop_count"
+                | "loop_gates"
+                | "loop_input_inject"
+                | "loop_boundary_norm"
+                | "x0_shortcut"
+                | "value_residual"
+                | "logit_softcap"
+        )
     }
 }
 
@@ -369,6 +408,11 @@ pub struct WeightLayout {
     pub loop_gates: bool,
     pub loop_input_inject: bool,
     pub loop_boundary_norm: bool,
+    /// The recipe upgrades, because the two scalar ones append a slot of their own after the
+    /// loop's and the softcap changes only the sidecar's shape record.
+    pub x0_shortcut: bool,
+    pub value_residual: bool,
+    pub logit_softcap: bool,
 }
 
 impl WeightLayout {
@@ -382,6 +426,9 @@ impl WeightLayout {
             loop_gates: shape.loop_gates,
             loop_input_inject: shape.loop_input_inject,
             loop_boundary_norm: shape.loop_boundary_norm,
+            x0_shortcut: shape.x0_shortcut,
+            value_residual: shape.value_residual,
+            logit_softcap: shape.logit_softcap,
         }
     }
 
@@ -408,6 +455,25 @@ impl WeightLayout {
         usize::from(spec.input_inject) + self.num_layers * 2 * spec.gated_passes()
     }
 
+    /// The recipe upgrades' scalar table: `(l0, l1)` per block when the x0 shortcut is on, then
+    /// one value-residual weight per application after the first, padded to whole `vec4`s the
+    /// way every parameter buffer is. Zero for a model with neither flag on, whose weights file
+    /// ends at `alpha` or at `loop`.
+    pub fn recipe_scalars(&self) -> usize {
+        let x0 = if self.x0_shortcut { 2 * self.num_layers } else { 0 };
+        let passes = self.loop_count.max(1);
+        let vr = if self.value_residual {
+            self.num_layers * passes - 1
+        } else {
+            0
+        };
+        x0 + vr
+    }
+
+    pub fn recipe_elements(&self) -> usize {
+        self.recipe_scalars().div_ceil(4) * 4
+    }
+
     fn loop_spec(&self) -> crate::nn::LoopSpec {
         crate::nn::LoopSpec {
             count: self.loop_count,
@@ -425,11 +491,12 @@ impl WeightLayout {
     /// The model's parameter count: everything except the depth-mixing scalars, which the
     /// kernels divide by rather than multiply, and which the manifest reports separately.
     pub fn parameters(&self) -> usize {
-        // The alpha table is reported apart from the weights; the loop's slot is a parameter and
-        // only its `vec4` padding is not one.
+        // The alpha table is reported apart from the weights; the loop's and the recipe's slots
+        // are parameters and only their `vec4` padding is not.
         self.total_elements()
             .saturating_sub(self.alpha_elements())
             .saturating_sub(self.loop_elements() - self.loop_scalars())
+            .saturating_sub(self.recipe_elements() - self.recipe_scalars())
     }
 
     /// Every tensor in the weights file, in save order.
@@ -451,6 +518,9 @@ impl WeightLayout {
         out.push(slot("alpha".into(), self.alpha_elements()));
         if self.loop_elements() > 0 {
             out.push(slot("loop".into(), self.loop_elements()));
+        }
+        if self.recipe_elements() > 0 {
+            out.push(slot("recipe".into(), self.recipe_elements()));
         }
         out
     }
@@ -494,6 +564,7 @@ impl WeightLayout {
             "lm_head" => Some((d, v)),
             "alpha" => Some((self.alpha_elements(), 1)),
             "loop" => Some((self.loop_elements(), 1)),
+            "recipe" => Some((self.recipe_elements(), 1)),
             _ => None,
         }
     }
@@ -528,6 +599,9 @@ pub fn infer_vocab(
         loop_gates: false,
         loop_input_inject: false,
         loop_boundary_norm: false,
+        x0_shortcut: false,
+        value_residual: false,
+        logit_softcap: false,
     }
     .total_elements();
     let rest = elements.checked_sub(fixed)?;
@@ -751,7 +825,7 @@ mod tests {
         assert_eq!(dense.weights().last().map(|s| s.name.as_str()), Some("alpha"));
     }
 
-    /// A sidecar written before looped depth existed has no loop keys at all, and it must read as
+    /// A sidecar written before the loop keys existed has no loop keys at all, and it must read as
     /// the dense model it is: one pass, no gates, no injection, no boundary norm.
     #[test]
     fn a_sidecar_without_the_loop_keys_is_dense() {
@@ -762,7 +836,46 @@ mod tests {
         assert_eq!(shape.loop_count, 1);
         assert!(!shape.loop_gates && !shape.loop_input_inject && !shape.loop_boundary_norm);
         assert!(!shape.loop_spec().enabled());
+        assert!(!shape.x0_shortcut && !shape.value_residual && !shape.logit_softcap);
         assert_eq!(WeightLayout::of(&shape).loop_elements(), 0);
+    }
+
+    /// The recipe upgrades' slot closes the walk the way the loop's does: one `recipe` entry
+    /// after `loop`, sized from the flags, and a sidecar without the three keys is a model
+    /// whose weights were trained without them. Every drift in the three flags is fatal.
+    #[test]
+    fn the_recipe_slot_is_in_the_walk_and_the_sidecar_says_which_flags_wrote_it() {
+        let mut config = crate::nn::ModelConfig::new(256, 8, 8, 2, 2, 32);
+        config.x0_shortcut = true;
+        config.value_residual = true;
+        config.logit_softcap = true;
+        let shape = ModelShape::of(&config);
+
+        let json = serde_json::to_string(&shape).unwrap();
+        let back: ModelShape = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.recipe_flags(), (true, true, true));
+        for field in ["x0_shortcut", "value_residual", "logit_softcap"] {
+            assert!(ModelShape::is_fatal_drift(field), "{field} must be fatal");
+        }
+
+        // The walk: 4 x0 scalars + 1 value-residual weight, padded to 8, one slot at the end.
+        let layout = WeightLayout::of(&shape);
+        assert_eq!(layout.recipe_scalars(), 5);
+        assert_eq!(layout.recipe_elements(), 8);
+        assert_eq!(layout.weights().last().map(|s| s.name.as_str()), Some("recipe"));
+
+        // A model with neither flag on walks exactly as every existing checkpoint does.
+        let plain = WeightLayout::of(&ModelShape::of(&crate::nn::ModelConfig::new(256, 8, 8, 2, 2, 32)));
+        assert_eq!(plain.recipe_elements(), 0);
+        assert_eq!(plain.weights().last().map(|s| s.name.as_str()), Some("alpha"));
+
+        // A softcap-only model carries no slot: the cap holds no parameters. It is still
+        // recorded in the sidecar, because the function the head trains through changed.
+        let mut capped = crate::nn::ModelConfig::new(256, 8, 8, 2, 2, 32);
+        capped.logit_softcap = true;
+        let capped_layout = WeightLayout::of(&ModelShape::of(&capped));
+        assert_eq!(capped_layout.recipe_elements(), 0);
+        assert!(ModelShape::of(&capped).logit_softcap);
     }
 
     /// The 451k-parameter reference model's sidecar, written before the multi-scale flag existed:

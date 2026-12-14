@@ -1,7 +1,7 @@
 use super::config::ModelConfig;
 use super::model::{
     GatedNodes, GlobalBindGroups, LayerActivations, LayerBindGroups, LayerWeights, LoopEntryNodes,
-    LoopPass, OptimConfig, PassBindGroups, PassLossNodes, PolarisTransformer,
+    LoopPass, OptimConfig, PassBindGroups, PassLossNodes, PolarisTransformer, VrNodes, X0Nodes,
 };
 use super::muon::{MuonParam, MuonScratch};
 use super::param::Parameter;
@@ -35,10 +35,18 @@ struct Prebake<'a> {
     /// The loop's scalars and their raw gradient, absent on a dense model.
     loop_gates: Option<&'a Parameter>,
     loop_raw: Option<&'a GpuBuffer>,
+    /// The recipe upgrades' scalars, absent when neither the x0 shortcut nor the value
+    /// residual is on.
+    recipe: Option<&'a Parameter>,
+    /// The value residual's scatter target, present only on a model with the flag on.
+    d_v_first: Option<&'a GpuBuffer>,
     /// A gain of ones for the parameter-free boundary norm.
     ones_gamma: Option<&'a GpuBuffer>,
     /// The token embedding rows of every position: the re-injection's `e` and its derivative.
     x_embed: &'a GpuBuffer,
+    /// The embedding gradient accumulator: the x0 shortcut's `l1` scatter writes into it the
+    /// same way the depth-mix scatter does.
+    d_x: &'a GpuBuffer,
     /// The token table itself and the ids it was read with: the injection's gradient scatters
     /// through the same kernel the dense embedding backward uses.
     embed: &'a Parameter,
@@ -250,6 +258,29 @@ impl<'a> Prebake<'a> {
             .buffer
     }
 
+    fn recipe_scalars(&self, node: &str) -> &wgpu::Buffer {
+        &self
+            .recipe
+            .unwrap_or_else(|| panic!("{node} asks for the recipe scalars with both flags off"))
+            .val
+            .buffer
+    }
+
+    fn recipe_grad(&self, node: &str) -> &wgpu::Buffer {
+        &self
+            .recipe
+            .unwrap_or_else(|| panic!("{node} asks for the recipe gradient with both flags off"))
+            .grad
+            .buffer
+    }
+
+    fn d_v_first_buf(&self, node: &str) -> &wgpu::Buffer {
+        &self
+            .d_v_first
+            .unwrap_or_else(|| panic!("{node} asks for the value-residual scatter with the flag off"))
+            .buffer
+    }
+
     fn loop_uniform(&self, node: &str, idx: u32, mode: u32) -> wgpu::Buffer {
         self.uniform(
             node,
@@ -340,6 +371,180 @@ impl<'a> Prebake<'a> {
             &[&u, self.loop_raw_buf(node), dz, e, h],
         )
     }
+
+    // -----------------------------------------------------------------------------------------
+    // The recipe upgrades: x0 shortcut, value residual, logit softcap. One node per uniform,
+    // the way the loop's nodes are named.
+    // -----------------------------------------------------------------------------------------
+
+    fn x0_uniform(&self, node: &str, idx0: u32, idx1: u32) -> wgpu::Buffer {
+        self.uniform(
+            node,
+            &X0Uniforms {
+                count_vec4: ((self.b_s * self.config.hidden_dim) / 4) as u32,
+                idx0,
+                idx1,
+                _pad: 0,
+            },
+        )
+    }
+
+    fn recipe_uniform(&self, node: &str, idx: u32) -> wgpu::Buffer {
+        self.uniform(
+            node,
+            &RecipeUniforms {
+                count_vec4: ((self.b_s * self.config.hidden_dim) / 4) as u32,
+                idx,
+                _pad0: 0,
+                _pad1: 0,
+            },
+        )
+    }
+
+    fn vr_uniform(&self, node: &str, idx: u32) -> wgpu::Buffer {
+        let d = self.config.hidden_dim;
+        self.uniform(
+            node,
+            &VrUniforms {
+                count_vec4: ((self.b_s * d) / 4) as u32,
+                idx,
+                rows: self.b_s as u32,
+                dim: d as u32,
+                row_stride: (3 * d) as u32,
+                col_base: (2 * d) as u32,
+                _pad0: 0,
+                _pad1: 0,
+            },
+        )
+    }
+
+    fn softcap_uniform(&self, node: &str) -> wgpu::Buffer {
+        self.uniform(
+            node,
+            &SoftcapUniforms {
+                count_vec4: ((self.b_s * self.config.vocab_size) / 4) as u32,
+                cap: crate::nn::config::LOGIT_SOFTCAP,
+                _pad0: 0,
+                _pad1: 0,
+            },
+        )
+    }
+
+    /// The x0 shortcut's node set for one block application: the forward blend into the
+    /// application's own `x0_out`, the two gradient dots against the untouched source and the
+    /// embedding, the `l1` scatter into the embedding gradient, and the in-place `l0` factor
+    /// on the block-input gradient.
+    fn x0_nodes(
+        &self,
+        node: &str,
+        l0_idx: usize,
+        l1_idx: usize,
+        src: &wgpu::Buffer,
+        x0_out: &wgpu::Buffer,
+        d_in_x: &wgpu::Buffer,
+        d_x: &wgpu::Buffer,
+    ) -> X0Nodes {
+        let u_fwd = self.x0_uniform(&format!("{node}_fwd"), l0_idx as u32, l1_idx as u32);
+        let fwd = self.bind(
+            &format!("{node}_fwd_bg"),
+            &self.kernels.x0_blend_pipeline.get_bind_group_layout(0),
+            &[&u_fwd, self.recipe_scalars(node), src, &self.x_embed.buffer, x0_out],
+        );
+        let u_dot0 = self.recipe_uniform(&format!("{node}_dot0"), l0_idx as u32);
+        let dot0 = self.bind(
+            &format!("{node}_dot0_bg"),
+            &self.kernels.recipe_dot_pipeline.get_bind_group_layout(0),
+            &[&u_dot0, self.recipe_grad(node), d_in_x, src],
+        );
+        let u_dot1 = self.recipe_uniform(&format!("{node}_dot1"), l1_idx as u32);
+        let dot1 = self.bind(
+            &format!("{node}_dot1_bg"),
+            &self.kernels.recipe_dot_pipeline.get_bind_group_layout(0),
+            &[&u_dot1, self.recipe_grad(node), d_in_x, &self.x_embed.buffer],
+        );
+        let u_dx = self.uniform(
+            &format!("{node}_dx"),
+            &MixUniforms {
+                count_vec4: ((self.b_s * self.config.hidden_dim) / 4) as u32,
+                idx: l1_idx as u32,
+                _pad0: 0,
+                _pad1: 0,
+            },
+        );
+        let dx_add = self.bind(
+            &format!("{node}_dx_bg"),
+            &self.kernels.mix_axpby_pipeline.get_bind_group_layout(0),
+            &[&u_dx, self.recipe_scalars(node), d_in_x, d_x],
+        );
+        let u_scale = self.recipe_uniform(&format!("{node}_scale"), l0_idx as u32);
+        let scale = self.bind(
+            &format!("{node}_scale_bg"),
+            &self.kernels.recipe_scale_pipeline.get_bind_group_layout(0),
+            &[&u_scale, self.recipe_scalars(node), d_in_x],
+        );
+        X0Nodes { fwd, dot0, dot1, dx_add, scale }
+    }
+
+    /// The value residual's node set for one application: the in-place blend on the V slice,
+    /// the weight's gradient dot and the backward that splits the gradient between the block's
+    /// own QKV row and the first application's scatter.
+    fn vr_nodes(
+        &self,
+        node: &str,
+        idx: usize,
+        qkv: &wgpu::Buffer,
+        v_first: &wgpu::Buffer,
+        v_raw: &wgpu::Buffer,
+        d_qkv: &wgpu::Buffer,
+        d_v_first: &wgpu::Buffer,
+    ) -> VrNodes {
+        let u_fwd = self.vr_uniform(&format!("{node}_fwd"), idx as u32);
+        let fwd = self.bind(
+            &format!("{node}_fwd_bg"),
+            &self.kernels.vr_blend_pipeline.get_bind_group_layout(0),
+            &[&u_fwd, self.recipe_scalars(node), qkv, v_first, v_raw],
+        );
+        let u_dot = self.vr_uniform(&format!("{node}_dot"), idx as u32);
+        let dot = self.bind(
+            &format!("{node}_dot_bg"),
+            &self.kernels.vr_dot_pipeline.get_bind_group_layout(0),
+            &[&u_dot, self.recipe_grad(node), d_qkv, v_raw, v_first],
+        );
+        let u_bwd = self.vr_uniform(&format!("{node}_bwd"), idx as u32);
+        let backward = self.bind(
+            &format!("{node}_bwd_bg"),
+            &self.kernels.vr_backward_pipeline.get_bind_group_layout(0),
+            &[&u_bwd, self.recipe_scalars(node), d_qkv, d_v_first],
+        );
+        VrNodes { fwd, dot, backward }
+    }
+
+    /// The first application's V gradient collects the value residual's scatter, once per
+    /// backward, after its own attention backward has stored the slice.
+    fn vr_first_add_bg(&self, node: &str, d_qkv: &wgpu::Buffer) -> BindGroup {
+        let u = self.vr_uniform(node, 0);
+        self.bind(
+            &format!("{node}_bg"),
+            &self.kernels.vr_first_add_pipeline.get_bind_group_layout(0),
+            &[&u, d_qkv, self.d_v_first_buf(node)],
+        )
+    }
+
+    /// The logit softcap's two bind groups over one logits row block.
+    fn softcap_bgs(&self, node: &str, logits: &wgpu::Buffer, d_logits: &wgpu::Buffer) -> (BindGroup, BindGroup) {
+        let u = self.softcap_uniform(node);
+        let fwd = self.bind(
+            &format!("{node}_fwd_bg"),
+            &self.kernels.softcap_forward_pipeline.get_bind_group_layout(0),
+            &[&u, logits],
+        );
+        let bwd = self.bind(
+            &format!("{node}_bwd_bg"),
+            &self.kernels.softcap_backward_pipeline.get_bind_group_layout(0),
+            &[&u, logits, d_logits],
+        );
+        (fwd, bwd)
+    }
 }
 
 /// The parameter and activation buffers of the embedding, the final norm, the LM head and
@@ -362,7 +567,11 @@ struct GlobalTensors<'a> {
 
 /// Activations of one block, sized from the config. Naming stays per layer so the profiler
 /// and the VRAM report stay attributable; a loop pass adds its own index to the name.
-fn allocate_activations(ctx: &Prebake, tag: &str) -> LayerActivations {
+///
+/// `vr_here` says whether this application carries a value-residual weight: only those keep a
+/// pre-blend copy of their V slice, so a flag-on model allocates one buffer per application
+/// after the first and nothing at all when the flag is off.
+fn allocate_activations(ctx: &Prebake, tag: &str, vr_here: bool) -> LayerActivations {
     let engine = ctx.engine;
     let b_s = ctx.b_s;
     let d = ctx.config.hidden_dim;
@@ -393,6 +602,12 @@ fn allocate_activations(ctx: &Prebake, tag: &str) -> LayerActivations {
         d_attn_context: engine.create_buffer(&format!("{tag}_d_context"), b_s * d),
         d_qkv: engine.create_buffer(&format!("{tag}_d_qkv"), b_s * 3 * d),
         d_norm1_out: engine.create_buffer(&format!("{tag}_d_norm1"), b_s * d),
+
+        x0_out: ctx
+            .config
+            .x0_shortcut
+            .then(|| engine.create_buffer(&format!("{tag}_x0_out"), b_s * d)),
+        v_raw: vr_here.then(|| engine.create_buffer(&format!("{tag}_v_raw"), b_s * d)),
     }
 }
 
@@ -858,6 +1073,7 @@ fn prebake_layer(
         qkv_bwd_add,
         norm1_gamma_add,
         norm2_gamma_add,
+        vr_first_add: None,
     }
 }
 
@@ -1133,6 +1349,8 @@ fn build_loop_pass(
     l: usize,
     p: usize,
     weights: &LayerWeights,
+    // The model's first application: layer 0, pass 1. The value residual blends every later
+    // application's V slice towards *its* QKV row, whatever layer the application belongs to.
     first_acts: &LayerActivations,
     prev_out: &wgpu::Buffer,
     prev_d_out: &wgpu::Buffer,
@@ -1145,7 +1363,8 @@ fn build_loop_pass(
     let gated = config.loop_attn_index(l, p).is_some() && config.loop_ff_index(l, p).is_some();
     let inject = spec.input_inject;
     let boundary = spec.boundary_norm;
-    let acts = allocate_activations(ctx, tag);
+    let vr_here = config.vr_index(l, p).is_some();
+    let acts = allocate_activations(ctx, tag, vr_here);
     let at = |what: &str| engine.create_buffer(&format!("{tag}_{what}"), b_s * d);
 
     let pass = LoopPass {
@@ -1163,11 +1382,17 @@ fn build_loop_pass(
     };
 
     // The block input: the blend's output, else the boundary norm's, else the previous pass's
-    // output itself (no copy, and `norm1` reads it where it lies).
-    let in_x: &wgpu::Buffer = match (&pass.z, &pass.h_norm) {
+    // output itself (no copy, and `norm1` reads it where it lies). With the x0 shortcut on,
+    // this stream is the blend's *source* and the block reads the application's own blend
+    // output, which keeps the source intact for the weight's gradient dot.
+    let x0_src: &wgpu::Buffer = match (&pass.z, &pass.h_norm) {
         (Some(z), _) => &z.buffer,
         (None, Some(h)) => &h.buffer,
         (None, None) => prev_out,
+    };
+    let in_x: &wgpu::Buffer = match &pass.acts.x0_out {
+        Some(out) => &out.buffer,
+        None => x0_src,
     };
     // The block-input gradient: its own buffer when the pass boundary still has to transform it,
     // otherwise straight into the previous pass's output gradient.
@@ -1177,8 +1402,6 @@ fn build_loop_pass(
     };
 
     let block = prebake_layer(ctx, tag, weights, &pass.acts, in_x, d_in_x, true);
-    let _ = first_acts;
-
     let gate = if gated {
         Some(prebake_gates(
             ctx,
@@ -1209,11 +1432,50 @@ fn build_loop_pass(
         None => None,
     };
 
-    (pass, PassBindGroups { block, gate, entry })
+    // The x0 shortcut's node set for this application. The scale node multiplies `dz` in
+    // place, which is what the boundary's backward and its dots must read.
+    let x0 = pass.acts.x0_out.as_ref().map(|out| {
+        ctx.x0_nodes(
+            &format!("{tag}_x0"),
+            config.x0_l0_index(l).expect("x0 on"),
+            config.x0_l1_index(l).expect("x0 on"),
+            x0_src,
+            &out.buffer,
+            d_in_x,
+            &ctx.d_x.buffer,
+        )
+    });
+    // The value residual's node set: the blend pulls this application's V slice towards the
+    // first application's, whose QKV row is the one `first_acts` holds.
+    let vr = config.vr_index(l, p).map(|idx| {
+        let v_raw = pass
+            .acts
+            .v_raw
+            .as_ref()
+            .expect("an application with a value-residual weight keeps its raw V");
+        ctx.vr_nodes(
+            &format!("{tag}_vr"),
+            idx,
+            &pass.acts.qkv.buffer,
+            &first_acts.qkv.buffer,
+            &v_raw.buffer,
+            &pass.acts.d_qkv.buffer,
+            &ctx.d_v_first.expect("value residual on").buffer,
+        )
+    });
+
+    (pass, PassBindGroups { block, gate, entry, x0, vr })
 }
 
 /// One forward and one backward bind group per (layer, source) pair of the depth-mixing
 /// graph: layer l mixes the embedding and the outputs of blocks 0..l-1.
+///
+/// When the fused mix+norm kernel covers layer `l` (`mix_norm_pipeline_for(l + 1)` answers a
+/// pipeline), `mix_fwd_bg[l]` also ends with ONE more bind group, the fused one: uniform, alpha,
+/// the block's norm gain, `mix[l]`, the norm's output and rsqrt buffers, then the `l + 1`
+/// sources. `dispatch_mix_forward` walks the first `l + 1` (the per-source prefix) and the fused
+/// dispatch takes the last, so a row is `l + 2` entries long when the fusion exists and `l + 1`
+/// when the layer mixes more sources than the widest kernel holds.
 fn prebake_mix(
     ctx: &Prebake,
     alpha: &Parameter,
@@ -1222,6 +1484,9 @@ fn prebake_mix(
     d_outs: &[&wgpu::Buffer],
     mix: &[GpuBuffer],
     d_mix: &[GpuBuffer],
+    norm_gammas: &[&wgpu::Buffer],
+    norm_outs: &[&wgpu::Buffer],
+    norm_rsqrts: &[&wgpu::Buffer],
 ) -> (Vec<Vec<BindGroup>>, Vec<Vec<BindGroup>>) {
     let dev = &ctx.engine.device;
     let kernels = ctx.kernels;
@@ -1263,6 +1528,37 @@ fn prebake_mix(
                 &[&u_mix, &alpha.val.buffer, &alpha.grad.buffer, &d_mix[l].buffer, src_x, dst_dx],
             ));
         }
+
+        // The fused bind group: the same sources the per-source groups walk, plus the norm gain
+        // and the two buffers the block's first norm writes (`norm1_out`, `rsqrt_norm1` of the
+        // block's first pass). Its uniform carries the layer's first tap index instead of one
+        // index per source, because the generated kernel adds `alpha_base + j` itself.
+        if let Some(pipeline) = kernels.mix_norm_pipeline_for(l + 1) {
+            let u_fused = make_uniform_buf(dev, &format!("u_mix_norm_l{l}"), &MixNormUniforms {
+                rows: ctx.b_s as u32,
+                dim: ctx.config.hidden_dim as u32,
+                eps: ctx.config.eps,
+                alpha_base: (l * ctx.config.num_layers) as u32,
+            });
+            let mut buffers: Vec<&wgpu::Buffer> = vec![
+                &u_fused,
+                &alpha.val.buffer,
+                norm_gammas[l],
+                &mix[l].buffer,
+                norm_outs[l],
+                norm_rsqrts[l],
+            ];
+            for j in 0..=l {
+                buffers.push(if j == 0 { &tensors.x_embed.buffer } else { outs[j - 1] });
+            }
+            fwd_row.push(make_bind_group(
+                dev,
+                &pipeline.get_bind_group_layout(0),
+                &format!("mix_norm_l{l}_fwd_bg"),
+                &buffers,
+            ));
+        }
+
         mix_fwd_bg.push(fwd_row);
         mix_bwd_bg.push(bwd_row);
     }
@@ -1331,6 +1627,17 @@ fn prebake_global(
         "cross_entropy_bg",
         &[&u_ce, &tensors.logits.buffer, &tensors.target_buf.buffer, &tensors.d_logits.buffer, &tensors.loss_scalar.buffer],
     );
+
+    // 4b. The logit softcap, when the flag is on: the forward caps the head's output in place
+    //     before the cross-entropy reads it, the backward scales the gradient by the cap's
+    //     derivative before the LM-head backward reads it. Both are absent with the flag off,
+    //     so the loss path is then the one it always was.
+    let (softcap_forward, softcap_backward) = if ctx.config.logit_softcap {
+        let (fwd, bwd) = ctx.softcap_bgs("softcap", &tensors.logits.buffer, &tensors.d_logits.buffer);
+        (Some(fwd), Some(bwd))
+    } else {
+        (None, None)
+    };
 
     // 5. LM Head Backward B: d_lm_head = x_final_norm^T x d_logits
     let lm_head_bwd_b = ctx.gemm_bwd_b_bg(
@@ -1437,13 +1744,23 @@ fn prebake_global(
                     &tensors.lm_head.val.buffer,
                     &probe_logits.buffer,
                 );
+                // The probe reports the loss the training path computes, so a capped model
+                // caps the probe's logits too. The probe runs after the backward, where
+                // `d_logits` is dead, so no backward cap exists for it.
+                let softcap = ctx
+                    .config
+                    .logit_softcap
+                    .then(|| {
+                        let (fwd, _) = ctx.softcap_bgs(&format!("pass_loss_cap{p}"), &probe_logits.buffer, &tensors.d_logits.buffer);
+                        fwd
+                    });
                 let cross_entropy = make_bind_group(
                     dev,
                     &kernels.cross_entropy_layout(vocab),
                     &format!("pass_loss_ce{p}_bg"),
                     &[&u_ce, &probe_logits.buffer, &tensors.target_buf.buffer, &tensors.d_logits.buffer, &scalar.buffer],
                 );
-                PassLossNodes { final_norm, lm_head, cross_entropy }
+                PassLossNodes { final_norm, lm_head, cross_entropy, softcap }
             })
             .collect()
     } else {
@@ -1486,6 +1803,8 @@ fn prebake_global(
         tie_fold,
         pass_loss,
         loop_gate_finalize,
+        softcap_forward,
+        softcap_backward,
     }
 }
 
@@ -1566,8 +1885,11 @@ impl PolarisTransformer {
 
         // The loop's scalars, drawn from the recipe's own initial values rather than the random
         // stream: `w = 0.99` and every gate at `0.5` are what the measurements started from, so
-        // they are part of the arithmetic, not of the seeding.
-        let loop_gates = spec.enabled().then(|| {
+        // they are part of the arithmetic, not of the seeding. A loop whose inject and gates are
+        // both off holds no scalars at all: a zero-width parameter cannot be bound, so the
+        // parameter and its raw gradient simply do not exist for that model.
+        let loop_scalars_exist = spec.enabled() && config.loop_scalar_elements() > 0;
+        let loop_gates = loop_scalars_exist.then(|| {
             let mut init = vec![0.0f32; config.loop_scalar_elements()];
             if let Some(i) = config.loop_inject_index() {
                 init[i] = crate::nn::loop_depth::INJECT_LOGIT_AT_0_99;
@@ -1581,13 +1903,38 @@ impl PolarisTransformer {
             }
             Parameter::new(engine, kernels, &grad_sq, "loop_gates", config.loop_scalar_elements(), &init)
         });
-        let loop_gate_raw = spec.enabled().then(|| {
+        let loop_gate_raw = loop_scalars_exist.then(|| {
             engine.create_buffer("loop_gate_raw", config.loop_scalar_elements())
         });
         let ones_gamma = spec.enabled().then(|| {
             let ones = vec![1.0f32; d];
             engine.create_buffer_init("loop_ones_gamma", &ones)
         });
+
+        // The recipe upgrades' scalars, drawn at the identity values that leave the model's
+        // function exactly where the baseline put it: `l0 = 1`, `l1 = 0`, `lv = 1`. Learned
+        // directly, no sigmoid, no finalize pass — the gradient dots write the parameter's
+        // gradient itself. A model with neither scalar mechanism on holds no buffer at all,
+        // the way a dense model holds no loop.
+        let recipe_elements = config.recipe_scalar_elements();
+        let recipe = (recipe_elements > 0).then(|| {
+            let mut init = vec![0.0f32; recipe_elements];
+            for l in 0..config.num_layers {
+                if let (Some(i0), Some(i1)) = (config.x0_l0_index(l), config.x0_l1_index(l)) {
+                    init[i0] = 1.0;
+                    init[i1] = 0.0;
+                }
+            }
+            for l in 0..config.num_layers {
+                for p in 1..=passes {
+                    if let Some(i) = config.vr_index(l, p) {
+                        init[i] = 1.0;
+                    }
+                }
+            }
+            Parameter::new(engine, kernels, &grad_sq, "recipe_scalars", recipe_elements, &init)
+        });
+        let d_v_first = config.value_residual.then(|| engine.create_buffer("d_v_first", b_s * d));
 
         // 3. The depth-mixed residual stream and its gradient, one pair per block
         let mut mix = Vec::with_capacity(config.num_layers);
@@ -1660,8 +2007,11 @@ impl PolarisTransformer {
             gamma_scratch: &gamma_scratch,
             loop_gates: loop_gates.as_ref(),
             loop_raw: loop_gate_raw.as_ref(),
+            recipe: recipe.as_ref(),
+            d_v_first: d_v_first.as_ref(),
             ones_gamma: ones_gamma.as_ref(),
             x_embed: &x_embed,
+            d_x: &d_x,
             embed: &embed,
             input_buf: &input_buf,
             embed_bwd_uniform: make_uniform_buf(&engine.device, "u_embed_bwd", &EmbeddingBackwardUniforms {
@@ -1685,12 +2035,21 @@ impl PolarisTransformer {
         //    block and every pass shares them; the activations are one set per (block, pass),
         //    because the backward needs each pass's own QKV, SwiGLU output and gate projections.
         let mut layers = Vec::with_capacity(config.num_layers);
-        let mut layer_acts = Vec::with_capacity(config.num_layers);
+        let mut layer_acts: Vec<LayerActivations> = Vec::with_capacity(config.num_layers);
         let mut layer_passes: Vec<Vec<LoopPass>> = Vec::with_capacity(config.num_layers);
         let mut layer_bind_groups: Vec<Vec<PassBindGroups>> = Vec::with_capacity(config.num_layers);
         for l in 0..config.num_layers {
             let weights = allocate_weights(&ctx, l);
-            let acts = allocate_activations(&ctx, &format!("l{l}"));
+            // The value residual's first application is `(0, pass 1)`, the one every other
+            // application blends towards: it carries no weight, so it keeps no raw copy.
+            let acts = allocate_activations(&ctx, &format!("l{l}"), l > 0);
+            // With the x0 shortcut on the block's first norm reads the blend output, and the
+            // pre-blend stream stays intact for the weight's gradient dot.
+            let x0_src: &wgpu::Buffer = &mix[l].buffer;
+            let in_x_first: &wgpu::Buffer = match &acts.x0_out {
+                Some(out) => &out.buffer,
+                None => x0_src,
+            };
             // The first pass of a looped model's block adds its weight gradient to the block's
             // own instead of storing over it: it is one of `T` contributors to the same weights.
             let first = prebake_layer(
@@ -1698,11 +2057,52 @@ impl PolarisTransformer {
                 &format!("l{l}p1"),
                 &weights,
                 &acts,
-                &mix[l].buffer,
+                in_x_first,
                 &d_mix[l].buffer,
                 passes > 1,
             );
-            layer_bind_groups.push(vec![PassBindGroups { block: first, gate: None, entry: None }]);
+            // The x0 shortcut's node set for the first pass, and — on the model's first
+            // application — the node that closes the value residual's scatter.
+            let x0 = acts
+                .x0_out
+                .as_ref()
+                .map(|out| {
+                    ctx.x0_nodes(
+                        &format!("l{l}p1_x0"),
+                        config.x0_l0_index(l).expect("x0 on"),
+                        config.x0_l1_index(l).expect("x0 on"),
+                        x0_src,
+                        &out.buffer,
+                        &d_mix[l].buffer,
+                        &d_x.buffer,
+                    )
+                });
+            // The value residual's node set for the first pass of every block after the first:
+            // on a dense model these ARE the applications after the first, and they blend
+            // towards layer 0's V row like every later loop pass does.
+            let vr = if l >= 1 && config.value_residual {
+                let v_raw = acts
+                    .v_raw
+                    .as_ref()
+                    .expect("an application with a value-residual weight keeps its raw V");
+                Some(ctx.vr_nodes(
+                    &format!("l{l}p1_vr"),
+                    config.vr_index(l, 1).expect("value residual on"),
+                    &acts.qkv.buffer,
+                    &layer_acts[0].qkv.buffer,
+                    &v_raw.buffer,
+                    &acts.d_qkv.buffer,
+                    &ctx.d_v_first.expect("value residual on").buffer,
+                ))
+            } else {
+                None
+            };
+            let mut block = first;
+            if l == 0 && config.value_residual {
+                block.vr_first_add =
+                    Some(ctx.vr_first_add_bg("l0p1_vr_first", &acts.d_qkv.buffer));
+            }
+            layer_bind_groups.push(vec![PassBindGroups { block, gate: None, entry: None, x0, vr }]);
             layer_acts.push(acts);
             layers.push(weights);
             layer_passes.push(Vec::new());
@@ -1725,7 +2125,7 @@ impl PolarisTransformer {
                     l,
                     p,
                     &layers[l],
-                    &layer_acts[l],
+                    &layer_acts[0],
                     &prev_out.buffer,
                     &prev_d_out.buffer,
                 );
@@ -1767,8 +2167,27 @@ impl PolarisTransformer {
                 }
             })
             .collect();
-        let (mix_fwd_bg, mix_bwd_bg) =
-            prebake_mix(&ctx, &alpha, &global_tensors, &outs, &d_outs, &mix, &d_mix);
+        // The fused mix+norm bind groups need each block's first-pass norm: its gain, its output
+        // and the rsqrt the backward reads. All three belong to `layer_acts[l]`, the first pass's
+        // activation set.
+        let norm_gammas: Vec<&wgpu::Buffer> =
+            layers.iter().map(|w| &*w.attn_norm.val.buffer).collect();
+        let norm_outs: Vec<&wgpu::Buffer> =
+            layer_acts.iter().map(|a| &*a.norm1_out.buffer).collect();
+        let norm_rsqrts: Vec<&wgpu::Buffer> =
+            layer_acts.iter().map(|a| &*a.rsqrt_norm1.buffer).collect();
+        let (mix_fwd_bg, mix_bwd_bg) = prebake_mix(
+            &ctx,
+            &alpha,
+            &global_tensors,
+            &outs,
+            &d_outs,
+            &mix,
+            &d_mix,
+            &norm_gammas,
+            &norm_outs,
+            &norm_rsqrts,
+        );
 
         // 8. Everything outside the block stack; the final norm and LM head read the last pass
         let last_l = config.num_layers - 1;
@@ -1804,6 +2223,8 @@ impl PolarisTransformer {
             alpha,
             loop_gates,
             loop_gate_raw,
+            recipe,
+            d_v_first,
             pass_loss_scalar,
             ones_gamma,
             layers,

@@ -1,12 +1,12 @@
 use super::checkpoint_format::weights_path;
 use super::{Trainer, SINK_EVERY_STEPS};
 use crate::cli::ProgressStyle;
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use colored::*;
 use std::fs;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
-use wgpu::CommandEncoderDescriptor;
+use wgpu::{BufferDescriptor, BufferUsages, CommandEncoderDescriptor, Maintain, MapMode};
 
 // The wall-clock side of `--profile-step`. It lives in its own file but is only ever used by
 // this loop, so it is declared here with an explicit path instead of widening the trainer's
@@ -14,6 +14,70 @@ use wgpu::CommandEncoderDescriptor;
 #[path = "budget.rs"]
 mod budget;
 use self::budget::Phase;
+
+/// The two four-byte scalars the loop reads on a guard-due step (`grad_sq`, `loss_scalar`) in
+/// one submission and one wait.
+///
+/// Both copies are recorded into the step's own encoder, so they add no submission of their own;
+/// the map below is the only wait. The two `Engine::read_buffer` calls this replaces each built
+/// their own copy encoder, submitted it and then blocked in `Maintain::Wait`, so a logged step
+/// paid two device drains instead of one — the second of which re-drained a queue the first had
+/// already emptied, and the host then had to record the next step's 267 passes into an idle GPU.
+struct ScalarSlot {
+    buffer: wgpu::Buffer,
+}
+
+impl ScalarSlot {
+    fn new(device: &wgpu::Device) -> Self {
+        Self {
+            buffer: device.create_buffer(&BufferDescriptor {
+                label: Some("Step Scalars"),
+                // `grad_sq` at 0..4, `loss_scalar` at 8..12. Sixteen bytes keeps the mapped
+                // range a multiple of the four-byte copy alignment for either of them.
+                size: 16,
+                usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+        }
+    }
+
+    /// Two four-byte copies into this buffer: `grad_sq` at offset 0, `loss_scalar` at offset 8.
+    /// A no-op cost on the GPU (eight bytes of traffic) and it keeps the readback in the step's
+    /// own submit, in queue order behind the optimizer pass that wrote both values.
+    fn record(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        grad_sq: &wgpu::Buffer,
+        loss_scalar: &wgpu::Buffer,
+    ) {
+        encoder.copy_buffer_to_buffer(grad_sq, 0, &self.buffer, 0, 4);
+        encoder.copy_buffer_to_buffer(loss_scalar, 0, &self.buffer, 8, 4);
+    }
+
+    /// Maps the slot and returns `(grad_sq, loss_scalar)`. The device is waited on once; on a
+    /// sink step the queue is already empty and the wait returns immediately, and on a logged
+    /// step this is the single drain that step has always paid.
+    fn read(&self, device: &wgpu::Device) -> Result<(f32, f32)> {
+        let slice = self.buffer.slice(0..16);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(MapMode::Read, move |res| {
+            let _ = sender.send(res);
+        });
+        device.poll(Maintain::Wait);
+        receiver
+            .recv()
+            .map_err(|_| anyhow!("the scalar readback callback was dropped before it ran"))??;
+        let mapped = slice.get_mapped_range();
+        let values: &[f32] = bytemuck::cast_slice(&mapped);
+        let out = (
+            values.first().copied().unwrap_or(0.0),
+            values.get(2).copied().unwrap_or(0.0),
+        );
+        drop(mapped);
+        self.buffer.unmap();
+        Ok(out)
+    }
+}
 
 impl<'a> Trainer<'a> {
     pub async fn train_loop(&mut self) -> Result<()> {
@@ -165,6 +229,11 @@ impl<'a> Trainer<'a> {
             SINK_EVERY_STEPS,
         );
 
+        // The one host-visible buffer a step writes to and reads back inside itself: `grad_sq`
+        // and `loss_scalar`, copied into it by the step's own submission and mapped once per
+        // guard-due step. Created once for the whole run.
+        let scalars = ScalarSlot::new(&self.engine.device);
+
         // `step` is the global optimizer step from here on: the schedule, the AdamW bias
         // correction and the checkpoint names all read it, so a resumed run continues on the
         // learning-rate curve it left instead of restarting warmup. It is a `while` rather than
@@ -191,6 +260,12 @@ impl<'a> Trainer<'a> {
                 || step == self.args.max_steps
                 || self.interrupt.load(Ordering::Relaxed);
             self.model.pass_loss_probe = will_log && self.model.config.loop_spec().enabled();
+
+            // Both facts are known before a micro-batch is recorded, and both decide whether this
+            // step's encoder carries the two scalar copies: a guard-due step is the only one that
+            // reads them back, so it is the only one that pays a device drain.
+            let sink = step % SINK_EVERY_STEPS == 0 || step == self.args.max_steps;
+            let guard_due = sink || will_log;
 
             for micro in 0..accum {
                 // Fresh batch into the model's pre-bound VRAM buffers. This write does not land in
@@ -235,6 +310,16 @@ impl<'a> Trainer<'a> {
                         // be recorded after the last of them, in the last submission.
                         self.kernels.resolve_profiler(&mut encoder);
                     }
+                    if guard_due {
+                        // The two scalars this step will read, copied by the GPU in queue order
+                        // behind the optimizer pass that just wrote them. Recording them here is
+                        // what makes the readback below a single map instead of two submissions.
+                        scalars.record(
+                            &mut encoder,
+                            &self.model.grad_sq.buffer,
+                            &self.model.loss_scalar.buffer,
+                        );
+                    }
                     budget.record(Phase::OptimizerEncode, t_optimizer);
                 }
 
@@ -253,7 +338,6 @@ impl<'a> Trainer<'a> {
             // --log-every nothing else drains it, so host commit grows until the machine dies.
             // Waiting every few steps bounds it while the GPU stays the bottleneck. The last
             // step waits too, so a run shorter than SINK_EVERY_STEPS still yields one sample.
-            let sink = step % SINK_EVERY_STEPS == 0 || step == self.args.max_steps;
             if sink {
                 let t_wait = Instant::now();
                 let timeout = self.watchdog.timeout();
@@ -359,24 +443,23 @@ impl<'a> Trainer<'a> {
             // Asynchronous Telemetry: ONLY stall GPU pipeline when logging is requested!
             let should_log = will_log;
 
-            // The guard reads the same four-byte scalars the logger does, so it only looks when
-            // the device is being waited on anyway (every SINK_EVERY_STEPS steps and on logged
-            // steps). Reading them every step would force a device wait per step and throw away
-            // the pipelining the sink window exists for; eight steps is under a second at this
-            // model size, which is as long as a watchdog should stay blind.
-            let guard_due = sink || should_log;
+            // The guard reads the same four-byte scalars the logger does, so it only looks on a
+            // step whose encoder already carried their copies (every SINK_EVERY_STEPS steps and
+            // on logged steps). Reading them every step would force a device wait per step and
+            // throw away the pipelining the sink window exists for; eight steps is under a
+            // second at this model size, which is as long as a watchdog should stay blind.
             let mut measured_loss = None;
             let mut measured_grad_norm = None;
             if guard_due {
                 // The global squared gradient norm is a four-byte scalar the optimizer already
-                // reduced before clipping.
+                // reduced before clipping; the loss scalar is the other one. Both were copied
+                // into the slot by this step's own submission, so one map reads both.
                 let t_readback = Instant::now();
-                let grad_sq = self.engine.read_buffer(&self.model.grad_sq).await?;
-                let grad_norm = grad_sq.first().copied().unwrap_or(0.0).max(0.0).sqrt();
-                let loss_vec = self.engine.read_buffer(&self.model.loss_scalar).await?;
+                let (grad_sq, loss_sum) = scalars.read(&self.engine.device)?;
+                let grad_norm = grad_sq.max(0.0).sqrt();
                 budget.record(Phase::Readback, t_readback);
                 // SUM over the group, so the reported loss is the group's mean per micro-batch.
-                let loss = loss_vec.first().copied().unwrap_or(0.0) / accum as f32;
+                let loss = loss_sum / accum as f32;
                 measured_loss = Some(loss);
                 measured_grad_norm = Some(grad_norm);
 
