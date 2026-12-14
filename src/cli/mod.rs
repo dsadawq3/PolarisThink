@@ -12,7 +12,6 @@ use std::path::PathBuf;
 #[derive(Parser, Debug)]
 #[command(
     name = "PolarisThink",
-    author = "AI RHAMZ",
     version = "1.0.0",
     about = "Ultra-Fast LLM Training Engine Engineered for AMD Radeon RX 580 (Polaris GCN 4.0) via Vulkan Compute"
 )]

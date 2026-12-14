@@ -29,3 +29,6 @@ __pycache__/
 
 # A `task` bundle generated from a local book corpus (train/val/anti .bin + task.json + metrics)
 /frog_books/
+
+# Local agent-orchestration state
+/.rhamz/
