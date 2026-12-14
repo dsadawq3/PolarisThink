@@ -8,6 +8,12 @@ Everything here was measured on the reference model (`d = 192`, 6 layers, 6 head
 `intermediate = 512`, `seq_len = 256`, `batch = 16`, v3 GEMM selection, AdamW, `qk_norm` on,
 `train_depth_mix` on) in one run at commit `2f572d0` plus the budget instrumentation.
 
+**Every number in this file is historical.** It was measured at commit `2f572d0`, before
+`5f73eb4` (the cross-entropy row computed in registers and the QK-Norm variant specialised per
+head width, pass sum 79.37 -> 77.07 ms), so the absolute columns and the pass table no longer
+describe the current build. The method sections — what the budget measures, how the window is
+chosen, how a change is judged against it — remain valid.
+
 ## What the budget measures
 
 `--profile-step` sums the GPU's timestamp pairs: how long the kernels run. A step is more than

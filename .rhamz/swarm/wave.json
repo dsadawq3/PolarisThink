@@ -1,31 +1,55 @@
 {
-  "wave": 2,
-  "goal": "Make the card survive long runs: a governor that shapes load instead of pinning the GPU, a watchdog plus a single-instance GPU lock so a hung or duplicated process cannot turn into a driver timeout, and a fused dK+dV attention backward pass.",
-  "mergeOrder": ["governor", "watchdog", "attn-fuse"],
-  "contract": "The GPU is serial: at most one agent runs device work, and only `attn-fuse` needs it. Build with `cargo check --all-targets` (no device). Never edit a file outside your write scope; the parent has already added the CLI/config knobs (`burst_ms`, `burst_gap_ms`, `step_timeout_ms`, `allow_shared_gpu`) and owns `src/cli/mod.rs`, `src/config/*`. Do not weaken a test to make a change pass.",
+  "wave": 4,
+  "goal": "Finish the measured-but-unshipped PolarisThink work: the four remaining PERF_NOTES fixes (RMSNorm backward template, depth-mix fusion, grad-norm grid, residual fusion), the attention dQ structural redesign, the decode QK-Norm narrow variant, stale docs, and build warnings. No commits; the tree stays dirty for the operator to review.",
+  "mergeOrder": ["docs", "misc", "norm", "attention", "depthmix", "bit158"],
+  "contract": "The card is serial: every device-touching command (cargo test with a Vulkan device, bench, train, profile) goes through tools/gpu-run.sh <label> <cmd> and never runs directly; cargo check / cargo build are free (no device). Never run two GPU processes at once; the queue slot is a mkdir lock with a 1h wait, so use a >=10 min tool timeout for gpu-run calls. Baselines: reference model (d=192, 6 layers, 6 heads, inter=512, seq 256, batch 16) step ~77.07 ms after commit 5f73eb4 (was 79.37 pre-CE/QK wins), 215 passes; 30.94M model 8757 tok/s, step 459.98 ms. Numbers come only from real runs; every claim in the report cites a log under bench/. cargo test must stay green; never weaken a test to make a change pass. Any change of accumulation order must be stated and the loss compared at the same steps. Keep the old shader alive behind an accessor or flag so an A/B stays possible (repo invariant). No git commits. No AI names or AI-attribution anywhere in code, comments or logs. Comments and identifiers in English, matching the existing comment density. Do not edit files outside your write scope. End the report with a STATUS: done | partial | blocked line.",
   "agents": [
     {
-      "id": "governor",
+      "id": "docs",
+      "role": "docs",
+      "task": "Bring the stale performance docs in line with the code as of HEAD (5be1258). KERNELS.md and ARCHITECTURE.md still describe a two-variant GEMM world (v1/v3) while src/kernels/gemm.rs ships five variants (V1, V3, V5, V6, V7 from the three generated TileShapes) plus the split-K dB path. Rewrite the GEMM section of docs/KERNELS.md (variants, constraints, the three selection rules with the measured tables they cite from the gemm.rs comments, split-K and its reduce pass) and the kernels table row in docs/ARCHITECTURE.md. In docs/PERF_NOTES.md add a short header note that every number was measured at commit 2f572d0, before the cross-entropy register row and the per-width QK-Norm (commit 5f73eb4, pass sum 79.37 -> 77.07 ms), so absolute columns are historical; do not rewrite the body. Do not invent numbers: quote only what the code comments, commit messages and bench/ logs carry.",
+      "write": ["docs/KERNELS.md", "docs/ARCHITECTURE.md", "docs/PERF_NOTES.md"],
+      "read": ["src/kernels/gemm.rs", "src/kernels/registry.rs", "PERF.md", "bench"],
+      "dependsOn": []
+    },
+    {
+      "id": "misc",
       "role": "runtime",
-      "task": "Turn the fixed duty-cycle sleep into a load governor: burst accounting, adaptive duty driven by step-time drift, and an honest advisory when one step is longer than the burst limit.",
-      "write": ["src/runtime.rs", "src/trainer/mod.rs", "src/trainer/train_loop.rs", "src/cmd/train.rs"],
-      "read": ["src/config/runtime.rs", "src/cli/mod.rs", "PERF.md"],
+      "task": "Two small measured cleanups. (1) SQNORM_GROUPS: the global gradient sq-norm reduction and the mix-dot / gate-dot passes run a fixed 32-workgroup grid over the whole model at 23 GB/s (PERF_NOTES 'same-class candidates' item 4). Raise the constant to 4 * 36 = 144 (the kernel is a grid-stride loop, the arithmetic per workgroup is unchanged, only contention on the atomic scalars grows fourfold), then measure: run --profile-step 40 through tools/gpu-run.sh before and after on the reference model and keep the change only if the Global Grad Norm pass plus the Depth Mix Backward dot passes improve by >= 0.3 ms combined; otherwise revert the constant to 32 and record both numbers in bench/. Mind that 32 is load-bearing for CAS contention on loss/dot scalars - if any test or profile regresses, revert. (2) Fix the cargo-check warnings outside the norm agent's files: the unused BpeTokenizer import in src/cmd/train.rs:10 and the unused LoopGates re-export in src/nn/mod.rs:25 (verify it is truly unreferenced before removing). cargo check must end with zero warnings outside files owned by other agents of this wave.",
+      "write": ["src/kernels/mod.rs", "src/kernels/loss.rs", "src/nn/optim.rs", "src/nn/mod.rs", "src/cmd/train.rs"],
+      "read": ["docs/PERF_NOTES.md", "src/kernels/common.rs", "src/nn/forward.rs", "src/nn/muon.rs", "tools/gpu-run.sh"],
       "dependsOn": []
     },
     {
-      "id": "watchdog",
-      "role": "supervisor",
-      "task": "Add a bounded device wait and a single-instance GPU lock: a hung submit must abort with a saved checkpoint instead of waiting for the driver to reset, and a second process on the same card must refuse to start.",
-      "write": ["src/supervisor.rs", "src/vulkan/engine.rs", "src/gpu_lock.rs", "src/main.rs"],
-      "read": ["src/trainer/train_loop.rs", "src/cli/mod.rs"],
-      "dependsOn": []
-    },
-    {
-      "id": "attn-fuse",
+      "id": "norm",
       "role": "kernels",
-      "task": "Fuse the dK and dV backward attention passes into one kernel that computes S/exp once per (query, key) pair, keeping the two-pass path for head widths that do not fit the register budget.",
-      "write": ["src/kernels/attention.rs", "src/kernels/registry.rs", "src/nn/builder.rs", "src/nn/forward.rs"],
-      "read": ["src/nn/model.rs", "src/nn/tests.rs", "PERF.md"],
+      "task": "RMSNorm backward at the row width, the first of the two remaining 'compiled for the widest case' wastes (PERF_NOTES items 1-2 class; the QK-Norm and cross-entropy siblings are already done). RMSNORM_BACKWARD_WGSL keeps array<f32,16> and two 16-iteration loops for a dim whose live lanes are dim/64 = 3 at the reference model: 13 of 16 iterations and 13 of 16 dg registers are dead. Template the backward on a marker like QK_HD_MARKER (ceil(dim/64), 1..=16), compile a small variant list (e.g. [3, 8, 16]) against the widest variant's reflected layout exactly like QK-Norm does, add an rmsnorm_backward_pipeline_for(dim) accessor, and switch the three backward dispatch sites in src/nn/forward.rs (final norm, RMSNorm 1, RMSNorm 2) to it. The forward kernel is untouched. The narrow variant must be bit-identical to the widest one on the live lanes (same argument as the QK-Norm specialisation: removed terms are exact zeros) - prove it with a new test in the style of qk_norm_variants_are_bit_identical in src/kernels/registry.rs, and keep the existing finite-difference model test green. Also: src/nn/decode.rs dispatches the widest qk_norm_forward_pipeline with grid (1, heads, 1) at line ~797 while the trainer uses the specialised variant and qk_norm_grid - switch the decoder to qk_norm_forward_pipeline_for / qk_norm_grid so generation matches training. Finally fix the stale GEMM paragraphs of the src/kernels/registry.rs module doc (lines ~56-88 still describe only v1/v3 and a dB rule without split-K): rewrite them for the five variants, the three selection rules and the split-K reduce, quoting the measured tables from the gemm.rs comments. Validate with a profile through tools/gpu-run.sh (--profile-step 40, reference model) and report the RMSNorm backward pass time before/after; expect roughly 0.15 ms -> ~0.05 ms per dispatch.",
+      "write": ["src/kernels/norm.rs", "src/kernels/registry.rs", "src/nn/forward.rs", "src/nn/decode.rs"],
+      "read": ["docs/KERNELS.md", "docs/PERF_NOTES.md", "src/nn/builder.rs", "src/nn/uniforms.rs", "tools/gpu-run.sh"],
+      "dependsOn": []
+    },
+    {
+      "id": "attention",
+      "role": "kernels",
+      "task": "The largest single pool left: Attention Backward dQ is 7.01 ms (1.17 ms per dispatch, 519 GFLOPS, 8.4% of peak) and the pass is latency-bound at one 64-lane wave per workgroup holding its row in registers (PERF_NOTES closing section). Structural change, not a template: implement a dQ variant with two query rows per workgroup (128 threads, each lane owns one row, each workgroup covers a 128-row block) or two lanes per query row splitting the key stream - pick one, measure, keep the better. Requirements: the per-row arithmetic order must stay exactly the batched kernel's (same key order, same online-softmax sequence for dQ's P recomputation from LSE) so the result is bit-identical to the current dQ on the live lanes; keep the old kernel compiled and reachable behind the accessor so the A/B stays possible; extend the CPU-reference test in src/kernels/attention.rs to run the new variant; add or extend the ignored attention_bench to time old vs new. Gate: dispatch the new variant by default only if the bench shows >= 15% on the dQ pass at the reference shape (b=16, s=256, h=6, hd=32) through tools/gpu-run.sh; otherwise land the kernel + tests behind the flag and report why. mind the VGPR budget: dQ already holds q, dout, dq rows - adding a second row per lane is only viable if the row stays per-lane (128 lanes = 2 waves per workgroup). Update the module doc of attention.rs and the PERF_NOTES-class comment where it dispatches (src/nn/forward.rs Attention Backward dQ).",
+      "write": ["src/kernels/attention.rs", "src/kernels/registry.rs", "src/nn/forward.rs"],
+      "read": ["docs/PERF_NOTES.md", "PERF.md", "src/nn/builder.rs", "tools/gpu-run.sh"],
+      "dependsOn": ["norm"]
+    },
+    {
+      "id": "depthmix",
+      "role": "kernels",
+      "task": "Depth-mix fusion, PERF_NOTES item 3: 42 dispatches per step (21 forward + 21 backward) each a read-modify-write of a whole [4096 x 192] stream to compute a weighted sum that the following RMSNorm immediately reads again. Fuse the forward mix into the RMSNorm that follows it: a new kernel in src/kernels/mix.rs (or a new family next to it) that accumulates the l+1 weighted source rows in registers, forms the sum of squares on the fly, and writes mix[l] and its rsqrt once, so RMSNorm 1 reads the precomputed row - removing up to l read-modify-writes and one full pass per layer. Keep the plain path fully alive behind a flag or preset (repo invariant: the old shader stays dispatchable) and gate the fused one the same way depth-mix itself is gated: it must be a no-op byte-stream when train_depth_mix is off and alpha is identity. Backward: the same class of fusion for the dalpha dot if it measures, otherwise leave the backward alone and say so. Prove correctness the way this repo proves things: the mixed graph must be bit-identical to the plain chain at identity alpha (existing invariant), the finite-difference gradient check in src/nn/tests.rs must stay green, and a profile through tools/gpu-run.sh must show the Depth Mix Forward pass shrinking (measured 1.01 ms over 21 dispatches, 131 GB/s). Only land it if the profile shows >= 0.5 ms saved; otherwise report the numbers and leave the tree with the kernel + tests behind the flag.",
+      "write": ["src/kernels/mix.rs", "src/kernels/norm.rs", "src/kernels/registry.rs", "src/nn/builder.rs", "src/nn/forward.rs", "src/nn/uniforms.rs"],
+      "read": ["docs/PERF_NOTES.md", "PERF.md", "src/nn/tests.rs", "tools/gpu-run.sh"],
+      "dependsOn": ["attention"]
+    },
+    {
+      "id": "bit158",
+      "role": "research-kernels",
+      "task": "Standalone experiment in its own clone (C:/Users/PC MOD/PolarisThink-bit158, branch ternary-158): 1.58-bit ternary weights {-1,0,+1} trained WITHOUT latent/shadow full-precision weights - every forward consumes ternary weights only, no fp master. The novel part is the direct discrete update (stochastic rounding / flip decisions from the optimizer state) instead of the usual STE-on-latent scheme; research prior art first and adapt rather than reinvent, but the no-shadow-weights constraint is the point. Paired A/B against a dense baseline at identical seed, steps and tokens; gradients through the quantizer checked against a CPU reference; everything measured in bench/ logs of the clone.",
+      "write": ["../PolarisThink-bit158/**"],
+      "read": ["src/**", "docs/**", "PERF.md", "tools/gpu-run.sh"],
       "dependsOn": []
     }
   ]

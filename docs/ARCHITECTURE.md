@@ -87,7 +87,7 @@ WGSL sources only, plus the registry that compiles them. Shader families:
 | File | Owns |
 |---|---|
 | `common.rs` | `dispatch_1d_safe`: splits a 1D grid over the 32768-workgroup axis |
-| `gemm.rs` | `v1` 64x64 scalar tile and `v3` 128x64 float4 tile, forward and the two backward products; `GemmVariant::select` reads `POLARIS_GEMM` |
+| `gemm.rs` | hand-written `v1` 64×64 scalar and `v3` 128×64 float4 tiles plus three generated tiles (`v5` 128×64 4×8, `v6` 128×64 8×8, `v7` 64×64 4×8, one WGSL module per geometry × direction from `gemm_tile_wgsl`) over the three GEMM directions, and the split-K `dB` pass with its tree reduce; `GemmVariant::select*` picks per shape and reads `POLARIS_GEMM` |
 | `embed.rs` | token embedding gather and scatter-add |
 | `norm.rs` | RMSNorm forward/backward, per-head QK-norm forward/backward, column sums |
 | `rope.rs` | rotary embedding in place on the fused QKV layout, `sign = +1/-1` |

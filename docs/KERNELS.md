@@ -51,30 +51,132 @@ the source of truth; the table in `src/cmd/explain.rs` has to be updated with it
 | `dB` (weight gradient) | `dB[k×n] = A[m×k]ᵀ · dC[m×n]` | reduction over `m` |
 
 **Layout.** All three row-major. Uniforms are `{ m, k, n, _pad }`, with `m/k/n` meaning fixed
-per direction as above; both variants of one direction declare identical bindings (uniform,
-two inputs, output), so one bind group serves either pipeline and only the pipeline and the grid
-differ.
+per direction as above; every variant of one direction declares identical bindings (uniform,
+two inputs, output), so one bind group serves whichever pipeline runs and only the pipeline and
+the grid differ. `dB` is the exception: its tile kernels, the split pass and the reduce compile
+against one six-entry layout — shape uniform, `A`, `dC`, `dB`, the split partials, the reduce
+uniform — because `registry::dispatch_gemm_backward_b` owns both passes of a split `dB`.
 
 **Variants and the constraint that makes one selectable.**
 
-- `v1`: 64×64 tile, 256 threads, 4×4 fp32 per thread, scalar loads. Any shape.
-- `v3`: 128×64 tile, 8×4 fp32 per thread, `vec4` loads and stores. Forward and `dB` need
-  `k % 16 == 0 && n % 4 == 0`; `dA` needs `n % 16 == 0 && k % 4 == 0` (its reduction axis is
-  `n`). Each rule is a whole-`vec4` stage or store on that axis.
+- `v1`: 64×64 tile, 256 threads (4 Wave64 waves), 4×4 fp32 per thread, scalar loads and stores,
+  double-buffered LDS. Any shape: scalar loads bound-check.
+- `v3`: 128×64 tile, 8×4 per thread, `vec4` loads and stores, double-buffered LDS. Forward and
+  `dB` need `k % 16 == 0 && n % 4 == 0`; `dA` needs `n % 16 == 0 && k % 4 == 0` (its reduction
+  axis is `n`). Each rule is a whole-`vec4` stage or store on that axis.
+- `v5` (`TILE_WIDE`): generated 128×64 tile, 4×8 per thread, 256 threads (4 waves), 16-deep
+  k-tile, single-buffered LDS. 32 accumulators per thread stay under ~64 VGPRs, so four waves
+  fit one SIMD, and one 12.8 KiB LDS stage fits four workgroups per 64 KiB compute unit: 16
+  waves per CU where `v3`'s ping-pong pair allows 8.
+- `v6` (`TILE_DEEP`): generated 128×64 tile, 8×8 per thread, 128 threads (2 waves), 16-deep.
+  Same output tile, twice the arithmetic per thread: 64 accumulators cost ~96 VGPRs and half
+  the occupancy, traded for twice the FLOPs per LDS word.
+- `v7` (`TILE_SMALL`): generated 64×64 tile, 4×8 per thread, 128 threads (2 waves), 16-deep. A
+  64-row tile has no tail on the reference output heights (192, 512) and keeps four workgroups
+  per CU.
 
-Both accumulate over `k` (or the reduction axis) in the same ascending order of 16-wide tiles,
-so switching variant changes the tiling, not the arithmetic — the sums are bit-identical, which
+`v5`-`v7` are not hand-written: one Rust generator, `gemm_tile_wgsl`, emits one WGSL module per
+(geometry, direction) pair — the three directions are one product with the operand roles
+permuted — because naga 22 cannot size an LDS array from a pipeline override. The generated
+kernels read every operand as whole `vec4`s, so any source row they address must be a multiple
+of 4 (`k % 4 == 0 && n % 4 == 0` forward and `dB`, `n % 4 == 0 && k % 4 == 0` for `dA`); output
+rows and columns are guarded in the epilogue, so the output size itself is free. A fourth
+geometry, 128×128 (`TILE_BIG`), was measured and not shipped: halving the A re-read traffic did
+not pay for the occupancy it cost (`bench/bench-30m-v8.log`: forward 2.507 ms against 1.981 for
+the 64×64 tile at `4096×512×1536`), and the constant stays so the measurement can be repeated.
+
+All five accumulate over the reduction axis in the same ascending order of 16-wide tiles, so
+switching variant changes the tiling, not the arithmetic — the sums are bit-identical, which
 is why a kernel change can be checked against the old loss to four decimals.
 
-Selection is measured, not guessed (`GemmVariant::select*`, `PERF.md` section 2):
-forward takes `v3` unless `k >= 512 && n <= 192`; `dA` takes `v1` when the reduction `n >= 1024`;
-`dB` takes `v1` whenever the v3 grid would have fewer than four workgroups per CU or the output
-rows would be padded (`k % 128 != 0`). `POLARIS_GEMM=v1|v3` forces one, `--gemm` does the same
-per run.
+Selection is measured, not guessed (`GemmVariant::select*`, `PERF.md` section 2).
+`POLARIS_GEMM=v1|v3|v5|v6|v7` forces one kernel (when it supports the shape) and `--gemm` does
+the same per run; otherwise:
 
-**Where it sits.** Five shapes per layer (`QKV`, `out`, `gate+up`, `down`) plus the LM head,
-each appearing forward, `dA` and `dB`: 15 dispatches per optimizer step, 15 of the ~40 distinct
-pass labels (each layer pass repeats `L` times), and, measured, about 41% of the step's GPU time.
+- **Forward** (`GemmVariant::select`): `v1` when `k >= 512 && n <= 192`, else `v7` when its
+  shape constraint holds, then `v3`, then `v1`. The scalar win is the one measured family where
+  a long reduction into a narrow output pays: `4096×512×192` (the small model's `down`) is
+  0.452 ms on `v1` against 0.537 on `v5` and 0.746 on `v7`. `v7` wins every forward shape of
+  both reference models; the 30M table (`m = 4096`, two independent runs, kernels interleaved
+  in one round):
+
+  ```text
+  shape            v5      v6      v7     (+ v3 for reference, from the 6-kernel run)
+  4096x512x1536   2.229   2.181   1.940        2.492      v7 by 15% over v3
+  4096x512x512    0.819   0.858   0.742        0.943      v7 by 21%
+  4096x512x3328   4.667   4.794   4.239        5.180      v7 by 18%
+  4096x1664x512   2.211   2.312   2.168        2.302      v7 by 6%
+  4096x512x2048   2.800   3.012   2.574        3.268      v7 by 21%
+  ```
+
+  The 128-row tiles lose here for the reason the `dB` rule gives in the other direction: at
+  `n = 512..3328` the output has 8..52 column blocks either way, so the taller tile buys
+  nothing and costs a wave of residency.
+
+- **`dA`** (`select_backward_a`): `v1` when the output `k < 512` and the reduction `n >= 1024`
+  — the 128-row tiles pad a 192-row output and their 8×8 fragment reads four LDS words per
+  column group where the scalar kernel reads one `vec4` — else `v6` when `n >= 1024 || k >=
+  1024`, then `v5`, then `v3`, then `v1`. Measured per shape on both reference models, best
+  batch, kernels interleaved (`bench/bench-model192-all.log`, `bench/bench-30m-t3.log`):
+
+  ```text
+  small model (d = 192)        best      large model (d = 512)      best
+  k=192 n=576   0.373 v5        v5       k=512  n=1536  2.438 v6    v6
+  k=192 n=192   0.183 v5        v5       k=512  n=512   0.896 v5    v5
+  k=192 n=1024  0.884 v1        v1       k=512  n=3328  4.546 v6    v6
+  k=512 n=192   0.355 v7 (v5 0.418)      k=1664 n=512   2.586 v6    v6
+  k=192 n=2048  1.556 v1        v1       k=512  n=2048  3.227 v6    v6
+  ```
+
+  The rule leaves one shape on the table: at `k=512 n=192` `v7` measures 18% faster than the
+  `v5` it gets, 0.06 ms per layer, and the rule stays simple rather than special-casing a shape
+  one model has.
+
+- **`dB`** (`select_backward_b`): `v7` when `n >= 2048 && k >= 512`; else `v3` when its grid
+  reaches `36 × 4` workgroups with no 128-row padding (`k % 128 == 0`); else `v1`. `dB`'s
+  output is the weight, so it launches the smallest grid of the step and the tile height
+  decides how much of the GPU idles: `v1`'s tail-free 64×64 tile keeps three workgroups per CU
+  resident and is measured 13..41% faster than `v3` on all five reference shapes of the small
+  model (best batch, kernels interleaved):
+
+  ```text
+  large model                      small model
+  512x1536   v1  2.054  (v7 2.166)   192x1024  v1 0.819  (v7 0.894)
+  512x512    v1  0.824  (v7 0.908)   192x2048  v1 1.108  (v7 1.316)
+  512x3328   v7  3.984  (v1 9.473)   (Out/QKV/Down are split-K here, not this rule's)
+  1664x512   v1  2.054  (v5 2.190)
+  512x2048   v7  2.665  (v1 2.742)
+  ```
+
+  `k >= 512` is the load-bearing half: at `k = 192` the output is three 64-row blocks and
+  `v1`'s four waves beat `v7`'s two by 11..19% even at `n = 2048`, while at `k = 512` the same
+  width has eight blocks and `v7`'s leaner single LDS stage wins. `512×3328` is where `v1`'s
+  ping-pong pair falls off a cliff (2.4×).
+
+- **split-K** (`db_split_factor`): a `dB` whose 64×64 grid is below one workgroup per compute
+  unit (fewer than 36 workgroups) with a long enough reduction (`m / 16 >= 64`) splits the
+  reduction four ways. The split kernel walks only its slice of `m` and writes a private
+  `k × n` partial at binding 4; `GEMM_BACKWARD_B_REDUCE_WGSL` (label `dB Split-K Reduce`) folds
+  the partials in ascending split order, so the result is the same on every run. Measured on
+  the reference model, step 40, the same 64×64 kernel at (`PERF.md` section 7):
+
+  ```text
+  grid  9 workgroups  539 GFLOPS   (Out,  192x192)
+  grid 24            1412          (Down, 512x192)
+  grid 27            1598          (QKV,  192x576)
+  grid 48            2009          (Gate-Up, 192x1024)
+  grid 96            2955          (LM head, 192x2048)
+  ```
+
+  The cut is one workgroup per CU: `Out`, `QKV` and `Down` split, `Gate-Up` and the LM head do
+  not. Two switches turn the split off: `POLARIS_GEMM` forces one tile for every GEMM, leaving
+  nothing for the split to compare against, and `POLARIS_SPLIT_K=0` keeps the tile choice and
+  disables only the split.
+
+**Where it sits.** Four shapes per layer (`QKV`, `out`, `gate+up`, `down`) plus the LM head,
+each appearing forward, `dA` and `dB`: 15 of the ~40 distinct pass labels (each layer pass
+repeats `L` times), and, measured, about 41% of the step's GPU time. A `dB` the split rule
+selects runs as two passes, the split kernel plus `dB Split-K Reduce`.
 
 ### `attention.rs` — causal self-attention
 
@@ -287,7 +389,7 @@ rename a key, readers look rows up by name.
 
 | key | unit | meaning |
 |---|---|---|
-| `schema` | int | row schema version (currently 2) |
+| `schema` | int | row schema version (currently 4: 2 appended `loss_delta`/`grad_norm`/`tokens_seen`, 3 the `acc_*` keys, 4 the `loop` object) |
 | `step` | index | optimizer step (global; resumed runs continue the count) |
 | `total_steps` | steps | planned length of the run |
 | `loss` | nats | mean cross-entropy over the step's micro-batches |
@@ -303,6 +405,8 @@ rename a key, readers look rows up by name.
 | `elapsed_seconds` | s | wall time since the logger started |
 | `paused_ms` | ms | pacing sleep inside the period |
 | `busy_ms` | ms | the rest of the period (`paused + busy = period`) |
+| `acc_train` / `acc_answer` / `acc_anti` / `acc_gap` | % | answer accuracy on the training probe, the held-out split and the anti-shortcut split, and their gap; absent until an accuracy evaluation ran |
+| `loop` | object | looped depth only: the gates of every pass and the loss read at each pass's output; absent on a dense run |
 
 `paused_ms` and `busy_ms` are per period, not running totals, and they sum to exactly the window
 `tokens_per_second` and `tflops` were measured over — which is what distinguishes a duty-cycled
